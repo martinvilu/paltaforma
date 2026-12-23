@@ -17,8 +17,9 @@ El repositorio implementa el **Núcleo de Fase 1** definido en [SPEC.md](SPEC.md
   - Proxy IPC en el hilo principal con `Map` privado en clausura JS (nunca expone `instance_token` en `window` y sobrescribe cualquier identidad enviada por el Worker).
   - Tope de 2 Workers activos (1 en primer plano + 1 tibio en segundo plano), timeout de `on_unload` de 2 s y *heartbeat* (5 s / 15 s).
   - Renderizador declarativo seguro dentro de la Base de Cómputo Confiable (TCB): Markdown sin HTML crudo ni enlaces `javascript:`/`data:`, tabla ordenable accesible y `file-picker` con liberación automática de `file_handle`.
-- **Aplicación piloto (`examples/gestor-gastos/`):**
-  - Ejemplo funcional de `module.toml`, `main.py` y `assets/icon.png` listo para empaquetar e instalar.
+- **Aplicaciones de ejemplo (`examples/`):**
+  - `examples/gestor-gastos/`: aplicación piloto de gastos con SQLite, consulta HTTPS y PDF.
+  - `examples/kitchen-sink/`: catálogo interactivo que ejercita todos los controles de visualización, carga de datos y redacción de texto (`src/controls/`).
 
 ## Inicio rápido
 

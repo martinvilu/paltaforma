@@ -145,18 +145,44 @@ return {
 - `await host.app.profile_name()` -> `{"profile_id": "default", "label": "Principal"}`
 - `await host.app.settings_get(key, default=None)` / `await host.app.settings_set(key, value)` (máx. 256 KB, 100 claves, profundidad JSON 8).
 
-## 5. Vistas declarativas soportadas
+## 5. Paquete de controles y vistas declarativas (`src/controls/`)
 
-- **`form`:** recibe `input_schema` (JSON Schema estándar, por ejemplo `BaseModel.model_json_schema()` de Pydantic), `action` y `submit_label`. Los campos con `"x-ui": "file-picker"` y `"x-accept": [".csv", ".txt"]` muestran el selector nativo y entregan `{ file_handle, display_name, extension, size_bytes, mime_guess }`.
-- **`data_table`:** invoca `data_action` y espera `{ "type": "table", "columns": [...], "rows": [...], "has_more": bool }`. Admite botones superiores en `header_actions`.
-- **`markdown`:** muestra texto Markdown seguro (`#`, `##`, listas, `**negrita**`, `` `código` `` y enlaces `https://`/`mailto:`).
-- **Respuesta `notification`:** `{ "type": "notification", "level": "info"|"success"|"warning"|"error", "message": "...", "refresh_views": [...] }`.
+El shell incluye un paquete de controles organizado en tres grupos (todos renderizados en la TCB sin `innerHTML`):
 
-## 6. Empaquetar y probar el ejemplo `gestor-gastos`
+### Controles de carga de datos (`type: "form"`, `input_schema`)
+
+- **Texto y formatos:** `string` (`x-placeholder`, `maxLength`), `format: "email" | "uri" | "date" | "time" | "date-time"`.
+- **Números y rangos:** `number` / `integer` (`minimum`, `maximum`) y slider `x-ui: "range"` (`x-step`, `x-unit`).
+- **Selección:** `enum` (`<select>`), `x-ui: "radio"` (`<fieldset>`), `x-ui: "multiselect"` (`type: "array"` con `items.enum`) y etiquetas dinámicas `x-ui: "tags"`.
+- **Estado y color:** `boolean` (`x-ui: "switch"`, `x-label`) y selector `x-ui: "color"`.
+- **Archivos locales:** `x-ui: "file-picker"` con `x-accept: [".csv", ".txt"]` (entrega `{ file_handle, display_name, extension, size_bytes, mime_guess }` y libera el *handle* automáticamente).
+
+### Controles de redacción de texto (`type: "form"`, `input_schema`)
+
+- **`x-ui: "textarea"`:** área multilínea con contador de palabras y caracteres en vivo (`x-rows`, `maxLength`).
+- **`x-ui: "markdown-editor"`:** editor Markdown con barra de formato (`H2`, negrita, cursiva, código, lista, cita, enlace HTTPS), pestaña de vista previa segura y tiempo estimado de lectura.
+- **`x-ui: "code"`:** editor monoespaciado con validación de sintaxis en vivo cuando `x-language: "json"`.
+
+### Herramientas de visualización (vistas o respuestas de `run_action`)
+
+- **`cards`:** tarjetas KPI (`label`, `value`, `delta`, `tone: "neutral" | "positive" | "negative" | "warning"`).
+- **`chart`:** gráficos SVG sin dependencias externas (`chart_type: "bar" | "bar-horizontal" | "line" | "donut"`, `title`, `unit`, `data: [{ label, value, color? }]`).
+- **`progress_list`:** barras de progreso/metas (`label`, `value`, `max`, `note`).
+- **`key_value`:** fichas `<dl>` clave-valor.
+- **`timeline`:** línea de tiempo ordenada (`date`, `title`, `detail`, `badge`).
+- **`data_table` / `table`:** tabla ordenable y filtrable con paginación (`Anterior` / `Siguiente` vía `has_more`) y `header_actions`.
+- **`markdown`:** documento seguro (`#`, `##`, `###`, citas `>`, listas, `**negrita**`, `*cursiva*`, `` `código` `` y enlaces `https://`/`mailto:`).
+- **`dashboard`:** vista compuesta que agrupa múltiples bloques (`blocks: [...]`) y admite `data_action`.
+- **`notification`:** `{ "type": "notification", "level": "info"|"success"|"warning"|"error", "message": "...", "refresh_views": [...] }`.
+
+## 6. Empaquetar y probar los ejemplos (`gestor-gastos` y `kitchen-sink`)
 
 ```bash
-cd examples/gestor-gastos
-zip -r ../../gestor-gastos-1.0.0.zip module.toml main.py assets/icon.png
+# Aplicación piloto Gestor de Gastos
+(cd examples/gestor-gastos && zip -r ../../gestor-gastos-1.0.0.zip module.toml main.py assets/icon.png)
+
+# Aplicación Kitchen Sink (demostración de todos los controles)
+(cd examples/kitchen-sink && zip -r ../../kitchen-sink-1.0.0.zip module.toml main.py assets/icon.png)
 ```
 
-Instalalo desde `paltaforma` usando **Instalar paquete (.zip)** y verificá el consentimiento de permisos, alta de gastos, paginación en **Historial**, importación CSV, cotización USD (y modo offline) y exportación PDF en `a4`.
+Instalá cualquiera de los dos `.zip` desde `paltaforma` usando **Instalar paquete (.zip)**.
