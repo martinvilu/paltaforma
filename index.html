@@ -10,7 +10,7 @@
     <div id="app" class="shell">
       <header class="topbar">
         <div class="topbar-left">
-          <img src="/icon.png" alt="" class="brand-icon" width="28" height="28" />
+          <img id="brand-icon" src="/icon.png" alt="" class="brand-icon" width="28" height="28" />
           <button id="btn-home" type="button" class="btn btn-ghost">Apps</button>
           <span id="active-app-title" class="app-title">paltaforma</span>
           <select
@@ -26,6 +26,9 @@
         <div class="topbar-right">
           <button id="btn-palette" type="button" class="btn btn-ghost" title="Paleta rápida (Ctrl+K)">
             ⌘/Ctrl+K
+          </button>
+          <button id="btn-host-prefs" type="button" class="btn btn-ghost" title="Tema, densidad y tipografía">
+            Preferencias
           </button>
           <button id="btn-history" type="button" class="btn btn-ghost">
             Mensajes (0)
@@ -73,6 +76,11 @@
               aria-label="Buscar aplicaciones"
             />
           </div>
+          <div id="recent-section" class="recent-section" hidden>
+            <h2 class="section-subtitle">Abiertas recientemente</h2>
+            <div id="recent-list" class="recent-list"></div>
+          </div>
+          <div id="category-chips" class="category-chips" role="group" aria-label="Filtrar por categoría" hidden></div>
           <div id="launcher-grid" class="card-grid"></div>
         </section>
 
@@ -335,6 +343,38 @@
       <form method="dialog" class="dialog-actions">
         <button id="btn-history-clear" type="button" class="btn">Limpiar</button>
         <button value="close" class="btn btn-primary" autofocus>Cerrar</button>
+      </form>
+    </dialog>
+
+    <!-- Host Appearance & UX Preferences modal (QoL #7, #8, #9) -->
+    <dialog id="host-prefs-dialog" aria-labelledby="host-prefs-title">
+      <h1 id="host-prefs-title">Preferencias de paltaforma</h1>
+      <div class="stack">
+        <label class="form-field">
+          <span>Tema visual</span>
+          <select id="pref-theme">
+            <option value="system">Seguir al sistema</option>
+            <option value="light">Claro</option>
+            <option value="dark">Oscuro</option>
+          </select>
+        </label>
+        <label class="form-field">
+          <span>Densidad de interfaz</span>
+          <select id="pref-density">
+            <option value="comfortable">Cómoda (predeterminada)</option>
+            <option value="compact">Compacta</option>
+          </select>
+        </label>
+        <label class="form-field">
+          <span>Escala tipográfica accesible (<output id="pref-font-scale-out">100%</output>)</span>
+          <input id="pref-font-scale" type="range" min="90" max="125" step="5" value="100" />
+        </label>
+      </div>
+      <form method="dialog" class="dialog-actions">
+        <button value="cancel" class="btn">Cancelar</button>
+        <button id="btn-save-host-prefs" type="button" class="btn btn-primary" autofocus>
+          Guardar preferencias
+        </button>
       </form>
     </dialog>
 

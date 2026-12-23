@@ -15,7 +15,8 @@ use crate::bootstrap::{check_bootstrap_status, run_bootstrap, BootstrapStatus, R
 use crate::broker::{CapabilityBroker, LaunchInfo};
 use crate::config::{
     create_profile, delete_profile, duplicate_profile, rename_profile, AppPaths, GlobalSettings,
-    InstalledModuleRecord, PermissionsStore, PrintProfile, ProfileRecord, DEFAULT_PROFILE_ID,
+    InstalledModuleRecord, PermissionsStore, PrintProfile, ProfileRecord, WindowState,
+    DEFAULT_PROFILE_ID,
 };
 use crate::deeplink::{
     create_app_shortcut, parse_paltaforma_uri, register_os_scheme_handler, ParsedDeepLink,
@@ -723,6 +724,47 @@ async fn restore_backup_dialog(
 }
 
 #[tauri::command]
+async fn read_module_icon(
+    state: State<'_, HostState>,
+    module_id: String,
+) -> Result<tauri::ipc::Response, HostError> {
+    let paths = state.broker.paths.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        let store = PermissionsStore::load(&paths.permissions_path())?;
+        let rec = store
+            .modules
+            .get(&module_id)
+            .ok_or_else(|| HostError::not_found("Aplicación no instalada."))?;
+        let icon_rel = rec
+            .icon
+            .as_deref()
+            .ok_or_else(|| HostError::not_found("La aplicación no declara ícono."))?;
+        if icon_rel.contains("..") || icon_rel.starts_with('/') {
+            return Err(HostError::permission_denied("Ruta de ícono inválida."));
+        }
+        let ver_dir = paths.module_version_dir(&rec.module_id, &rec.version);
+        let canon_base = std::fs::canonicalize(&ver_dir)
+            .map_err(|_| HostError::not_found("Directorio de versión no encontrado."))?;
+        let canon_icon = std::fs::canonicalize(ver_dir.join(icon_rel))
+            .map_err(|_| HostError::not_found("Ícono no encontrado."))?;
+        if !canon_icon.starts_with(&canon_base) || !canon_icon.is_file() {
+            return Err(HostError::permission_denied("Acceso fuera del módulo."));
+        }
+        let data = std::fs::read(&canon_icon)
+            .map_err(|_| HostError::backend("No se pudo leer el ícono PNG."))?;
+        if data.len() > crate::installer::MAX_ICON_PNG_BYTES
+            || !data.starts_with(b"\x89PNG\r\n\x1a\n")
+        {
+            return Err(HostError::invalid_params("Ícono PNG inválido."));
+        }
+        Ok::<Vec<u8>, HostError>(data)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al leer ícono del módulo."))??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
 fn get_global_settings(state: State<'_, HostState>) -> GlobalSettings {
     GlobalSettings::load_or_default(&state.broker.paths.settings_path())
 }
@@ -731,8 +773,38 @@ fn get_global_settings(state: State<'_, HostState>) -> GlobalSettings {
 fn save_global_settings(
     state: State<'_, HostState>,
     settings: GlobalSettings,
-) -> Result<(), HostError> {
-    settings.save(&state.broker.paths.settings_path())
+) -> Result<GlobalSettings, HostError> {
+    let path = state.broker.paths.settings_path();
+    settings.save(&path)?;
+    Ok(GlobalSettings::load_or_default(&path))
+}
+
+#[tauri::command]
+fn toggle_favorite_module(
+    state: State<'_, HostState>,
+    module_id: String,
+) -> Result<GlobalSettings, HostError> {
+    let path = state.broker.paths.settings_path();
+    let mut s = GlobalSettings::load_or_default(&path);
+    s.toggle_favorite(&module_id);
+    s.save(&path)?;
+    Ok(s)
+}
+
+#[tauri::command]
+fn record_recent_session(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<GlobalSettings, HostError> {
+    let path = state.broker.paths.settings_path();
+    let mut s = GlobalSettings::load_or_default(&path);
+    s.record_recent(
+        &module_id,
+        profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID),
+    );
+    s.save(&path)?;
+    Ok(s)
 }
 
 fn focus_main_window(app: &AppHandle) {
@@ -836,6 +908,22 @@ pub fn run() {
             let ui_sink = Arc::new(TauriUiSink {
                 app: app.handle().clone(),
             });
+            let settings = GlobalSettings::load_or_default(&paths.settings_path());
+            if let (Some(win), Some(ws)) = (app.get_webview_window("main"), settings.window_state) {
+                if ws.width >= 800 && ws.height >= 560 && ws.width <= 7680 && ws.height <= 4320 {
+                    let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                        ws.width, ws.height,
+                    )));
+                }
+                if let (Some(x), Some(y)) = (ws.x, ws.y) {
+                    if (-4000..=8000).contains(&x) && (-4000..=8000).contains(&y) {
+                        let _ = win.set_position(tauri::Position::Physical(
+                            tauri::PhysicalPosition::new(x, y),
+                        ));
+                    }
+                }
+            }
+
             let broker = Arc::new(CapabilityBroker::new(paths, dialogs, ui_sink));
 
             app.manage(HostState {
@@ -848,11 +936,34 @@ pub fn run() {
             setup_system_tray(app.handle());
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                if let (Ok(size), pos_res) = (window.inner_size(), window.outer_position()) {
+                    if size.width >= 800 && size.height >= 560 {
+                        let state = window.state::<HostState>();
+                        let path = state.broker.paths.settings_path();
+                        let mut s = GlobalSettings::load_or_default(&path);
+                        let (x, y) = match pos_res {
+                            Ok(p) => (Some(p.x), Some(p.y)),
+                            Err(_) => (None, None),
+                        };
+                        s.window_state = Some(WindowState {
+                            width: size.width,
+                            height: size.height,
+                            x,
+                            y,
+                        });
+                        let _ = s.save(&path);
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             capability_call,
             capability_call_binary,
             capability_cancel,
             read_runtime_asset,
+            read_module_icon,
             bootstrap_status,
             bootstrap_start,
             bootstrap_cancel,
@@ -889,6 +1000,8 @@ pub fn run() {
             restore_backup_dialog,
             get_global_settings,
             save_global_settings,
+            toggle_favorite_module,
+            record_recent_session,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar paltaforma");

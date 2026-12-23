@@ -152,6 +152,23 @@ impl AppPaths {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecentSession {
+    pub module_id: String,
+    pub profile_id: String,
+    pub opened_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowState {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+}
+
 /// Non-secret global preferences stored in `config/settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GlobalSettings {
@@ -162,6 +179,16 @@ pub struct GlobalSettings {
     pub idle_suspend_minutes: u32,
     #[serde(default = "default_max_warm_workers")]
     pub max_warm_workers: u32,
+    #[serde(default = "default_density")]
+    pub density: String,
+    #[serde(default = "default_font_scale")]
+    pub font_scale: u32,
+    #[serde(default)]
+    pub favorite_modules: Vec<String>,
+    #[serde(default)]
+    pub recent_sessions: Vec<RecentSession>,
+    #[serde(default)]
+    pub window_state: Option<WindowState>,
 }
 
 fn default_idle_suspend_minutes() -> u32 {
@@ -172,6 +199,14 @@ fn default_max_warm_workers() -> u32 {
     3
 }
 
+fn default_density() -> String {
+    "comfortable".to_string()
+}
+
+fn default_font_scale() -> u32 {
+    100
+}
+
 impl Default for GlobalSettings {
     fn default() -> Self {
         Self {
@@ -180,20 +215,64 @@ impl Default for GlobalSettings {
             default_paper: "a4".to_string(),
             idle_suspend_minutes: default_idle_suspend_minutes(),
             max_warm_workers: default_max_warm_workers(),
+            density: default_density(),
+            font_scale: default_font_scale(),
+            favorite_modules: Vec::new(),
+            recent_sessions: Vec::new(),
+            window_state: None,
         }
     }
 }
 
 impl GlobalSettings {
     pub fn load_or_default(path: &Path) -> Self {
-        fs::read_to_string(path)
+        let mut s: Self = fs::read_to_string(path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        s.sanitize();
+        s
+    }
+
+    pub fn sanitize(&mut self) {
+        if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
+            self.theme = "system".to_string();
+        }
+        if !matches!(self.density.as_str(), "comfortable" | "compact") {
+            self.density = "comfortable".to_string();
+        }
+        self.font_scale = self.font_scale.clamp(90, 125);
+        self.recent_sessions.truncate(5);
+    }
+
+    pub fn toggle_favorite(&mut self, module_id: &str) -> bool {
+        if let Some(pos) = self.favorite_modules.iter().position(|m| m == module_id) {
+            self.favorite_modules.remove(pos);
+            false
+        } else {
+            self.favorite_modules.push(module_id.to_string());
+            true
+        }
+    }
+
+    pub fn record_recent(&mut self, module_id: &str, profile_id: &str) {
+        self.recent_sessions
+            .retain(|r| !(r.module_id == module_id && r.profile_id == profile_id));
+        self.recent_sessions.insert(
+            0,
+            RecentSession {
+                module_id: module_id.to_string(),
+                profile_id: profile_id.to_string(),
+                opened_at: chrono::Utc::now().to_rfc3339(),
+            },
+        );
+        self.recent_sessions.truncate(5);
     }
 
     pub fn save(&self, path: &Path) -> HostResult<()> {
-        let bytes = serde_json::to_vec_pretty(self)
+        let mut clean = self.clone();
+        clean.sanitize();
+        let bytes = serde_json::to_vec_pretty(&clean)
             .map_err(|_| HostError::backend("No se pudo serializar settings.json."))?;
         write_file_atomic(path, &bytes)
     }
@@ -822,4 +901,50 @@ pub fn delete_profile(paths: &AppPaths, module_id: &str, profile_id: &str) -> Ho
             .map_err(|_| HostError::backend("No se pudo eliminar el directorio del perfil."))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn persists_favorites_recents_theme_density_font_scale_and_window_state() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let mut s = GlobalSettings {
+            theme: "dark".into(),
+            density: "compact".into(),
+            font_scale: 180, // clamped to 125
+            window_state: Some(WindowState {
+                width: 1280,
+                height: 800,
+                x: Some(100),
+                y: Some(80),
+            }),
+            ..Default::default()
+        };
+        assert!(s.toggle_favorite("org.a"));
+        assert!(s.toggle_favorite("org.b"));
+        assert!(!s.toggle_favorite("org.a"));
+        assert_eq!(s.favorite_modules, vec!["org.b".to_string()]);
+
+        for i in 0..7 {
+            s.record_recent(&format!("org.app{i}"), "default");
+        }
+        // Re-opening org.app3 moves it to front without duplicates, capped at 5
+        s.record_recent("org.app3", "default");
+        assert_eq!(s.recent_sessions.len(), 5);
+        assert_eq!(s.recent_sessions[0].module_id, "org.app3");
+
+        s.save(&path).unwrap();
+        let loaded = GlobalSettings::load_or_default(&path);
+        assert_eq!(loaded.theme, "dark");
+        assert_eq!(loaded.density, "compact");
+        assert_eq!(loaded.font_scale, 125);
+        assert_eq!(loaded.favorite_modules, vec!["org.b".to_string()]);
+        assert_eq!(loaded.recent_sessions.len(), 5);
+        assert_eq!(loaded.window_state.unwrap().width, 1280);
+    }
 }

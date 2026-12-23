@@ -32,6 +32,24 @@ interface AuthProfileConfig {
   label?: string;
 }
 
+interface RecentSession {
+  module_id: string;
+  profile_id: string;
+  opened_at: string;
+}
+
+interface GlobalSettings {
+  theme: "system" | "light" | "dark";
+  locale: string;
+  default_paper: string;
+  idle_suspend_minutes: number;
+  max_warm_workers: number;
+  density: "comfortable" | "compact";
+  font_scale: number;
+  favorite_modules: string[];
+  recent_sessions: RecentSession[];
+}
+
 interface InstalledModule {
   module_id: string;
   name: string;
@@ -40,6 +58,7 @@ interface InstalledModule {
   keywords: string[];
   version: string;
   entry: string;
+  icon?: string | null;
   ui_mode?: string;
   iframe_entry?: string | null;
   supports_profiles?: boolean;
@@ -135,7 +154,11 @@ interface ActivePrintJob {
 const elLauncherView = document.getElementById("launcher-view") as HTMLElement;
 const elAppView = document.getElementById("app-view") as HTMLElement;
 const elLauncherGrid = document.getElementById("launcher-grid") as HTMLElement;
+const elRecentSection = document.getElementById("recent-section") as HTMLElement;
+const elRecentList = document.getElementById("recent-list") as HTMLElement;
+const elCategoryChips = document.getElementById("category-chips") as HTMLElement;
 const elSearch = document.getElementById("launcher-search") as HTMLInputElement;
+const elBrandIcon = document.getElementById("brand-icon") as HTMLImageElement;
 const elActiveTitle = document.getElementById("active-app-title") as HTMLElement;
 const elProfileSelect = document.getElementById("profile-select") as HTMLSelectElement;
 const elBtnProfiles = document.getElementById("btn-profiles") as HTMLButtonElement;
@@ -143,6 +166,7 @@ const elPrivacyBadge = document.getElementById("privacy-badge") as HTMLElement;
 const elSafeModeBadge = document.getElementById("safe-mode-badge") as HTMLElement;
 const elBtnHome = document.getElementById("btn-home") as HTMLButtonElement;
 const elBtnPalette = document.getElementById("btn-palette") as HTMLButtonElement;
+const elBtnHostPrefs = document.getElementById("btn-host-prefs") as HTMLButtonElement;
 const elBtnHistory = document.getElementById("btn-history") as HTMLButtonElement;
 const elBtnInstallZip = document.getElementById("btn-install-zip") as HTMLButtonElement;
 const elBtnTemplates = document.getElementById("btn-templates") as HTMLButtonElement;
@@ -168,6 +192,7 @@ const dlgPrintPreview = document.getElementById("print-preview-dialog") as HTMLD
 const dlgData = document.getElementById("data-dialog") as HTMLDialogElement;
 const dlgSettings = document.getElementById("settings-dialog") as HTMLDialogElement;
 const dlgHistory = document.getElementById("history-dialog") as HTMLDialogElement;
+const dlgHostPrefs = document.getElementById("host-prefs-dialog") as HTMLDialogElement;
 const dlgPalette = document.getElementById("command-palette-dialog") as HTMLDialogElement;
 const dlgTemplates = document.getElementById("templates-dialog") as HTMLDialogElement;
 const elPaletteInput = document.getElementById("palette-input") as HTMLInputElement;
@@ -179,7 +204,54 @@ const previewRenderer = createSafeSvgPreviewHost(document, elPreviewPagesContain
 const messageHistory = createMessageHistory();
 
 let modules: InstalledModule[] = [];
+let hostSettings: GlobalSettings = {
+  theme: "system",
+  locale: "es-AR",
+  default_paper: "a4",
+  idle_suspend_minutes: 15,
+  max_warm_workers: 3,
+  density: "comfortable",
+  font_scale: 100,
+  favorite_modules: [],
+  recent_sessions: [],
+};
+let selectedCategory = "ALL";
+const moduleIconUrls = new Map<string, string>();
 let activeModuleId: string | null = null;
+
+function applyHostAppearance(s: GlobalSettings) {
+  const root = document.documentElement;
+  if (s.theme === "light" || s.theme === "dark") {
+    root.setAttribute("data-theme", s.theme);
+  } else {
+    root.removeAttribute("data-theme");
+  }
+  root.setAttribute("data-density", s.density === "compact" ? "compact" : "comfortable");
+  const scale = Math.min(125, Math.max(90, Number(s.font_scale) || 100));
+  root.style.fontSize = `${scale}%`;
+}
+
+async function ensureModuleIconsLoaded(mods: InstalledModule[]) {
+  const activeIds = new Set(mods.map((m) => m.module_id));
+  for (const [id, url] of moduleIconUrls) {
+    if (!activeIds.has(id)) {
+      URL.revokeObjectURL(url);
+      moduleIconUrls.delete(id);
+    }
+  }
+  await Promise.all(
+    mods.map(async (m) => {
+      if (!m.icon || moduleIconUrls.has(m.module_id)) return;
+      try {
+        const buf = await invoke<ArrayBuffer>("read_module_icon", { moduleId: m.module_id });
+        const blobUrl = URL.createObjectURL(new Blob([buf], { type: "image/png" }));
+        moduleIconUrls.set(m.module_id, blobUrl);
+      } catch {
+        // Fallback to default icon
+      }
+    })
+  );
+}
 let activeProfileId = "default";
 let currentViewId: string | null = null;
 let currentViewCleanup: (() => Promise<void>) | null = null;
@@ -281,6 +353,7 @@ const proxy = createWorkerProxyManager({
 
 async function refreshModules() {
   modules = await invoke<InstalledModule[]>("list_modules");
+  await ensureModuleIconsLoaded(modules);
   renderLauncher();
   if (activeModuleId) {
     renderProfileSelector();
@@ -311,28 +384,134 @@ function renderProfileSelector() {
   elBtnProfiles.hidden = false;
 }
 
+function renderRecentSessions() {
+  const recents = (hostSettings.recent_sessions ?? []).filter((r) =>
+    modules.some((m) => m.module_id === r.module_id)
+  );
+  elRecentList.replaceChildren();
+  if (recents.length === 0) {
+    elRecentSection.hidden = true;
+    return;
+  }
+  elRecentSection.hidden = false;
+  for (const r of recents) {
+    const mod = modules.find((m) => m.module_id === r.module_id);
+    if (!mod) continue;
+    const profLabel = mod.profiles?.[r.profile_id]?.label ?? r.profile_id;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "recent-chip";
+    btn.textContent = `${mod.name} · ${profLabel}`;
+    btn.addEventListener("click", () => openApp(r.module_id, r.profile_id, false));
+    elRecentList.appendChild(btn);
+  }
+}
+
+function renderCategoryChips() {
+  const cats = [...new Set(modules.map((m) => m.category?.trim()).filter(Boolean) as string[])].sort();
+  elCategoryChips.replaceChildren();
+  if (cats.length === 0) {
+    elCategoryChips.hidden = true;
+    selectedCategory = "ALL";
+    return;
+  }
+  if (selectedCategory !== "ALL" && !cats.includes(selectedCategory)) {
+    selectedCategory = "ALL";
+  }
+  elCategoryChips.hidden = false;
+
+  const makeChip = (id: string, label: string) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip-btn";
+    btn.textContent = label;
+    btn.setAttribute("aria-pressed", selectedCategory === id ? "true" : "false");
+    btn.addEventListener("click", () => {
+      selectedCategory = id;
+      renderLauncher();
+    });
+    return btn;
+  };
+
+  elCategoryChips.appendChild(makeChip("ALL", "Todas"));
+  for (const c of cats) {
+    elCategoryChips.appendChild(makeChip(c, c));
+  }
+}
+
 function renderLauncher() {
+  renderRecentSessions();
+  renderCategoryChips();
+
   const q = elSearch.value.trim().toLowerCase();
+  const favSet = new Set(hostSettings.favorite_modules ?? []);
   const activeInstances = proxy.getActiveInstances();
   elLauncherGrid.replaceChildren();
 
-  const filtered = modules.filter((m) => {
-    if (!q) return true;
-    return (
-      m.name.toLowerCase().includes(q) ||
-      m.summary.toLowerCase().includes(q) ||
-      (m.category ?? "").toLowerCase().includes(q) ||
-      m.keywords.some((k) => k.toLowerCase().includes(q))
-    );
-  });
+  // #10 Guided empty onboarding when no apps are installed
+  if (modules.length === 0) {
+    const box = document.createElement("section");
+    box.className = "empty-onboarding";
+    const h = document.createElement("h2");
+    h.textContent = "Bienvenido a paltaforma";
+    const intro = document.createElement("p");
+    intro.className = "muted";
+    intro.textContent =
+      "Todavía no tenés aplicaciones instaladas. Seguí estos pasos para empezar en menos de un minuto:";
+    const ol = document.createElement("ol");
+    for (const step of [
+      "Hacé clic en 'Instalar paquete (.palta)' y elegí un paquete .palta (por ejemplo de dist-apps/ tras correr npm run pack:examples).",
+      "Revisá el resumen de permisos y aceptá la instalación.",
+      "Usá Ctrl+K en cualquier momento para saltar rápido entre apps, perfiles y vistas.",
+    ]) {
+      const li = document.createElement("li");
+      li.textContent = step;
+      ol.appendChild(li);
+    }
+    const actions = document.createElement("div");
+    actions.className = "inline-actions";
+    const btnInst = document.createElement("button");
+    btnInst.type = "button";
+    btnInst.className = "btn btn-primary";
+    btnInst.textContent = "Instalar paquete (.palta)";
+    btnInst.addEventListener("click", () => elBtnInstallZip.click());
+
+    const btnPal = document.createElement("button");
+    btnPal.type = "button";
+    btnPal.className = "btn";
+    btnPal.textContent = "Abrir paleta rápida (Ctrl+K)";
+    btnPal.addEventListener("click", () => commandPalette.open());
+
+    actions.append(btnInst, btnPal);
+    box.append(h, intro, ol, actions);
+    elLauncherGrid.appendChild(box);
+    return;
+  }
+
+  const filtered = modules
+    .filter((m) => {
+      if (selectedCategory !== "ALL" && (m.category?.trim() ?? "") !== selectedCategory) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        m.name.toLowerCase().includes(q) ||
+        m.summary.toLowerCase().includes(q) ||
+        (m.category ?? "").toLowerCase().includes(q) ||
+        m.keywords.some((k) => k.toLowerCase().includes(q))
+      );
+    })
+    .sort((a, b) => {
+      const fa = favSet.has(a.module_id) ? 0 : 1;
+      const fb = favSet.has(b.module_id) ? 0 : 1;
+      if (fa !== fb) return fa - fb;
+      return a.name.localeCompare(b.name, "es-AR");
+    });
 
   if (filtered.length === 0) {
     const p = document.createElement("p");
     p.className = "muted";
-    p.textContent =
-      modules.length === 0
-        ? "Todavía no instalaste ninguna aplicación. Usá 'Instalar paquete (.palta)' para empezar."
-        : "No hay aplicaciones que coincidan con tu búsqueda.";
+    p.textContent = "No hay aplicaciones que coincidan con tu búsqueda o categoría.";
     elLauncherGrid.appendChild(p);
     return;
   }
@@ -341,9 +520,40 @@ function renderLauncher() {
     const card = document.createElement("article");
     card.className = "card";
 
+    const head = document.createElement("div");
+    head.className = "card-head";
+
+    const headLeft = document.createElement("div");
+    headLeft.className = "card-head-left";
+
+    const icon = document.createElement("img");
+    icon.className = "app-card-icon";
+    icon.src = moduleIconUrls.get(mod.module_id) ?? "/icon.png";
+    icon.alt = "";
+    icon.width = 34;
+    icon.height = 34;
+
     const h = document.createElement("h2");
     h.className = "card-title";
     h.textContent = mod.name;
+    headLeft.append(icon, h);
+
+    const isFav = favSet.has(mod.module_id);
+    const favBtn = document.createElement("button");
+    favBtn.type = "button";
+    favBtn.className = isFav ? "fav-btn is-fav" : "fav-btn";
+    favBtn.setAttribute("aria-pressed", isFav ? "true" : "false");
+    favBtn.setAttribute("aria-label", isFav ? `Quitar ${mod.name} de favoritas` : `Fijar ${mod.name} como favorita`);
+    favBtn.title = isFav ? "Quitar de favoritas" : "Fijar como favorita";
+    favBtn.textContent = isFav ? "★" : "☆";
+    favBtn.addEventListener("click", async () => {
+      hostSettings = await invoke<GlobalSettings>("toggle_favorite_module", {
+        moduleId: mod.module_id,
+      });
+      renderLauncher();
+    });
+
+    head.append(headLeft, favBtn);
 
     const running = activeInstances.filter((i) => i.moduleId === mod.module_id);
     const status = document.createElement("span");
@@ -351,7 +561,7 @@ function renderLauncher() {
     status.textContent =
       running.length > 0
         ? `Activa (${running.map((r) => r.profileId).join(", ")})`
-        : "Cerrada";
+        : mod.category || "Cerrada";
 
     const summary = document.createElement("p");
     summary.className = "muted";
@@ -363,7 +573,7 @@ function renderLauncher() {
     btnOpen.textContent = "Abrir";
     btnOpen.addEventListener("click", () => openApp(mod.module_id, "default", false));
 
-    card.append(h, status, summary, btnOpen);
+    card.append(head, status, summary, btnOpen);
     elLauncherGrid.appendChild(card);
   }
 }
@@ -394,6 +604,16 @@ async function openApp(
     activeModuleId = moduleId;
     activeProfileId = profileId;
 
+    // #2 Record recent (app, profile) session
+    try {
+      hostSettings = await invoke<GlobalSettings>("record_recent_session", {
+        moduleId,
+        profileId,
+      });
+    } catch {
+      // non-fatal
+    }
+
     const meta = proxy.getInstanceMeta(moduleId, profileId);
     const isIframeMode = meta?.ui_mode === "sandboxed_iframe" && Boolean(meta.iframe_entry);
 
@@ -406,6 +626,7 @@ async function openApp(
     elRecoveryBanner.hidden = true;
     elSafeModeBadge.hidden = !safeMode;
     elTaintBanner.hidden = !meta?.tainted;
+    elBrandIcon.src = moduleIconUrls.get(moduleId) ?? "/icon.png";
     elActiveTitle.textContent = mod.name;
     renderProfileSelector();
 
@@ -456,16 +677,22 @@ function renderAppTabs() {
     btn.type = "button";
     btn.className = "btn tab-btn";
     btn.textContent = String(view.title ?? view.id);
+    if (idx < 9) btn.title = `Atajo: Alt+${idx + 1}`;
     btn.setAttribute("aria-selected", idx === 0 ? "true" : "false");
     btn.addEventListener("click", async () => {
-      for (const sibling of Array.from(elAppTabs.children)) {
-        sibling.setAttribute("aria-selected", "false");
-      }
-      btn.setAttribute("aria-selected", "true");
-      await renderView(view);
+      await selectTabByIndex(idx);
     });
     elAppTabs.appendChild(btn);
   });
+}
+
+async function selectTabByIndex(idx: number) {
+  const view = activeSchema.views[idx];
+  if (!view) return;
+  Array.from(elAppTabs.children).forEach((el, i) => {
+    el.setAttribute("aria-selected", i === idx ? "true" : "false");
+  });
+  await renderView(view);
 }
 
 async function executeAction(modId: string, action: string, payload: unknown): Promise<any> {
@@ -533,7 +760,8 @@ async function renderView(view: any, tablePage: number = 1) {
         } catch (err: any) {
           showToast("error", err?.message ?? String(err));
         }
-      }
+      },
+      { draftKey: `${modId}:${activeProfileId}:${view.id}` }
     );
     currentViewCleanup = cleanup;
     elAppContent.append(element, outputSlot);
@@ -548,7 +776,19 @@ async function renderView(view: any, tablePage: number = 1) {
           document,
           String(view.title ?? "Tabla"),
           res.columns ?? [],
-          res.rows ?? []
+          res.rows ?? [],
+          {
+            storageKey: `${modId}:${view.id}`,
+            rowActions: res.row_actions ?? view.row_actions,
+            onRowAction: async (actName, rowPayload) => {
+              try {
+                const actRes = await executeAction(modId, actName, rowPayload);
+                await handleActionResponse(actRes);
+              } catch (err: any) {
+                showToast("error", err?.message ?? String(err));
+              }
+            },
+          }
         );
         elAppContent.appendChild(tbl);
 
@@ -595,7 +835,19 @@ async function renderView(view: any, tablePage: number = 1) {
     try {
       const block = view.data_action ? await executeAction(modId, view.data_action, {}) : view;
       if (block) {
-        elAppContent.appendChild(renderVisualizationBlock(document, block));
+        elAppContent.appendChild(
+          renderVisualizationBlock(document, block, {
+            storageKey: `${modId}:${view.id}`,
+            onRowAction: async (actName, rowPayload) => {
+              try {
+                const actRes = await executeAction(modId, actName, rowPayload);
+                await handleActionResponse(actRes);
+              } catch (err: any) {
+                showToast("error", err?.message ?? String(err));
+              }
+            },
+          })
+        );
       }
     } catch (err: any) {
       showToast("error", err?.message ?? String(err));
@@ -800,7 +1052,9 @@ function renderProfilesModal() {
           profileId: p.profile_id,
           newLabel: next.trim(),
         });
-        await refreshModules();
+        hostSettings = await invoke<GlobalSettings>("get_global_settings");
+  applyHostAppearance(hostSettings);
+  await refreshModules();
         renderProfilesModal();
         showToast("success", "Perfil renombrado.");
       } catch (e: any) {
@@ -822,7 +1076,9 @@ function renderProfilesModal() {
             moduleId: mod.module_id,
             profileId: p.profile_id,
           });
-          await refreshModules();
+          hostSettings = await invoke<GlobalSettings>("get_global_settings");
+  applyHostAppearance(hostSettings);
+  await refreshModules();
           if (activeProfileId === p.profile_id) {
             dlgProfiles.close();
             await openApp(mod.module_id, "default", false);
@@ -863,6 +1119,7 @@ elBtnHome.addEventListener("click", async () => {
   elSafeModeBadge.hidden = true;
   elTaintBanner.hidden = true;
   elRecoveryBanner.hidden = true;
+  elBrandIcon.src = "/icon.png";
   elActiveTitle.textContent = "paltaforma";
   renderLauncher();
 });
@@ -895,7 +1152,9 @@ document.getElementById("btn-profile-create")?.addEventListener("click", async (
     await invoke("create_app_profile", { moduleId: activeModuleId, profileId, label });
     labelInput.value = "";
     idInput.value = "";
-    await refreshModules();
+    hostSettings = await invoke<GlobalSettings>("get_global_settings");
+  applyHostAppearance(hostSettings);
+  await refreshModules();
     renderProfilesModal();
     showToast("success", `Perfil '${label}' creado.`);
   } catch (e: any) {
@@ -923,7 +1182,9 @@ document.getElementById("btn-profile-duplicate")?.addEventListener("click", asyn
     });
     labelInput.value = "";
     idInput.value = "";
-    await refreshModules();
+    hostSettings = await invoke<GlobalSettings>("get_global_settings");
+  applyHostAppearance(hostSettings);
+  await refreshModules();
     renderProfilesModal();
     showToast("success", `Perfil duplicado como '${dstLabel}'.`);
   } catch (e: any) {
@@ -1054,7 +1315,9 @@ elBtnInstallZip.addEventListener("click", async () => {
           try {
             await invoke("confirm_install_zip", { zipPath });
             showToast("success", `${insp.name} instalada.`);
-            await refreshModules();
+            hostSettings = await invoke<GlobalSettings>("get_global_settings");
+  applyHostAppearance(hostSettings);
+  await refreshModules();
           } catch (e: any) {
             showToast("error", e?.message ?? String(e));
           }
@@ -1093,7 +1356,9 @@ elBtnSettings.addEventListener("click", async () => {
       if (!activeModuleId) return;
       await invoke("revoke_module_permissions", { moduleId: activeModuleId, capability: cap });
       showToast("info", `Permiso ${cap} revocado.`);
-      await refreshModules();
+      hostSettings = await invoke<GlobalSettings>("get_global_settings");
+  applyHostAppearance(hostSettings);
+  await refreshModules();
     });
     container.appendChild(btn);
   }
@@ -1235,6 +1500,8 @@ document.getElementById("btn-uninstall-keep")?.addEventListener("click", async (
   await invoke("uninstall_app", { moduleId: id, deleteData: false });
   dlgSettings.close();
   elBtnHome.click();
+  hostSettings = await invoke<GlobalSettings>("get_global_settings");
+  applyHostAppearance(hostSettings);
   await refreshModules();
   showToast("info", "Aplicación quitada (tus datos se conservaron).");
 });
@@ -1246,6 +1513,8 @@ document.getElementById("btn-uninstall-purge")?.addEventListener("click", async 
   await invoke("uninstall_app", { moduleId: id, deleteData: true });
   dlgSettings.close();
   elBtnHome.click();
+  hostSettings = await invoke<GlobalSettings>("get_global_settings");
+  applyHostAppearance(hostSettings);
   await refreshModules();
   showToast("warning", "Aplicación y datos eliminados.");
 });
@@ -1383,6 +1652,13 @@ const commandPalette = bindCommandPalette(
     }
     cmds.push(
       {
+        id: "act:prefs",
+        label: "Preferencias de paltaforma (tema, densidad, tipografía)",
+        category: "Host",
+        keywords: ["tema", "oscuro", "claro", "compacto", "fuente", "zoom"],
+        run: () => openHostPrefsModal(),
+      },
+      {
         id: "act:install",
         label: "Instalar paquete de aplicación (.palta)",
         category: "Host",
@@ -1410,6 +1686,48 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     commandPalette.open();
+    return;
+  }
+  // #4 Tab keyboard shortcuts Alt+1..9
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && activeModuleId && /^[1-9]$/.test(e.key)) {
+    const idx = Number(e.key) - 1;
+    if (idx < activeSchema.views.length) {
+      e.preventDefault();
+      void selectTabByIndex(idx);
+    }
+  }
+});
+
+function openHostPrefsModal() {
+  (document.getElementById("pref-theme") as HTMLSelectElement).value = hostSettings.theme;
+  (document.getElementById("pref-density") as HTMLSelectElement).value = hostSettings.density;
+  const scaleIn = document.getElementById("pref-font-scale") as HTMLInputElement;
+  const scaleOut = document.getElementById("pref-font-scale-out") as HTMLOutputElement;
+  scaleIn.value = String(hostSettings.font_scale);
+  scaleOut.textContent = `${hostSettings.font_scale}%`;
+  dlgHostPrefs.showModal();
+}
+
+elBtnHostPrefs.addEventListener("click", () => openHostPrefsModal());
+document.getElementById("pref-font-scale")?.addEventListener("input", (e) => {
+  const val = (e.target as HTMLInputElement).value;
+  const out = document.getElementById("pref-font-scale-out");
+  if (out) out.textContent = `${val}%`;
+});
+document.getElementById("btn-save-host-prefs")?.addEventListener("click", async () => {
+  const next: GlobalSettings = {
+    ...hostSettings,
+    theme: (document.getElementById("pref-theme") as HTMLSelectElement).value as GlobalSettings["theme"],
+    density: (document.getElementById("pref-density") as HTMLSelectElement).value as GlobalSettings["density"],
+    font_scale: Number((document.getElementById("pref-font-scale") as HTMLInputElement).value) || 100,
+  };
+  try {
+    hostSettings = await invoke<GlobalSettings>("save_global_settings", { settings: next });
+    applyHostAppearance(hostSettings);
+    dlgHostPrefs.close();
+    showToast("success", "Preferencias guardadas.");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
   }
 });
 
@@ -1612,6 +1930,8 @@ async function initShell() {
     await handleDeepLink(e.payload);
   });
 
+  hostSettings = await invoke<GlobalSettings>("get_global_settings");
+  applyHostAppearance(hostSettings);
   await refreshModules();
   const bs = await invoke<BootstrapStatus>("bootstrap_status");
   if (!bs.ready) {
