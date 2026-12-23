@@ -7,6 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
+    "pack:examples": "python3 scripts/package-app.py --all",
+    "pack:app": "python3 scripts/package-app.py",
     "tauri": "tauri"
   },
   "dependencies": {
