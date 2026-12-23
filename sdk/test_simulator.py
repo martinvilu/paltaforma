@@ -84,6 +84,62 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             self.assertIn("Ficha Técnica: Mi Modulo", content)
             self.assertIn("SQLite (`principal`)", content)
 
+            # Fase 1 #46: Reproducible .palta packaging produces identical SHA-256
+            pkg1 = Path(tmp) / "out1.palta"
+            pkg2 = Path(tmp) / "out2.palta"
+            r_pack1 = subprocess.run(
+                [sys.executable, str(cli), "pack", str(mod_dir), "--out", str(pkg1)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            r_pack2 = subprocess.run(
+                [sys.executable, str(cli), "pack", str(mod_dir), "--out", str(pkg2)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_pack1.returncode, 0, r_pack1.stderr)
+            self.assertEqual(r_pack2.returncode, 0, r_pack2.stderr)
+            self.assertEqual(pkg1.read_bytes(), pkg2.read_bytes())
+
+    def test_cli_new_templates_and_size_validation(self):
+        cli = REPO_ROOT / "scripts" / "paltaforma-cli.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            # Fase 1 #47: All templates generate valid modules passing check
+            for tpl in ("basica", "reportes-typst", "iframe-sandbox"):
+                d = Path(tmp) / f"app-{tpl}"
+                r_new = subprocess.run(
+                    [sys.executable, str(cli), "new", f"Demo {tpl}", "--template", tpl, "--dir", str(d)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(r_new.returncode, 0, r_new.stderr)
+                r_chk = subprocess.run(
+                    [sys.executable, str(cli), "check", str(d)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(r_chk.returncode, 0, r_chk.stderr)
+                if tpl == "iframe-sandbox":
+                    self.assertTrue((d / "ui" / "index.html").is_file())
+
+            # Fase 1 #50: Uncompressed size limit warning (>80% of 50 MB)
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("paltaforma_cli", cli)
+            cli_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cli_mod)
+            sample_dir = Path(tmp) / "app-basica"
+            orig_limit = cli_mod.MAX_PACKAGE_UNCOMPRESSED_BYTES
+            try:
+                cli_mod.MAX_PACKAGE_UNCOMPRESSED_BYTES = 100
+                errs, _warns, _m = cli_mod.validate_module_dir(sample_dir)
+                self.assertTrue(any("50 MB" in e for e in errs))
+            finally:
+                cli_mod.MAX_PACKAGE_UNCOMPRESSED_BYTES = orig_limit
+
 
 if __name__ == "__main__":
     unittest.main()

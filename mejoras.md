@@ -5,13 +5,13 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 > [!NOTE]
 > Las **100 mejoras QoL iniciales (`v0.3.0`)** fueron completadas en su totalidad (`100 / 100`, commit `f51e1bc`). Este nuevo ledger parte de esa base consolidada y define los próximos **500 refinamientos** respetando siempre las invariantes de seguridad de `paltaforma` (sin `native.llm`, sin `native.crypto`, sin SVG inline no confiable en el DOM del shell y sin exponer rutas absolutas del SO a Python).
 
-## Progreso General del Ledger: **0 / 500** (0%)
+## Progreso General del Ledger: **50 / 500** (10%)
 
 ### Resumen por Fase (Prioridad de Ejecución)
 
 | Fase | Foco Principal | Rango | Prioridad | Progreso | Estado |
 | --- | --- | --- | --- | --- | --- |
-| **Fase 1** | Fricción cero en el uso diario | 1–50 | Crítica (P0) | 0 / 50 | Pendiente |
+| **Fase 1** | Fricción cero en el uso diario | 1–50 | Crítica (P0) | 50 / 50 | Completada |
 | **Fase 2** | Productividad con teclado y flujos rápidos | 51–100 | Crítica (P0) | 0 / 50 | Pendiente |
 | **Fase 3** | Tablas, formularios y carga masiva inteligente | 101–150 | Alta (P1) | 0 / 50 | Pendiente |
 | **Fase 4** | Redacción avanzada y análisis visual | 151–200 | Alta (P1) | 0 / 50 | Pendiente |
@@ -26,110 +26,110 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 | Tipo | Código | Ítems por Fase | Total | Progreso |
 | --- | --- | --- | --- | --- |
-| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 0 / 50 |
-| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 0 / 50 |
-| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 0 / 50 |
-| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 0 / 50 |
-| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 0 / 50 |
-| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 0 / 50 |
-| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 0 / 50 |
-| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 0 / 50 |
-| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 0 / 50 |
-| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 0 / 50 |
+| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 5 / 50 |
+| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 5 / 50 |
+| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 5 / 50 |
+| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 5 / 50 |
+| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 5 / 50 |
+| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 5 / 50 |
+| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 5 / 50 |
+| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 5 / 50 |
+| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 5 / 50 |
+| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 5 / 50 |
 
 ---
 
-## Fase 1 — Fricción cero en el uso diario (1–50) — **0 / 50** (Prioridad: P0 Crítica)
+## Fase 1 — Fricción cero en el uso diario (1–50) — **50 / 50** (Prioridad: P0 Crítica)
 
 ### 1. Shell, Lanzador y Navegación (`Shell`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `[ ]` | Enfoque automático en el buscador del lanzador | Al volver a «Apps», enfocar `#launcher-search` si empezás a tipear cualquier letra. | P0 | Bajo |
-| 2 | `[ ]` | Menú contextual con clic derecho en tarjetas del lanzador | Permitir abrir en perfil específico, abrir en modo seguro, fijar favorita o ir directo a Ajustes. | P0 | Bajo |
-| 3 | `[ ]` | Reordenar aplicaciones favoritas arrastrando tarjetas | Arrastrar y soltar tus apps fijadas para definir el orden exacto del lanzador. | P0 | Medio |
-| 4 | `[ ]` | Indicador de versión y última apertura en cada tarjeta | Mostrar `vX.Y.Z` y fecha relativa («Hace 2 h») de forma discreta al pie de cada tarjeta. | P0 | Bajo |
-| 5 | `[ ]` | Volver al lanzador con `Alt+Home` o botón «Atrás» del mouse | Soportar navegación atrás/adelante estándar del mouse entre lanzador y app activa. | P0 | Bajo |
+| 1 | `[x]` | Enfoque automático en el buscador del lanzador | Al volver a «Apps», enfocar `#launcher-search` si empezás a tipear cualquier letra. | P0 | Bajo |
+| 2 | `[x]` | Menú contextual con clic derecho en tarjetas del lanzador | Permitir abrir en perfil específico, abrir en modo seguro, fijar favorita o ir directo a Ajustes. | P0 | Bajo |
+| 3 | `[x]` | Reordenar aplicaciones favoritas arrastrando tarjetas | Arrastrar y soltar tus apps fijadas para definir el orden exacto del lanzador. | P0 | Medio |
+| 4 | `[x]` | Indicador de versión y última apertura en cada tarjeta | Mostrar `vX.Y.Z` y fecha relativa («Hace 2 h») de forma discreta al pie de cada tarjeta. | P0 | Bajo |
+| 5 | `[x]` | Volver al lanzador con `Alt+Home` o botón «Atrás» del mouse | Soportar navegación atrás/adelante estándar del mouse entre lanzador y app activa. | P0 | Bajo |
 
 ### 2. Paleta `Ctrl+K`, Atajos y Bandeja (`Atajos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 6 | `[ ]` | Mostrar el atajo de teclado a la derecha de cada ítem en `Ctrl+K` | Renderizar chips `<kbd>` con el atajo real (`Alt+1`, `Ctrl+R`, etc.) junto a cada comando. | P0 | Bajo |
-| 7 | `[ ]` | Ejecutar acción secundaria en `Ctrl+K` con `Shift+Enter` | Abrir una app en modo seguro o en perfil alterno sin cerrar la paleta principal. | P0 | Bajo |
-| 8 | `[ ]` | Hoja de referencia rápida de atajos (`?` o `Ctrl+/`) | Modal ordenado por contexto con todos los atajos del shell, tablas y editor Markdown. | P0 | Bajo |
-| 9 | `[ ]` | Acción «Cerrar todas las instancias tibias» en la bandeja | Liberar toda la RAM de Workers abiertos en un solo clic desde el ícono del System Tray. | P0 | Bajo |
-| 10 | `[ ]` | Confirmar antes de salir si hay tareas en curso | Si cerrás el host durante un respaldo o descarga, mostrar confirmación clara en rioplatense. | P0 | Bajo |
+| 6 | `[x]` | Mostrar el atajo de teclado a la derecha de cada ítem en `Ctrl+K` | Renderizar chips `<kbd>` con el atajo real (`Alt+1`, `Ctrl+R`, etc.) junto a cada comando. | P0 | Bajo |
+| 7 | `[x]` | Ejecutar acción secundaria en `Ctrl+K` con `Shift+Enter` | Abrir una app en modo seguro o en perfil alterno sin cerrar la paleta principal. | P0 | Bajo |
+| 8 | `[x]` | Hoja de referencia rápida de atajos (`?` o `Ctrl+/`) | Modal ordenado por contexto con todos los atajos del shell, tablas y editor Markdown. | P0 | Bajo |
+| 9 | `[x]` | Acción «Cerrar todas las instancias tibias» en la bandeja | Liberar toda la RAM de Workers abiertos en un solo clic desde el ícono del System Tray. | P0 | Bajo |
+| 10 | `[x]` | Confirmar antes de salir si hay tareas en curso | Si cerrás el host durante un respaldo o descarga, mostrar confirmación clara en rioplatense. | P0 | Bajo |
 
 ### 3. Controles, Formularios y Tablas (`Controles`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 11 | `[ ]` | Enfoque automático en el primer campo al abrir una vista `form` | Permitir empezar a cargar datos apenas abrís la pestaña sin tocar el mouse. | P0 | Bajo |
-| 12 | `[ ]` | Aviso al cambiar de pestaña con formulario modificado sin enviar | Mostrar indicador sutil de «Borrador sin guardar» en la pestaña mientras haya cambios pendientes. | P0 | Bajo |
-| 13 | `[ ]` | Botón «Limpiar búsqueda» dentro del filtro de `data_table` | Botón `×` rápido y tecla `Escape` para vaciar el buscador de la tabla al instante. | P0 | Bajo |
-| 14 | `[ ]` | Recordar el criterio de ordenamiento de cada `data_table` | Persistir columna y dirección (`asc`/`desc`) por vista en `localStorage`. | P0 | Bajo |
-| 15 | `[ ]` | Encabezado fijo (*sticky header*) al scrollear tablas largas | Mantener visibles los títulos de columna cuando una tabla supera la altura de la pantalla. | P0 | Bajo |
+| 11 | `[x]` | Enfoque automático en el primer campo al abrir una vista `form` | Permitir empezar a cargar datos apenas abrís la pestaña sin tocar el mouse. | P0 | Bajo |
+| 12 | `[x]` | Aviso al cambiar de pestaña con formulario modificado sin enviar | Mostrar indicador sutil de «Borrador sin guardar» en la pestaña mientras haya cambios pendientes. | P0 | Bajo |
+| 13 | `[x]` | Botón «Limpiar búsqueda» dentro del filtro de `data_table` | Botón `×` rápido y tecla `Escape` para vaciar el buscador de la tabla al instante. | P0 | Bajo |
+| 14 | `[x]` | Recordar el criterio de ordenamiento de cada `data_table` | Persistir columna y dirección (`asc`/`desc`) por vista en `localStorage`. | P0 | Bajo |
+| 15 | `[x]` | Encabezado fijo (*sticky header*) al scrollear tablas largas | Mantener visibles los títulos de columna cuando una tabla supera la altura de la pantalla. | P0 | Bajo |
 
 ### 4. Markdown, Redacción y Visualización (`Visualización`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 16 | `[ ]` | Botón «Copiar código» en cada bloque de código Markdown | Agregar botón superior derecho para copiar snippets de cualquier vista o vista previa Markdown. | P0 | Bajo |
-| 17 | `[ ]` | Pegar URL sobre texto seleccionado en `markdown-editor` | Si pegás un enlace `https://...` con texto seleccionado, convertirlo automáticamente en `[texto](url)`. | P0 | Bajo |
-| 18 | `[ ]` | Contador de tiempo estimado de lectura en vistas `markdown` | Mostrar «~3 min de lectura» junto al buscador interno de documentos largos. | P0 | Bajo |
-| 19 | `[ ]` | Estado vacío amigable en gráficos SVG sin datos | Mostrar una ilustración limpia con mensaje explicativo en lugar de un lienzo en blanco. | P0 | Bajo |
-| 20 | `[ ]` | Alternar visibilidad de series haciendo clic en la leyenda del gráfico | Permitir ocultar/mostrar barras o sectores de dona desde su leyenda interactiva. | P0 | Medio |
+| 16 | `[x]` | Botón «Copiar código» en cada bloque de código Markdown | Agregar botón superior derecho para copiar snippets de cualquier vista o vista previa Markdown. | P0 | Bajo |
+| 17 | `[x]` | Pegar URL sobre texto seleccionado en `markdown-editor` | Si pegás un enlace `https://...` con texto seleccionado, convertirlo automáticamente en `[texto](url)`. | P0 | Bajo |
+| 18 | `[x]` | Contador de tiempo estimado de lectura en vistas `markdown` | Mostrar «~3 min de lectura» junto al buscador interno de documentos largos. | P0 | Bajo |
+| 19 | `[x]` | Estado vacío amigable en gráficos SVG sin datos | Mostrar una ilustración limpia con mensaje explicativo en lugar de un lienzo en blanco. | P0 | Bajo |
+| 20 | `[x]` | Alternar visibilidad de series haciendo clic en la leyenda del gráfico | Permitir ocultar/mostrar barras o sectores de dona desde su leyenda interactiva. | P0 | Medio |
 
 ### 5. Perfiles, SQLite y Respaldos `.appbackup` (`Datos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 21 | `[ ]` | Botón «Mostrar/Ocultar contraseña» en campos de cifrado `.appbackup` | Alternar visibilidad del texto para verificar la clave sin errores antes de guardar. | P0 | Bajo |
-| 22 | `[ ]` | Sugerir nombre de archivo `.appbackup` con nombre legible de la app | Usar `estudio-facturacion-estudio-2026-12-23.appbackup` en vez del ID técnico completo. | P0 | Bajo |
-| 23 | `[ ]` | Confirmación de doble paso al eliminar un perfil no vacío | Pedir escribir el nombre del perfil antes de borrar su SQLite y archivos privados. | P0 | Bajo |
-| 24 | `[ ]` | Mostrar cantidad de registros aproximada junto al tamaño SQLite | En «Mis datos», indicar cuántas tablas y filas tiene cada base del perfil activo. | P0 | Bajo |
-| 25 | `[ ]` | Barra visual de porcentaje usado sobre la cuota `max_size_mb` | Mostrar progreso verde/amarillo/rojo para ver de un vistazo cuánto espacio SQLite queda libre. | P0 | Bajo |
+| 21 | `[x]` | Botón «Mostrar/Ocultar contraseña» en campos de cifrado `.appbackup` | Alternar visibilidad del texto para verificar la clave sin errores antes de guardar. | P0 | Bajo |
+| 22 | `[x]` | Sugerir nombre de archivo `.appbackup` con nombre legible de la app | Usar `estudio-facturacion-estudio-2026-12-23.appbackup` en vez del ID técnico completo. | P0 | Bajo |
+| 23 | `[x]` | Confirmación de doble paso al eliminar un perfil no vacío | Pedir escribir el nombre del perfil antes de borrar su SQLite y archivos privados. | P0 | Bajo |
+| 24 | `[x]` | Mostrar cantidad de registros aproximada junto al tamaño SQLite | En «Mis datos», indicar cuántas tablas y filas tiene cada base del perfil activo. | P0 | Bajo |
+| 25 | `[x]` | Barra visual de porcentaje usado sobre la cuota `max_size_mb` | Mostrar progreso verde/amarillo/rojo para ver de un vistazo cuánto espacio SQLite queda libre. | P0 | Bajo |
 
 ### 6. Typst, Plantillas, Vista Previa e Impresión (`Typst`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 26 | `[ ]` | Atajos `+`, `-` y `0` para zoom dentro de la Vista previa | Ajustar zoom rápidamente con el teclado y `Ctrl+P` para disparar impresión directa. | P0 | Bajo |
-| 27 | `[ ]` | Navegación por páginas con flechas `←` / `→` en Vista previa | Saltar de página en página o desplazarse a la siguiente miniatura con teclado. | P0 | Bajo |
-| 28 | `[ ]` | Recordar el último preset y estándar PDF elegido por perfil | Al abrir la vista previa de nuevo, preseleccionar el último papel y estándar usados. | P0 | Bajo |
-| 29 | `[ ]` | Vista previa del logo actual dentro de «Ajustes de membrete» | Mostrar una miniatura `blob:` del logo cargado y botón «Quitar logo» sin tocar archivos. | P0 | Bajo |
-| 30 | `[ ]` | Indicador de «Compilando vista previa…» sin parpadeo | Mantener la imagen anterior atenuada mientras Typst recompila el borrador en vivo. | P0 | Bajo |
+| 26 | `[x]` | Atajos `+`, `-` y `0` para zoom dentro de la Vista previa | Ajustar zoom rápidamente con el teclado y `Ctrl+P` para disparar impresión directa. | P0 | Bajo |
+| 27 | `[x]` | Navegación por páginas con flechas `←` / `→` en Vista previa | Saltar de página en página o desplazarse a la siguiente miniatura con teclado. | P0 | Bajo |
+| 28 | `[x]` | Recordar el último preset y estándar PDF elegido por perfil | Al abrir la vista previa de nuevo, preseleccionar el último papel y estándar usados. | P0 | Bajo |
+| 29 | `[x]` | Vista previa del logo actual dentro de «Ajustes de membrete» | Mostrar una miniatura `blob:` del logo cargado y botón «Quitar logo» sin tocar archivos. | P0 | Bajo |
+| 30 | `[x]` | Indicador de «Compilando vista previa…» sin parpadeo | Mantener la imagen anterior atenuada mientras Typst recompila el borrador en vivo. | P0 | Bajo |
 
 ### 7. Archivos, Carpetas `folder_id` y Drag & Drop (`Archivos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 31 | `[ ]` | Mostrar tamaño y fecha de modificación en el explorador de `files/` | Ordenar archivos privados por nombre, tamaño o fecha dentro de «Mis datos». | P0 | Bajo |
-| 32 | `[ ]` | Filtro rápido por nombre en el explorador de archivos privados | Encontrar un adjunto específico cuando el perfil acumula decenas de archivos en `files/`. | P0 | Bajo |
-| 33 | `[ ]` | Indicar carpeta destino resumida en el toast tras guardar archivo | Mostrar el nombre de la carpeta final (sin exponerla a Python) junto al botón «Mostrar en el explorador». | P0 | Bajo |
-| 34 | `[ ]` | Permitir arrastrar archivos directamente sobre un control `file-picker` | Aceptar soltado sobre el campo puntual del formulario además de la ventana global. | P0 | Medio |
-| 35 | `[ ]` | Revalidar permisos de carpetas persistentes al abrir Ajustes | Marcar con aviso si una carpeta `folder_id` fue movida o borrada en el sistema operativo. | P0 | Bajo |
+| 31 | `[x]` | Mostrar tamaño y fecha de modificación en el explorador de `files/` | Ordenar archivos privados por nombre, tamaño o fecha dentro de «Mis datos». | P0 | Bajo |
+| 32 | `[x]` | Filtro rápido por nombre en el explorador de archivos privados | Encontrar un adjunto específico cuando el perfil acumula decenas de archivos en `files/`. | P0 | Bajo |
+| 33 | `[x]` | Indicar carpeta destino resumida en el toast tras guardar archivo | Mostrar el nombre de la carpeta final (sin exponerla a Python) junto al botón «Mostrar en el explorador». | P0 | Bajo |
+| 34 | `[x]` | Permitir arrastrar archivos directamente sobre un control `file-picker` | Aceptar soltado sobre el campo puntual del formulario además de la ventana global. | P0 | Medio |
+| 35 | `[x]` | Revalidar permisos de carpetas persistentes al abrir Ajustes | Marcar con aviso si una carpeta `folder_id` fue movida o borrada en el sistema operativo. | P0 | Bajo |
 
 ### 8. Red, Offline, Llavero y Privacidad (`Red`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 36 | `[ ]` | Detectar desconexión de red del sistema (`navigator.onLine`) | Mostrar indicador discreto en la barra superior cuando el equipo pierde conectividad física. | P0 | Bajo |
-| 37 | `[ ]` | Explicación en lenguaje claro al aprobar un dominio `allow_user_urls` | Mostrar host, protocolo HTTPS y aclarar que podés revocarlo cuando quieras en Ajustes. | P0 | Bajo |
-| 38 | `[ ]` | Botón «Limpiar historial de auditoría de red» en Ajustes | Vaciar el log en memoria de la sesión actual con un clic. | P0 | Bajo |
-| 39 | `[ ]` | Aviso explícito cuando una petición falla por falta de credencial | Incluir botón directo «Abrir credenciales» en el toast si el error refiere a un `auth_profile` vacío. | P0 | Bajo |
-| 40 | `[ ]` | Resumen de privacidad al pasar el mouse por tarjetas del lanzador | Mostrar badge compacto «Local» o «Red» en cada tarjeta antes de abrir la aplicación. | P0 | Bajo |
+| 36 | `[x]` | Detectar desconexión de red del sistema (`navigator.onLine`) | Mostrar indicador discreto en la barra superior cuando el equipo pierde conectividad física. | P0 | Bajo |
+| 37 | `[x]` | Explicación en lenguaje claro al aprobar un dominio `allow_user_urls` | Mostrar host, protocolo HTTPS y aclarar que podés revocarlo cuando quieras en Ajustes. | P0 | Bajo |
+| 38 | `[x]` | Botón «Limpiar historial de auditoría de red» en Ajustes | Vaciar el log en memoria de la sesión actual con un clic. | P0 | Bajo |
+| 39 | `[x]` | Aviso explícito cuando una petición falla por falta de credencial | Incluir botón directo «Abrir credenciales» en el toast si el error refiere a un `auth_profile` vacío. | P0 | Bajo |
+| 40 | `[x]` | Resumen de privacidad al pasar el mouse por tarjetas del lanzador | Mostrar badge compacto «Local» o «Red» en cada tarjeta antes de abrir la aplicación. | P0 | Bajo |
 
 ### 9. Rendimiento, Recuperación y Accesibilidad (`Estabilidad`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 41 | `[ ]` | Trampa de foco consistente en todos los `<dialog>` nativos | Garantizar restauración del foco al elemento disparador al cerrar cualquier modal con `Esc`. | P0 | Bajo |
-| 42 | `[ ]` | Anuncios `aria-live="assertive"` solo para errores críticos | Evitar que notificaciones informativas interrumpan lectores de pantalla innecesariamente. | P0 | Bajo |
-| 43 | `[ ]` | Mostrar barra de carga indeterminada si una acción tarda > 400 ms | Dar feedback inmediato en acciones SQLite/Python largas sin parpadear en acciones instantáneas. | P0 | Bajo |
-| 44 | `[ ]` | Recuperación en 1 clic si falla el bootstrap por corte de luz | Botón «Continuar desde donde quedó» destacando cuántos artefactos ya están verificados. | P0 | Bajo |
-| 45 | `[ ]` | Conservar el scroll vertical de cada pestaña al alternar vistas | Al volver a una pestaña de tabla o dashboard, restaurar la posición donde estabas leyendo. | P0 | Bajo |
+| 41 | `[x]` | Trampa de foco consistente en todos los `<dialog>` nativos | Garantizar restauración del foco al elemento disparador al cerrar cualquier modal con `Esc`. | P0 | Bajo |
+| 42 | `[x]` | Anuncios `aria-live="assertive"` solo para errores críticos | Evitar que notificaciones informativas interrumpan lectores de pantalla innecesariamente. | P0 | Bajo |
+| 43 | `[x]` | Mostrar barra de carga indeterminada si una acción tarda > 400 ms | Dar feedback inmediato en acciones SQLite/Python largas sin parpadear en acciones instantáneas. | P0 | Bajo |
+| 44 | `[x]` | Recuperación en 1 clic si falla el bootstrap por corte de luz | Botón «Continuar desde donde quedó» destacando cuántos artefactos ya están verificados. | P0 | Bajo |
+| 45 | `[x]` | Conservar el scroll vertical de cada pestaña al alternar vistas | Al volver a una pestaña de tabla o dashboard, restaurar la posición donde estabas leyendo. | P0 | Bajo |
 
 ### 10. DX, CLI, SDK Python y Ecosistema (`DX`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 46 | `[ ]` | Subcomando `paltaforma pack <carpeta>` en `paltaforma-cli.py` | Ejecutar `check` automáticamente y empaquetar `.palta` reproducible con timestamps normalizados. | P0 | Bajo |
-| 47 | `[ ]` | Plantillas seleccionables en `paltaforma new --template` | Permitir elegir base `basica`, `crud-sqlite`, `reportes-typst` o `iframe-sandbox`. | P0 | Bajo |
-| 48 | `[ ]` | Botón «Copiar traceback» en la Consola Python (Dev) | Copiar el último error Python formateado para pegarlo en el editor o issue tracker. | P0 | Bajo |
-| 49 | `[ ]` | Filtro por `stdout` / `stderr` y búsqueda en la Consola Python | Aislar errores de Python entre muchos `print()` de depuración. | P0 | Bajo |
-| 50 | `[ ]` | Validación de tamaño total descomprimido en `paltaforma check` | Advertir si el paquete se acerca al límite de 10 MB comprimido / 50 MB descomprimido. | P0 | Bajo |
+| 46 | `[x]` | Subcomando `paltaforma pack <carpeta>` en `paltaforma-cli.py` | Ejecutar `check` automáticamente y empaquetar `.palta` reproducible con timestamps normalizados. | P0 | Bajo |
+| 47 | `[x]` | Plantillas seleccionables en `paltaforma new --template` | Permitir elegir base `basica`, `crud-sqlite`, `reportes-typst` o `iframe-sandbox`. | P0 | Bajo |
+| 48 | `[x]` | Botón «Copiar traceback» en la Consola Python (Dev) | Copiar el último error Python formateado para pegarlo en el editor o issue tracker. | P0 | Bajo |
+| 49 | `[x]` | Filtro por `stdout` / `stderr` y búsqueda en la Consola Python | Aislar errores de Python entre muchos `print()` de depuración. | P0 | Bajo |
+| 50 | `[x]` | Validación de tamaño total descomprimido en `paltaforma check` | Advertir si el paquete se acerca al límite de 10 MB comprimido / 50 MB descomprimido. | P0 | Bajo |
 
 ---
 
