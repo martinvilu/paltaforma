@@ -1,6 +1,12 @@
-# paltaforma
+<p align="center">
+  <img src="./icono.jpeg" alt="Logo oficial de paltaforma" width="140" />
+</p>
 
-Aplicación de escritorio multiplataforma (Windows, macOS y Linux) construida con **Tauri v2** (Rust) y **Pyodide** (CPython en WebAssembly) para ejecutar aplicaciones simples escritas en Python en un entorno aislado, con persistencia local en SQLite, exportación de informes PDF con **Typst** y acceso controlado a archivos locales y APIs HTTPS — sin exigir que el usuario final instale Python ni use la terminal.
+<h1 align="center">paltaforma</h1>
+
+<p align="center">
+  Aplicación de escritorio multiplataforma (Windows, macOS y Linux) construida con <strong>Tauri v2</strong> (Rust) y <strong>Pyodide</strong> (CPython en WebAssembly) para ejecutar <strong>Paltapps</strong> escritas en Python en un entorno aislado, con SQLite local, informes PDF con <strong>Typst</strong> y acceso controlado a archivos y APIs HTTPS — sin exigir que el usuario final instale Python ni use la terminal.
+</p>
 
 ## Estado actual (Fases 1, 2 y 3 — `v0.3.0`)
 
@@ -21,7 +27,7 @@ El repositorio implementa las **Fases 1, 2 y 3** definidas en [SPEC.md](SPEC.md)
   - Respaldo y restauración portable `.appbackup` por perfil (plano o **cifrado** con `XChaCha20-Poly1305` + `Argon2id` + AAD, verificación SHA-256 y `PRAGMA integrity_check`).
 - **Shell WebView y Worker (`src/`):**
   - Proxy IPC en el hilo principal con `Map` privado en clausura JS, soporte multiperfil concurrente, tope de 3 Workers tibios, **suspensión automática por inactividad**, *heartbeat* con botón **Abrir en modo seguro** y canal binario.
-  - Paleta rápida `Ctrl+K` / `Cmd+K`, soporte `sandboxed_iframe` por `postMessage`, selector y gestor de perfiles, **Vista previa de impresión** segura (`<img src="blob:...">`), **Gestor de plantillas Typst** (`templates/*.typ` + paquetes `@preview/*` verificados por SHA-256), historial de mensajes, credenciales en llavero y visor de actividad de red.
+  - Barra superior simplificada, barra de estado compacta inferior (estado en vivo, privacidad, interruptor sin conexión y acceso a consola), modal unificado de **Ajustes** en pestañas (**Configuración y permisos** + **Mis datos y respaldos**), modal unificado de **Mensajes y consola Python** (`stdout`/`stderr`), paleta rápida `Ctrl+K`, soporte `sandboxed_iframe`, selector y gestor de perfiles con color distintivo, **Vista previa de impresión** segura (`<img src="blob:...">`) y **Gestor de plantillas Typst**.
   - Paquete de controles declarativos (`src/controls/`) con visualización, carga de datos y editor Markdown dividido en tiempo real.
 - **Aplicaciones de ejemplo (`examples/`):**
   - `examples/gestor-gastos/`: aplicación piloto de gastos con SQLite, consulta HTTPS y PDF.
@@ -73,12 +79,32 @@ npm run pack:app -- examples/gestor-gastos
 
 Esto genera `dist-apps/gestor-gastos-1.0.0.palta` y `dist-apps/kitchen-sink-1.0.0.palta`. Después abrís `paltaforma`, hacés clic en **Instalar paquete (.palta)** y elegís el archivo.
 
+## Sitio en GitHub Pages: Landing, Directorio de Paltapps y Manual
+
+El repositorio incluye un sitio estático listo para publicar en **GitHub Pages** (`site/`) junto con su workflow automático (`.github/workflows/pages.yml`) y generador de metadata (`scripts/build-pages-directory.py`):
+
+- **Landing page (`site/index.html`):** presentación del proyecto, propuesta *local-first* y Paltapps destacadas.
+- **Directorio de Paltapps (`site/directorio.html`):** catálogo filtrable por categoría y nivel de privacidad, con copia de SHA-256 y descarga directa de `.palta`.
+- **Metadata oficial (`site/registry.json` + `site/paltapps-metadata.json`):** compatible directamente con el verificador `minisign` del host Rust (`src-tauri/src/registry.rs`).
+- **Manual completo (`site/manual.html`):** guía en español rioplatense para usuarios finales y desarrolladores de módulos Python.
+
+```bash
+# Generar paquetes .palta + registry.json + paltapps-metadata.json en site/
+npm run build:pages
+
+# Previsualizar localmente el sitio de GitHub Pages
+python3 -m http.server 8080 --directory site
+```
+
+Ver arquitectura completa, firma `minisign` y pasos de despliegue en [docs/github-pages.md](docs/github-pages.md).
+
 ## Documentación
 
 | Documento | Contenido |
 | --- | --- |
 | [SPEC.md](SPEC.md) | Especificación técnica normativa (RFC v3.0 — Fases 1, 2 y 3 implementadas). |
-| [mejoras.md](mejoras.md) | Catálogo priorizado de 100 mejoras de calidad de vida (QoL) en 10 categorías. |
+| [mejoras.md](mejoras.md) | Roadmap y ledger de 500 mejoras de calidad de vida (QoL) priorizadas en 10 fases y agrupadas por tipo. |
+| [docs/github-pages.md](docs/github-pages.md) | Propuesta y guía operativa de GitHub Pages (Landing, Directorio de Paltapps con `registry.json` y Manual). |
 | [docs/architecture.md](docs/architecture.md) | Arquitectura de capas, protocolo IPC, ciclo de vida de Workers, *bootstrap* y estructura en disco. |
 | [docs/security.md](docs/security.md) | Modelo de amenazas, TCB, políticas CSP, sandbox SQLite, anti-SSRF, Powerbox y validación `.zip`/`.appbackup`. |
 | [docs/module-development.md](docs/module-development.md) | Guía para crear módulos Python: `module.toml`, API de `host_sdk`, UI declarativa y empaquetado. |
