@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """
-CLI para desarrolladores de paltaforma (QoL #91, #94, #100).
+CLI para desarrolladores de paltaforma (QoL #91, #94, #100 + Fase 1 #46, #47, #50).
 
 Comandos:
-  python3 scripts/paltaforma-cli.py new <nombre> [--id org.ejemplo.miapp] [--dir ruta]
+  python3 scripts/paltaforma-cli.py new <nombre> [--template basica|crud-sqlite|reportes-typst|iframe-sandbox] [--id org.ejemplo.miapp] [--dir ruta]
   python3 scripts/paltaforma-cli.py check <carpeta_modulo>
+  python3 scripts/paltaforma-cli.py pack <carpeta_modulo> [--out paquete.palta]
   python3 scripts/paltaforma-cli.py docs <carpeta_modulo> [--out FICHA.md]
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import struct
 import sys
 import tomllib
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -26,7 +29,14 @@ MODULE_ID_RE = re.compile(r"^[a-z0-9]+(\.[a-z0-9-]+){2,}$")
 SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 PKG_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+")
 MAX_ICON_BYTES = 128 * 1024
+MAX_PACKAGE_COMPRESSED_BYTES = 10 * 1024 * 1024
+MAX_PACKAGE_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+MAX_PACKAGE_FILES = 1000
+REPRODUCIBLE_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+IGNORED_DIR_NAMES = {"__pycache__", ".git", ".venv", "node_modules", ".pytest_cache"}
+IGNORED_FILE_SUFFIXES = {".pyc", ".pyo", ".palta"}
+VALID_TEMPLATES = ("basica", "crud-sqlite", "reportes-typst", "iframe-sandbox")
 
 
 def make_solid_png(width: int = 64, height: int = 64, rgb: tuple[int, int, int] = (45, 106, 79)) -> bytes:
@@ -58,6 +68,7 @@ def slugify(name: str) -> str:
 def cmd_new(args: argparse.Namespace) -> int:
     name = args.name.strip()
     slug = slugify(name)
+    template = getattr(args, "template", "crud-sqlite") or "crud-sqlite"
     module_id = args.id or f"org.ejemplo.{slug}"
     if not MODULE_ID_RE.match(module_id):
         print(f"Error: module.id inválido '{module_id}' (usá formato DNS inverso, ej. org.ejemplo.{slug}).", file=sys.stderr)
@@ -71,7 +82,194 @@ def cmd_new(args: argparse.Namespace) -> int:
     (target / "assets").mkdir(parents=True, exist_ok=True)
     (target / "assets" / "icon.png").write_bytes(make_solid_png())
 
-    manifest = f'''[module]
+    if template == "basica":
+        manifest = f'''[module]
+id = "{module_id}"
+name = "{name}"
+summary = "Aplicación básica generada con paltaforma-cli."
+category = "Utilidades"
+keywords = ["{slug}", "paltaforma"]
+version = "0.1.0"
+min_host_version = "0.3.0"
+entry = "main.py"
+icon = "assets/icon.png"
+supports_profiles = true
+
+[runtime]
+python_api = "3.12"
+dependencies = []
+
+[ui]
+mode = "declarative"
+'''
+        main_py = f'''async def init():
+    return None
+
+
+async def get_ui_schema():
+    return {{
+        "views": [
+            {{
+                "id": "inicio",
+                "title": "Inicio",
+                "type": "markdown",
+                "content": "# {name}\\n\\nAplicación mínima sin permisos externos lista para extender.",
+            }},
+            {{
+                "id": "saludo",
+                "title": "Saludo",
+                "type": "form",
+                "action": "saludar",
+                "submit_label": "Ejecutar",
+                "input_schema": {{
+                    "type": "object",
+                    "required": ["texto"],
+                    "properties": {{
+                        "texto": {{"type": "string", "title": "Mensaje", "minLength": 1}}
+                    }},
+                }},
+            }},
+        ]
+    }}
+
+
+async def run_action(action: str, payload: dict):
+    if action == "saludar":
+        msg = str(payload.get("texto", "")).strip()
+        return {{"type": "notification", "level": "success", "message": f"Recibido: {{msg}}"}}
+    return {{"type": "notification", "level": "warning", "message": f"Acción desconocida: {{action}}"}}
+'''
+    elif template == "reportes-typst":
+        manifest = f'''[module]
+id = "{module_id}"
+name = "{name}"
+summary = "Aplicación de informes PDF/Typst generada con paltaforma-cli."
+category = "Informes"
+keywords = ["{slug}", "typst", "pdf", "paltaforma"]
+version = "0.1.0"
+min_host_version = "0.3.0"
+entry = "main.py"
+icon = "assets/icon.png"
+supports_profiles = true
+
+[runtime]
+python_api = "3.12"
+dependencies = []
+
+[ui]
+mode = "declarative"
+
+[permissions.typst]
+enabled = true
+allowed_templates = ["@platform/report:1.0", "@platform/table:1.0"]
+allowed_standards = ["1.7", "a-2b"]
+'''
+        main_py = f'''async def init():
+    return None
+
+
+async def get_ui_schema():
+    return {{
+        "views": [
+            {{
+                "id": "informe",
+                "title": "Generar informe PDF",
+                "type": "form",
+                "action": "previsualizar",
+                "submit_label": "Abrir vista previa PDF",
+                "input_schema": {{
+                    "type": "object",
+                    "required": ["titulo"],
+                    "properties": {{
+                        "titulo": {{"type": "string", "title": "Título del informe", "default": "{name}"}},
+                        "resumen": {{"type": "string", "title": "Resumen ejecutivo", "format": "textarea"}},
+                    }},
+                }},
+            }}
+        ]
+    }}
+
+
+async def run_action(action: str, payload: dict):
+    if action == "previsualizar":
+        titulo = str(payload.get("titulo", "{name}")).strip() or "{name}"
+        resumen = str(payload.get("resumen", "Documento generado desde paltaforma.")).strip()
+        return {{
+            "type": "print_preview",
+            "template": "@platform/report:1.0",
+            "suggested_name": "{slug}-informe.pdf",
+            "data": {{
+                "title": titulo,
+                "subtitle": "Informe generado en entorno local",
+                "sections": [{{"heading": "Resumen", "body": resumen}}],
+            }},
+        }}
+    return {{"type": "notification", "level": "warning", "message": f"Acción desconocida: {{action}}"}}
+'''
+    elif template == "iframe-sandbox":
+        (target / "ui").mkdir(parents=True, exist_ok=True)
+        manifest = f'''[module]
+id = "{module_id}"
+name = "{name}"
+summary = "Aplicación con interfaz HTML aislada (sandboxed_iframe) generada con paltaforma-cli."
+category = "Utilidades"
+keywords = ["{slug}", "iframe", "paltaforma"]
+version = "0.1.0"
+min_host_version = "0.3.0"
+entry = "main.py"
+icon = "assets/icon.png"
+supports_profiles = true
+
+[runtime]
+python_api = "3.12"
+dependencies = []
+
+[ui]
+mode = "sandboxed_iframe"
+entry = "ui/index.html"
+'''
+        main_py = f'''async def init():
+    return None
+
+
+async def get_ui_schema():
+    return {{"views": []}}
+
+
+async def run_action(action: str, payload: dict):
+    if action == "ping":
+        return {{"ok": True, "echo": payload.get("texto", "hola desde Python")}}
+    return {{"ok": False, "error": f"Acción desconocida: {{action}}"}}
+'''
+        iframe_html = f'''<!doctype html>
+<html lang="es-AR">
+  <head>
+    <meta charset="UTF-8" />
+    <title>{name}</title>
+    <style>
+      body {{ font-family: system-ui, sans-serif; padding: 16px; color: #1b2620; }}
+      button {{ padding: 8px 14px; border-radius: 8px; border: 1px solid #2d6a4f; background: #2d6a4f; color: #fff; cursor: pointer; }}
+      pre {{ background: #f3f7f4; padding: 12px; border-radius: 8px; }}
+    </style>
+  </head>
+  <body>
+    <h1>{name}</h1>
+    <p>Interfaz aislada conectada a Python vía <code>window.paltaforma.runAction()</code>.</p>
+    <button id="btn-ping" type="button">Probar conexión con Python</button>
+    <pre id="out">(sin respuesta todavía)</pre>
+    <script>
+      document.getElementById("btn-ping").addEventListener("click", async () => {{
+        const res = await window.paltaforma.runAction("ping", {{ texto: "¡Hola paltaforma!" }});
+        document.getElementById("out").textContent = JSON.stringify(res, null, 2);
+      }});
+    </script>
+  </body>
+</html>
+'''
+        (target / "ui" / "index.html").write_text(iframe_html, encoding="utf-8")
+    else:
+        # Default: crud-sqlite
+        manifest = f'''[module]
 id = "{module_id}"
 name = "{name}"
 summary = "Aplicación generada con paltaforma-cli."
@@ -94,9 +292,7 @@ mode = "declarative"
 mode = "read_write"
 max_size_mb = 50
 '''
-    (target / "module.toml").write_text(manifest, encoding="utf-8")
-
-    main_py = f'''import host
+        main_py = f'''import host
 
 
 async def init():
@@ -165,6 +361,8 @@ async def run_action(action: str, payload: dict):
         }}
     return {{"type": "notification", "level": "warning", "message": f"Acción desconocida: {{action}}"}}
 '''
+
+    (target / "module.toml").write_text(manifest, encoding="utf-8")
     (target / "main.py").write_text(main_py, encoding="utf-8")
 
     test_py = '''import asyncio
@@ -181,7 +379,7 @@ from host_simulator import install_simulator
 
 
 class TestModulo(unittest.TestCase):
-    def test_flujo_basico(self):
+    def test_arranque_basico(self):
         async def run():
             with install_simulator():
                 import importlib.util
@@ -189,10 +387,8 @@ class TestModulo(unittest.TestCase):
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
                 await mod.init()
-                res = await mod.run_action("crear_nota", {"titulo": "Primera prueba"})
-                self.assertEqual(res["level"], "success")
-                tbl = await mod.run_action("listar_notas", {})
-                self.assertEqual(len(tbl["rows"]), 1)
+                schema = await mod.get_ui_schema()
+                self.assertIn("views", schema)
         asyncio.run(run())
 
 
@@ -200,9 +396,25 @@ if __name__ == "__main__":
     unittest.main()
 '''
     (target / "test_app.py").write_text(test_py, encoding="utf-8")
-    print(f"Módulo '{name}' creado en: {target}")
+    print(f"Módulo '{name}' (plantilla '{template}') creado en: {target}")
     print(f"Podés validarlo con: python3 scripts/paltaforma-cli.py check {target}")
+    print(f"Y empaquetarlo con:  python3 scripts/paltaforma-cli.py pack {target}")
     return 0
+
+
+def iter_package_files(mod_dir: Path) -> list[Path]:
+    """Devuelve archivos empaquetables en orden determinístico (excluyendo basura/temporales)."""
+    files: list[Path] = []
+    for p in sorted(mod_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(mod_dir)
+        if any(part in IGNORED_DIR_NAMES or part.startswith(".") for part in rel.parts):
+            continue
+        if p.suffix.lower() in IGNORED_FILE_SUFFIXES:
+            continue
+        files.append(p)
+    return files
 
 
 def load_allowed_packages() -> set[str]:
@@ -280,6 +492,29 @@ def validate_module_dir(mod_dir: Path) -> tuple[list[str], list[str], dict | Non
     if "llm" in perms or "crypto" in perms:
         errors.append("Permisos prohibidos detectados (native.llm / native.crypto no existen en paltaforma).")
 
+    # Fase 1 #50: Validate total uncompressed size & file count against host package limits
+    pkg_files = iter_package_files(mod_dir)
+    total_uncompressed = sum(p.stat().st_size for p in pkg_files)
+    file_count = len(pkg_files)
+    if file_count > MAX_PACKAGE_FILES:
+        errors.append(
+            f"El paquete supera el máximo de {MAX_PACKAGE_FILES} archivos ({file_count} archivos)."
+        )
+    elif file_count > int(MAX_PACKAGE_FILES * 0.8):
+        warnings.append(
+            f"El paquete tiene {file_count} archivos (cerca del límite de {MAX_PACKAGE_FILES})."
+        )
+    if total_uncompressed > MAX_PACKAGE_UNCOMPRESSED_BYTES:
+        mb = total_uncompressed / (1024 * 1024)
+        errors.append(
+            f"El tamaño total descomprimido supera el límite de 50 MB ({mb:.2f} MB)."
+        )
+    elif total_uncompressed > int(MAX_PACKAGE_UNCOMPRESSED_BYTES * 0.8):
+        mb = total_uncompressed / (1024 * 1024)
+        warnings.append(
+            f"El tamaño total descomprimido es de {mb:.2f} MB (cerca del límite de 50 MB)."
+        )
+
     return errors, warnings, manifest
 
 
@@ -294,7 +529,61 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 1
     assert manifest is not None
     mod = manifest["module"]
-    print(f"OK ✓ {mod['name']} ({mod['id']} v{mod['version']}) pasó todas las validaciones.")
+    pkg_files = iter_package_files(mod_dir)
+    total_bytes = sum(p.stat().st_size for p in pkg_files)
+    print(
+        f"OK ✓ {mod['name']} ({mod['id']} v{mod['version']}) pasó todas las validaciones "
+        f"({len(pkg_files)} archivo(s), {total_bytes / 1024:.1f} KB descomprimidos)."
+    )
+    return 0
+
+
+def cmd_pack(args: argparse.Namespace) -> int:
+    """Fase 1 #46: Valida y empaqueta un módulo como .palta reproducible (timestamps normalizados)."""
+    mod_dir = Path(args.dir).resolve()
+    errors, warnings, manifest = validate_module_dir(mod_dir)
+    for w in warnings:
+        print(f"AVISO: {w}")
+    if errors or manifest is None:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
+    mod = manifest["module"]
+    slug = slugify(str(mod.get("name", mod_dir.name)))
+    version = str(mod.get("version", "0.1.0"))
+    out_path = (
+        Path(args.out).resolve()
+        if args.out
+        else (mod_dir.parent / f"{slug}-{version}.palta")
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    pkg_files = iter_package_files(mod_dir)
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for fpath in pkg_files:
+            rel_posix = fpath.relative_to(mod_dir).as_posix()
+            info = zipfile.ZipInfo(filename=rel_posix, date_time=REPRODUCIBLE_ZIP_DATE)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, fpath.read_bytes())
+
+    compressed_size = out_path.stat().st_size
+    if compressed_size > MAX_PACKAGE_COMPRESSED_BYTES:
+        mb = compressed_size / (1024 * 1024)
+        print(
+            f"ERROR: El paquete comprimido supera el límite de 10 MB ({mb:.2f} MB).",
+            file=sys.stderr,
+        )
+        return 1
+    if compressed_size > int(MAX_PACKAGE_COMPRESSED_BYTES * 0.8):
+        mb = compressed_size / (1024 * 1024)
+        print(f"AVISO: El paquete comprimido pesa {mb:.2f} MB (cerca del límite de 10 MB).")
+
+    digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    print(f"Empaquetado ✓ {out_path}")
+    print(f"  Archivos: {len(pkg_files)} · Tamaño .palta: {compressed_size:,} B")
+    print(f"  SHA-256:  {digest}")
     return 0
 
 
@@ -382,13 +671,24 @@ def main(argv: list[str] | None = None) -> int:
 
     p_new = sub.add_parser("new", help="Crear estructura base de un módulo nuevo.")
     p_new.add_argument("name", help="Nombre visible de la aplicación.")
+    p_new.add_argument(
+        "--template",
+        choices=VALID_TEMPLATES,
+        default="crud-sqlite",
+        help="Plantilla inicial (basica, crud-sqlite, reportes-typst, iframe-sandbox).",
+    )
     p_new.add_argument("--id", help="Identificador DNS inverso (ej. org.ejemplo.miapp).")
     p_new.add_argument("--dir", help="Carpeta destino.")
     p_new.set_defaults(func=cmd_new)
 
-    p_check = sub.add_parser("check", help="Validar module.toml, ícono y dependencias de un módulo.")
+    p_check = sub.add_parser("check", help="Validar module.toml, ícono, dependencias y tamaño de un módulo.")
     p_check.add_argument("dir", help="Carpeta del módulo a validar.")
     p_check.set_defaults(func=cmd_check)
+
+    p_pack = sub.add_parser("pack", help="Validar y empaquetar un módulo como archivo .palta reproducible.")
+    p_pack.add_argument("dir", help="Carpeta del módulo a empaquetar.")
+    p_pack.add_argument("--out", help="Ruta del archivo .palta de salida (opcional).")
+    p_pack.set_defaults(func=cmd_pack)
 
     p_docs = sub.add_parser("docs", help="Generar ficha técnica Markdown desde module.toml.")
     p_docs.add_argument("dir", help="Carpeta del módulo.")
