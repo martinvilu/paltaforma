@@ -1,0 +1,452 @@
+use crate::bootstrap::RuntimeLock;
+use crate::config::{AppPaths, InstalledModuleRecord, PermissionsStore, DEFAULT_PROFILE_ID};
+use crate::error::{HostError, HostResult, E_FILE_TYPE_NOT_ALLOWED};
+use crate::manifest::ModuleManifest;
+use crate::plugins::sqlite::online_backup_file;
+use crate::plugins::write_file_atomic;
+use semver::Version;
+use serde::Serialize;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use zip::ZipArchive;
+
+pub const MAX_ZIP_COMPRESSED_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
+pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 50 * 1024 * 1024; // 50 MB
+pub const MAX_ZIP_ENTRIES: usize = 1000;
+pub const MAX_ZIP_RATIO: u64 = 100;
+pub const MAX_ICON_PNG_BYTES: usize = 128 * 1024; // 128 KB
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InstallInspection {
+    pub module_id: String,
+    pub name: String,
+    pub summary: String,
+    pub version: String,
+    pub is_upgrade: bool,
+    pub previous_version: Option<String>,
+    pub requires_reconsent: bool,
+    pub unsigned_local_warning: bool,
+    pub permissions_summary: Vec<String>,
+}
+
+/// Validates a relative path inside a ZIP archive (rejects `..`, root, prefixes, backslashes).
+pub fn sanitize_zip_entry_path(raw: &str) -> HostResult<PathBuf> {
+    if raw.contains('\\') || raw.starts_with('/') {
+        return Err(HostError::permission_denied(
+            "El archivo ZIP contiene una ruta absoluta o inválida (zip-slip bloqueado).",
+        ));
+    }
+    let path = Path::new(raw);
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(c) => clean.push(c),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(HostError::permission_denied(
+                    "El archivo ZIP contiene componentes de ruta prohibidos ('..').",
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(HostError::invalid_params("Entrada vacía en archivo ZIP."));
+    }
+    Ok(clean)
+}
+
+/// Reads a ZIP entry in streaming while enforcing uncompressed byte and ratio limits (SPEC.md §8.1).
+fn read_zip_entry_bounded<R: Read>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    total_uncompressed: &mut u64,
+    max_total: u64,
+    compressed_archive_bytes: u64,
+) -> HostResult<Vec<u8>> {
+    // Reject symlinks stored in ZIP Unix mode (0o120000)
+    if let Some(mode) = entry.unix_mode() {
+        if (mode & 0o170000) == 0o120000 {
+            return Err(HostError::permission_denied(
+                "El paquete ZIP contiene enlaces simbólicos prohibidos.",
+            ));
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = entry
+            .read(&mut buf)
+            .map_err(|_| HostError::backend("Error al descomprimir archivo ZIP."))?;
+        if n == 0 {
+            break;
+        }
+        *total_uncompressed = total_uncompressed.saturating_add(n as u64);
+        if *total_uncompressed > max_total {
+            return Err(HostError::quota_exceeded(
+                "El paquete ZIP supera el límite máximo descomprimido (protección anti zip-bomb).",
+            ));
+        }
+        if compressed_archive_bytes > 0
+            && (*total_uncompressed / compressed_archive_bytes.max(1)) > MAX_ZIP_RATIO
+        {
+            return Err(HostError::quota_exceeded(
+                "Relación de compresión sospechosa (> 100:1, protección anti zip-bomb).",
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+pub fn inspect_local_zip(
+    paths: &AppPaths,
+    zip_path: &Path,
+    lock: &RuntimeLock,
+) -> HostResult<InstallInspection> {
+    let meta = fs::metadata(zip_path)
+        .map_err(|_| HostError::not_found("El archivo .zip seleccionado no existe."))?;
+    let comp_bytes = meta.len();
+    if comp_bytes > MAX_ZIP_COMPRESSED_BYTES {
+        return Err(HostError::quota_exceeded(
+            "El paquete .zip supera el tamaño máximo permitido (10 MB).",
+        ));
+    }
+
+    let file = File::open(zip_path)
+        .map_err(|_| HostError::backend("No se pudo abrir el paquete .zip."))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|_| HostError::invalid_params("El archivo no es un ZIP válido."))?;
+
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(HostError::quota_exceeded(
+            "El paquete .zip supera el máximo de 1.000 entradas.",
+        ));
+    }
+
+    let mut total_uncompressed = 0u64;
+    let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut entry_names = Vec::new();
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|_| HostError::backend("Error al leer entrada del ZIP."))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let clean = sanitize_zip_entry_path(entry.name())?;
+        let data = read_zip_entry_bounded(
+            &mut entry,
+            &mut total_uncompressed,
+            MAX_ZIP_UNCOMPRESSED_BYTES,
+            comp_bytes,
+        )?;
+        let data_len = data.len();
+        let clean_str = clean.to_string_lossy().to_string();
+        if clean_str == "module.toml" {
+            manifest_bytes = Some(data);
+        }
+        entry_names.push((clean_str, data_len));
+    }
+
+    let manifest_raw = manifest_bytes.ok_or_else(|| {
+        HostError::invalid_params("El paquete .zip no contiene module.toml en la raíz.")
+    })?;
+    let manifest_str = String::from_utf8(manifest_raw)
+        .map_err(|_| HostError::invalid_params("module.toml no es UTF-8 válido."))?;
+
+    let (manifest, scopes) =
+        ModuleManifest::parse_and_validate(&manifest_str, &lock.allowed_packages_set())?;
+
+    if !entry_names.iter().any(|(n, _)| n == &manifest.module.entry) {
+        return Err(HostError::invalid_params(format!(
+            "El archivo de entrada '{}' no existe dentro del .zip.",
+            manifest.module.entry
+        )));
+    }
+
+    // Validate PNG icon if declared (SPEC.md §3.3 & §8.1)
+    if let Some(icon_rel) = &manifest.module.icon {
+        let mut archive2 = ZipArchive::new(
+            File::open(zip_path).map_err(|_| HostError::backend("Error al reabrir ZIP."))?,
+        )
+        .map_err(|_| HostError::backend("Error al reabrir ZIP."))?;
+        let icon_entry = archive2.by_name(icon_rel).map_err(|_| {
+            HostError::invalid_params(format!("El ícono '{icon_rel}' no existe en el .zip."))
+        })?;
+        let mut icon_data = Vec::new();
+        icon_entry
+            .take((MAX_ICON_PNG_BYTES + 1) as u64)
+            .read_to_end(&mut icon_data)
+            .map_err(|_| HostError::backend("No se pudo leer el ícono PNG."))?;
+        if icon_data.len() > MAX_ICON_PNG_BYTES {
+            return Err(HostError::quota_exceeded(
+                "El ícono PNG supera el límite de 128 KB.",
+            ));
+        }
+        if !icon_data.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(HostError::new(
+                E_FILE_TYPE_NOT_ALLOWED,
+                "El ícono debe ser un PNG válido (no se admite SVG en Fase 1).",
+                false,
+            ));
+        }
+    }
+
+    let store = PermissionsStore::load(&paths.permissions_path())?;
+    let mut is_upgrade = false;
+    let mut previous_version = None;
+    let mut requires_reconsent = true;
+
+    if let Some(existing) = store.modules.get(&manifest.module.id) {
+        let old_ver = Version::parse(&existing.version).unwrap_or_else(|_| Version::new(0, 0, 0));
+        let new_ver = Version::parse(&manifest.module.version).expect("validated semver");
+        if new_ver < old_ver {
+            return Err(HostError::invalid_params(format!(
+                "No se permiten downgrades (instalada: {old_ver}, paquete: {new_ver}). Desinstalá la app primero si querés volver atrás."
+            )));
+        }
+        is_upgrade = new_ver > old_ver;
+        previous_version = Some(existing.version.clone());
+        requires_reconsent = scopes.expands_over(&existing.granted_scopes);
+    }
+
+    Ok(InstallInspection {
+        module_id: manifest.module.id,
+        name: manifest.module.name,
+        summary: manifest.module.summary,
+        version: manifest.module.version,
+        is_upgrade,
+        previous_version,
+        requires_reconsent,
+        unsigned_local_warning: true,
+        permissions_summary: scopes.human_readable_summaries(),
+    })
+}
+
+pub fn confirm_install_local_zip(
+    paths: &AppPaths,
+    zip_path: &Path,
+    lock: &RuntimeLock,
+) -> HostResult<InstalledModuleRecord> {
+    // Re-validate everything before extracting
+    let inspection = inspect_local_zip(paths, zip_path, lock)?;
+    let comp_bytes = fs::metadata(zip_path)
+        .map_err(|_| HostError::not_found("El archivo .zip no existe."))?
+        .len();
+
+    let file = File::open(zip_path)
+        .map_err(|_| HostError::backend("No se pudo abrir el paquete .zip."))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|_| HostError::invalid_params("ZIP inválido."))?;
+
+    let mut total_uncompressed = 0u64;
+    let mut files_to_write: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut manifest_str = String::new();
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|_| HostError::backend("Error al leer entrada del ZIP."))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let clean = sanitize_zip_entry_path(entry.name())?;
+        let data = read_zip_entry_bounded(
+            &mut entry,
+            &mut total_uncompressed,
+            MAX_ZIP_UNCOMPRESSED_BYTES,
+            comp_bytes,
+        )?;
+        if clean == Path::new("module.toml") {
+            manifest_str = String::from_utf8(data.clone())
+                .map_err(|_| HostError::invalid_params("module.toml no es UTF-8 válido."))?;
+        }
+        files_to_write.push((clean, data));
+    }
+
+    let (manifest, scopes) =
+        ModuleManifest::parse_and_validate(&manifest_str, &lock.allowed_packages_set())?;
+
+    // On upgrade, back up existing SQLite DBs in `backups/` (SPEC.md §8.1)
+    if inspection.is_upgrade {
+        let db_dir = paths.profile_db_dir(&manifest.module.id, DEFAULT_PROFILE_ID);
+        let backups_dir = paths.profile_backups_dir(&manifest.module.id, DEFAULT_PROFILE_ID);
+        if let Ok(entries) = fs::read_dir(&db_dir) {
+            let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("db") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        let dst = backups_dir.join(format!("{stem}_preupgrade_{stamp}.db"));
+                        let _ = online_backup_file(&p, &dst);
+                    }
+                }
+            }
+        }
+    }
+
+    let version_dir = paths.module_version_dir(&manifest.module.id, &manifest.module.version);
+    if version_dir.exists() {
+        fs::remove_dir_all(&version_dir)
+            .map_err(|_| HostError::backend("No se pudo limpiar versión previa."))?;
+    }
+    fs::create_dir_all(&version_dir)
+        .map_err(|_| HostError::backend("No se pudo crear directorio de versión."))?;
+
+    for (rel, data) in files_to_write {
+        let target = version_dir.join(rel);
+        write_file_atomic(&target, &data)?;
+    }
+
+    write_file_atomic(
+        &paths.module_manifest_path(&manifest.module.id),
+        manifest_str.as_bytes(),
+    )?;
+    fs::create_dir_all(paths.profile_db_dir(&manifest.module.id, DEFAULT_PROFILE_ID))
+        .map_err(|_| HostError::backend("No se pudo crear directorio del perfil default."))?;
+
+    let record = InstalledModuleRecord {
+        module_id: manifest.module.id.clone(),
+        name: manifest.module.name,
+        summary: manifest.module.summary,
+        category: manifest.module.category,
+        keywords: manifest.module.keywords,
+        version: manifest.module.version,
+        entry: manifest.module.entry,
+        icon: manifest.module.icon,
+        installed_at: chrono::Utc::now().to_rfc3339(),
+        granted_scopes: scopes,
+    };
+
+    let mut store = PermissionsStore::load(&paths.permissions_path())?;
+    store
+        .modules
+        .insert(manifest.module.id.clone(), record.clone());
+    store.save(&paths.permissions_path())?;
+
+    Ok(record)
+}
+
+pub fn uninstall_module(paths: &AppPaths, module_id: &str, delete_data: bool) -> HostResult<()> {
+    let mut store = PermissionsStore::load(&paths.permissions_path())?;
+    store.modules.remove(module_id);
+    store.save(&paths.permissions_path())?;
+
+    let mod_root = paths.module_root(module_id);
+    if delete_data {
+        if mod_root.exists() {
+            fs::remove_dir_all(&mod_root)
+                .map_err(|_| HostError::backend("No se pudieron eliminar los datos del módulo."))?;
+        }
+    } else {
+        // Keep `profiles/` intact so user can reinstall later (SPEC.md §9.1)
+        let versions = mod_root.join("versions");
+        if versions.exists() {
+            let _ = fs::remove_dir_all(versions);
+        }
+        let manifest = paths.module_manifest_path(module_id);
+        if manifest.exists() {
+            let _ = fs::remove_file(manifest);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn build_zip(path: &Path, files: &[(&str, &[u8])]) {
+        let f = File::create(path).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default();
+        for (name, bytes) in files {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn blocks_zip_slip_and_installs_valid_package_with_upgrade_and_downgrade_checks() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+        let lock = RuntimeLock::embedded().unwrap();
+
+        // Zip-slip blocked
+        let evil_zip = dir.path().join("evil.zip");
+        build_zip(&evil_zip, &[("../outside.txt", b"boom")]);
+        assert!(inspect_local_zip(&paths, &evil_zip, &lock).is_err());
+
+        // Valid v1.0.0
+        let v1_manifest = r#"
+[module]
+id = "org.ejemplo.demo"
+name = "Demo"
+summary = "App de prueba"
+version = "1.0.0"
+min_host_version = "0.1.0"
+entry = "main.py"
+
+[runtime]
+python_api = "3.12"
+dependencies = ["pydantic>=2.7,<3.0"]
+
+[ui]
+mode = "declarative"
+
+[permissions.sqlite.principal]
+mode = "read_write"
+max_size_mb = 50
+"#;
+        let v1_zip = dir.path().join("demo-1.0.0.zip");
+        build_zip(
+            &v1_zip,
+            &[
+                ("module.toml", v1_manifest.as_bytes()),
+                ("main.py", b"async def init(): pass\n"),
+            ],
+        );
+
+        let insp = inspect_local_zip(&paths, &v1_zip, &lock).unwrap();
+        assert!(insp.unsigned_local_warning);
+        assert!(!insp.is_upgrade);
+
+        let rec = confirm_install_local_zip(&paths, &v1_zip, &lock).unwrap();
+        assert_eq!(rec.version, "1.0.0");
+
+        // Upgrade to v1.1.0 with expanded net scope triggers requires_reconsent
+        let v2_manifest = format!(
+            "{}\n[permissions.net]\nallowed_hosts = [\"api.dolarapi.com\"]\nallowed_methods = [\"GET\"]\n",
+            v1_manifest.replace("1.0.0", "1.1.0")
+        );
+        let v2_zip = dir.path().join("demo-1.1.0.zip");
+        build_zip(
+            &v2_zip,
+            &[
+                ("module.toml", v2_manifest.as_bytes()),
+                ("main.py", b"async def init(): pass\n"),
+            ],
+        );
+        let insp2 = inspect_local_zip(&paths, &v2_zip, &lock).unwrap();
+        assert!(insp2.is_upgrade);
+        assert!(insp2.requires_reconsent);
+        confirm_install_local_zip(&paths, &v2_zip, &lock).unwrap();
+
+        // Downgrade back to v1.0.0 rejected
+        assert!(inspect_local_zip(&paths, &v1_zip, &lock).is_err());
+
+        // Uninstall keeping data preserves profile directory
+        uninstall_module(&paths, "org.ejemplo.demo", false).unwrap();
+        assert!(paths
+            .profile_db_dir("org.ejemplo.demo", DEFAULT_PROFILE_ID)
+            .exists());
+    }
+}
