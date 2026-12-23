@@ -2,6 +2,7 @@ pub mod backup;
 pub mod bootstrap;
 pub mod broker;
 pub mod config;
+pub mod deeplink;
 pub mod error;
 pub mod installer;
 pub mod manifest;
@@ -16,16 +17,26 @@ use crate::config::{
     create_profile, delete_profile, duplicate_profile, rename_profile, AppPaths, GlobalSettings,
     InstalledModuleRecord, PermissionsStore, PrintProfile, ProfileRecord, DEFAULT_PROFILE_ID,
 };
+use crate::deeplink::{
+    create_app_shortcut, parse_paltaforma_uri, register_os_scheme_handler, ParsedDeepLink,
+};
 use crate::error::{CapabilityRequest, CapabilityResponse, HostError};
 use crate::installer::{
     confirm_install_local_zip, inspect_local_zip, uninstall_module, InstallInspection,
 };
 use crate::plugins::host::UiEventSink;
 use crate::plugins::net::{delete_auth_secret, store_auth_secret, NetAuditEntry};
+use crate::plugins::sidecar::{SidecarRegistry, SidecarRegistryEntry};
+use crate::plugins::typst_pdf::{
+    delete_profile_template, list_profile_templates, list_verified_typst_packages,
+    read_profile_template, save_profile_template, TypstTemplateInfo,
+};
 use crate::plugins::DialogProvider;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tokio::sync::oneshot;
@@ -101,6 +112,19 @@ impl DialogProvider for TauriDialogProvider {
         let picked = rx.recv().ok().flatten();
         Ok(picked.and_then(file_path_to_pathbuf))
     }
+
+    fn pick_folder(&self, title: Option<&str>) -> crate::error::HostResult<Option<PathBuf>> {
+        let mut builder = self.app.dialog().file();
+        if let Some(t) = title {
+            builder = builder.set_title(t);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        builder.pick_folder(move |fp| {
+            let _ = tx.send(fp);
+        });
+        let picked = rx.recv().ok().flatten();
+        Ok(picked.and_then(file_path_to_pathbuf))
+    }
 }
 
 struct TauriUiSink {
@@ -127,6 +151,7 @@ pub struct HostState {
     pub broker: Arc<CapabilityBroker>,
     pub runtime_lock: RuntimeLock,
     pub bootstrap_cancel: Mutex<Option<CancellationToken>>,
+    pub pending_deeplink: Mutex<Option<ParsedDeepLink>>,
 }
 
 #[tauri::command]
@@ -159,9 +184,6 @@ fn capability_cancel(state: State<'_, HostState>, request_id: String) -> bool {
     state.broker.cancel_request(&request_id)
 }
 
-/// Serves verified Pyodide runtime, wheels, and `/inst/<ephemeral_prefix>/...` module files
-/// as raw bytes over Tauri IPC so Dedicated Web Workers work identically across WebKitGTK,
-/// WKWebView, and WebView2 without cross-scheme Worker fetch bugs.
 #[tauri::command]
 async fn read_runtime_asset(
     state: State<'_, HostState>,
@@ -302,6 +324,15 @@ fn launch_module(
 }
 
 #[tauri::command]
+fn set_instance_tainted(
+    state: State<'_, HostState>,
+    instance_token: String,
+    tainted: bool,
+) -> Result<(), HostError> {
+    state.broker.set_instance_tainted(&instance_token, tainted)
+}
+
+#[tauri::command]
 fn unload_module(state: State<'_, HostState>, instance_token: String) {
     state.broker.unload_instance(&instance_token);
 }
@@ -335,8 +366,10 @@ fn revoke_module_permissions(
             rec.granted_scopes.files = None;
             state.broker.revoke_module_handles(&module_id);
         }
+        "native.folders" => rec.granted_scopes.folders = None,
         "native.typst" => rec.granted_scopes.typst = None,
         "native.sqlite" => rec.granted_scopes.sqlite.clear(),
+        "native.sidecar" => rec.granted_scopes.sidecar = None,
         _ => {
             return Err(HostError::invalid_params(
                 "Capacidad inválida para revocar.",
@@ -438,6 +471,108 @@ fn save_print_profile(
             .paths
             .profile_print_profile_path(&module_id, pid),
     )
+}
+
+#[tauri::command]
+fn list_typst_templates(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Vec<TypstTemplateInfo> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    list_profile_templates(&state.broker.paths, &module_id, pid)
+}
+
+#[tauri::command]
+fn read_typst_template(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    name: String,
+) -> Result<String, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    read_profile_template(&state.broker.paths, &module_id, pid, &name)
+}
+
+#[tauri::command]
+fn save_typst_template(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    name: String,
+    source: String,
+) -> Result<TypstTemplateInfo, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    save_profile_template(&state.broker.paths, &module_id, pid, &name, &source)
+}
+
+#[tauri::command]
+fn delete_typst_template(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    name: String,
+) -> Result<bool, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    delete_profile_template(&state.broker.paths, &module_id, pid, &name)
+}
+
+#[tauri::command]
+fn list_typst_packages(state: State<'_, HostState>) -> Vec<String> {
+    list_verified_typst_packages(&state.broker.paths)
+}
+
+#[tauri::command]
+fn list_sidecars(state: State<'_, HostState>) -> Vec<SidecarRegistryEntry> {
+    SidecarRegistry::load(&state.broker.paths.sidecars_registry_path())
+        .sidecars
+        .into_values()
+        .collect()
+}
+
+#[tauri::command]
+fn take_pending_deeplink(state: State<'_, HostState>) -> Option<ParsedDeepLink> {
+    state.pending_deeplink.lock().unwrap().take()
+}
+
+#[tauri::command]
+fn parse_deeplink(uri: String) -> Result<ParsedDeepLink, HostError> {
+    parse_paltaforma_uri(&uri)
+}
+
+#[tauri::command]
+fn register_deeplink_scheme() -> Result<String, HostError> {
+    register_os_scheme_handler()
+}
+
+#[tauri::command]
+async fn create_desktop_shortcut(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<String, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let store = PermissionsStore::load(&state.broker.paths.permissions_path())?;
+    let rec = store.modules.get(&module_id).ok_or_else(|| {
+        HostError::not_found(format!("La aplicación '{module_id}' no está instalada."))
+    })?;
+    let prof_label = rec
+        .profiles
+        .get(&pid)
+        .map(|p| p.label.clone())
+        .unwrap_or_else(|| pid.clone());
+    let target_dir = app
+        .path()
+        .desktop_dir()
+        .unwrap_or_else(|_| state.broker.paths.root.clone());
+    let name = rec.name.clone();
+    let created = tokio::task::spawn_blocking(move || {
+        create_app_shortcut(&target_dir, &module_id, &name, &pid, &prof_label)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al crear acceso directo."))??;
+    Ok(created.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -600,8 +735,73 @@ fn save_global_settings(
     settings.save(&state.broker.paths.settings_path())
 }
 
+fn focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+fn setup_system_tray(app: &AppHandle) {
+    let Ok(show_item) = MenuItemBuilder::with_id("show", "Mostrar paltaforma").build(app) else {
+        return;
+    };
+    let Ok(palette_item) = MenuItemBuilder::with_id("palette", "Paleta rápida (Ctrl+K)").build(app)
+    else {
+        return;
+    };
+    let Ok(quit_item) = MenuItemBuilder::with_id("quit", "Salir").build(app) else {
+        return;
+    };
+    let Ok(menu) = MenuBuilder::new(app)
+        .items(&[&show_item, &palette_item, &quit_item])
+        .build()
+    else {
+        return;
+    };
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .tooltip("paltaforma")
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => focus_main_window(app),
+            "palette" => {
+                focus_main_window(app);
+                let _ = app.emit("paltaforma://open-palette", json!({}));
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                focus_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    let _ = builder.build(app);
+}
+
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            focus_main_window(app);
+            for arg in argv {
+                if arg.starts_with("paltaforma://") {
+                    if let Ok(parsed) = parse_paltaforma_uri(&arg) {
+                        let _ = app.emit("paltaforma://deep-link", parsed);
+                    }
+                }
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .register_uri_scheme_protocol("paltaforma-rt", |ctx, request| {
@@ -621,6 +821,14 @@ pub fn run() {
             paths.ensure_base_dirs()?;
             paths.clear_temp_files();
 
+            // Register `paltaforma://` URI scheme at runtime (including AppImage on Linux)
+            let _ = register_os_scheme_handler();
+
+            let initial_deeplink = std::env::args()
+                .skip(1)
+                .find(|a| a.starts_with("paltaforma://"))
+                .and_then(|uri| parse_paltaforma_uri(&uri).ok());
+
             let runtime_lock = RuntimeLock::embedded()?;
             let dialogs = Arc::new(TauriDialogProvider {
                 app: app.handle().clone(),
@@ -634,7 +842,10 @@ pub fn run() {
                 broker,
                 runtime_lock,
                 bootstrap_cancel: Mutex::new(None),
+                pending_deeplink: Mutex::new(initial_deeplink),
             });
+
+            setup_system_tray(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -649,6 +860,7 @@ pub fn run() {
             pick_and_inspect_zip,
             confirm_install_zip,
             launch_module,
+            set_instance_tainted,
             unload_module,
             uninstall_app,
             revoke_module_permissions,
@@ -658,6 +870,16 @@ pub fn run() {
             delete_app_profile,
             get_print_profile,
             save_print_profile,
+            list_typst_templates,
+            read_typst_template,
+            save_typst_template,
+            delete_typst_template,
+            list_typst_packages,
+            list_sidecars,
+            take_pending_deeplink,
+            parse_deeplink,
+            register_deeplink_scheme,
+            create_desktop_shortcut,
             set_auth_profile_secret,
             delete_auth_profile_secret,
             approve_net_host,

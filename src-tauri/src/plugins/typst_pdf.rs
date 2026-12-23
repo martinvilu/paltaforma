@@ -1,10 +1,11 @@
 use crate::config::{AppPaths, PrintProfile, SqliteScope, TypstScope};
 use crate::error::{HostError, HostResult, E_RENDER_ERROR};
 use crate::plugins::sqlite::{run_readonly_queries, DirectReadOnlyQuery};
-use crate::plugins::{save_dialog_atomic, DialogProvider};
+use crate::plugins::{save_dialog_atomic, write_file_atomic, DialogProvider};
 use chrono::{Datelike, NaiveDate, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -24,6 +25,151 @@ pub const MAX_TYPST_DIRECT_JSON_BYTES: usize = 4 * 1024 * 1024; // 4 MB for rend
 pub const MAX_TYPST_PAGES: usize = 250;
 pub const MAX_PREVIEW_PAGES_PER_CALL: usize = 10;
 pub const MAX_PREVIEW_SVG_BYTES: usize = 512 * 1024; // 512 KB per page
+pub const MAX_CUSTOM_TEMPLATE_BYTES: usize = 256 * 1024; // 256 KB
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TypstPackageLockEntry {
+    pub files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TypstPackagesLock {
+    #[serde(default)]
+    pub packages: BTreeMap<String, TypstPackageLockEntry>,
+}
+
+impl TypstPackagesLock {
+    pub fn load(packages_dir: &Path) -> Self {
+        fs::read_to_string(packages_dir.join("packages-lock.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TypstTemplateInfo {
+    pub id: String,
+    pub name: String,
+    pub builtin: bool,
+    pub size_bytes: usize,
+}
+
+fn validate_template_slug(name: &str) -> HostResult<String> {
+    let clean = name.trim().trim_end_matches(".typ");
+    if clean.is_empty()
+        || clean.len() > 48
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(HostError::invalid_params(
+            "El nombre de plantilla debe cumplir [a-z0-9_-]{1,48}.",
+        ));
+    }
+    Ok(clean.to_string())
+}
+
+pub fn list_profile_templates(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> Vec<TypstTemplateInfo> {
+    let mut out: Vec<TypstTemplateInfo> = crate::manifest::ALLOWED_PLATFORM_TEMPLATES
+        .iter()
+        .map(|id| TypstTemplateInfo {
+            id: (*id).to_string(),
+            name: (*id).to_string(),
+            builtin: true,
+            size_bytes: 0,
+        })
+        .collect();
+
+    let dir = paths.profile_templates_dir(module_id, profile_id);
+    if let Ok(entries) = fs::read_dir(dir) {
+        let mut custom = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("typ") && p.is_file() {
+                if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                    let sz = fs::metadata(&p).map(|m| m.len() as usize).unwrap_or(0);
+                    custom.push(TypstTemplateInfo {
+                        id: format!("templates/{fname}"),
+                        name: fname.trim_end_matches(".typ").to_string(),
+                        builtin: false,
+                        size_bytes: sz,
+                    });
+                }
+            }
+        }
+        custom.sort_by(|a, b| a.id.cmp(&b.id));
+        out.extend(custom);
+    }
+    out
+}
+
+pub fn read_profile_template(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    name: &str,
+) -> HostResult<String> {
+    let slug = validate_template_slug(name)?;
+    let path = paths
+        .profile_templates_dir(module_id, profile_id)
+        .join(format!("{slug}.typ"));
+    fs::read_to_string(&path).map_err(|_| HostError::not_found("La plantilla no existe."))
+}
+
+pub fn save_profile_template(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    name: &str,
+    source: &str,
+) -> HostResult<TypstTemplateInfo> {
+    let slug = validate_template_slug(name)?;
+    if source.len() > MAX_CUSTOM_TEMPLATE_BYTES {
+        return Err(HostError::quota_exceeded(
+            "La plantilla personalizada supera el límite de 256 KB.",
+        ));
+    }
+    let dir = paths.profile_templates_dir(module_id, profile_id);
+    fs::create_dir_all(&dir)
+        .map_err(|_| HostError::backend("No se pudo crear directorio de plantillas."))?;
+    let fname = format!("{slug}.typ");
+    write_file_atomic(&dir.join(&fname), source.as_bytes())?;
+    Ok(TypstTemplateInfo {
+        id: format!("templates/{fname}"),
+        name: slug,
+        builtin: false,
+        size_bytes: source.len(),
+    })
+}
+
+pub fn delete_profile_template(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    name: &str,
+) -> HostResult<bool> {
+    let slug = validate_template_slug(name)?;
+    let path = paths
+        .profile_templates_dir(module_id, profile_id)
+        .join(format!("{slug}.typ"));
+    if path.is_file() {
+        fs::remove_file(&path)
+            .map_err(|_| HostError::backend("No se pudo eliminar la plantilla."))?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+pub fn list_verified_typst_packages(paths: &AppPaths) -> Vec<String> {
+    let lock = TypstPackagesLock::load(&paths.typst_packages_dir());
+    lock.packages.keys().cloned().collect()
+}
 
 const PAGE_PREAMBLE: &str = r#"
 #let data = json("/_ctx/data.json")
@@ -368,28 +514,98 @@ struct PlatformWorld {
     data_bytes: Bytes,
     meta_bytes: Bytes,
     assets_dir: Option<PathBuf>,
+    packages_dir: Option<PathBuf>,
+    allowed_packages: Vec<String>,
+    packages_lock: TypstPackagesLock,
     fixed_date: Option<NaiveDate>,
     use_utc: bool,
 }
 
 impl PlatformWorld {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         template_src: &str,
+        prepend_preamble: bool,
         data_bytes: Vec<u8>,
         meta_bytes: Vec<u8>,
         assets_dir: Option<PathBuf>,
+        packages_dir: Option<PathBuf>,
+        allowed_packages: Vec<String>,
         fixed_date: Option<NaiveDate>,
         use_utc: bool,
     ) -> Self {
         let main_id = FileId::new(None, VirtualPath::new("main.typ"));
+        let packages_lock = packages_dir
+            .as_deref()
+            .map(TypstPackagesLock::load)
+            .unwrap_or_default();
+        let full_src = if prepend_preamble {
+            format!("{PAGE_PREAMBLE}\n{template_src}")
+        } else {
+            template_src.to_string()
+        };
         Self {
-            main_source: Source::new(main_id, format!("{PAGE_PREAMBLE}\n{template_src}")),
+            main_source: Source::new(main_id, full_src),
             data_bytes: Bytes::new(data_bytes),
             meta_bytes: Bytes::new(meta_bytes),
             assets_dir,
+            packages_dir,
+            allowed_packages,
+            packages_lock,
             fixed_date,
             use_utc,
         }
+    }
+
+    fn load_verified_preview_file(&self, id: FileId) -> FileResult<Vec<u8>> {
+        let Some(pkg) = id.package() else {
+            return Err(FileError::AccessDenied);
+        };
+        if pkg.namespace != "preview" {
+            return Err(FileError::AccessDenied);
+        }
+        let spec_key = format!("@preview/{}:{}", pkg.name, pkg.version);
+        if !self.allowed_packages.contains(&spec_key) {
+            return Err(FileError::AccessDenied);
+        }
+        let Some(ref pkgs_dir) = self.packages_dir else {
+            return Err(FileError::AccessDenied);
+        };
+        let Some(lock_entry) = self.packages_lock.packages.get(&spec_key) else {
+            return Err(FileError::AccessDenied);
+        };
+        let rel_str = id
+            .vpath()
+            .as_rootless_path()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let Some(expected_hash) = lock_entry.files.get(&rel_str) else {
+            return Err(FileError::AccessDenied);
+        };
+        let Some(clean_rel) = safe_asset_filename(&rel_str) else {
+            return Err(FileError::AccessDenied);
+        };
+
+        let pkg_root = pkgs_dir
+            .join("preview")
+            .join(pkg.name.as_str())
+            .join(pkg.version.to_string());
+        let file_path = pkg_root.join(&clean_rel);
+        let Ok(canon_base) = fs::canonicalize(&pkg_root) else {
+            return Err(FileError::NotFound(clean_rel));
+        };
+        let Ok(canon_file) = fs::canonicalize(&file_path) else {
+            return Err(FileError::NotFound(clean_rel));
+        };
+        if !canon_file.starts_with(&canon_base) || !canon_file.is_file() {
+            return Err(FileError::AccessDenied);
+        }
+        let bytes = fs::read(&canon_file).map_err(|_| FileError::AccessDenied)?;
+        let actual_hash = hex::encode(Sha256::digest(&bytes));
+        if !actual_hash.eq_ignore_ascii_case(expected_hash.trim()) {
+            return Err(FileError::AccessDenied);
+        }
+        Ok(bytes)
     }
 }
 
@@ -409,12 +625,20 @@ impl World for PlatformWorld {
     fn source(&self, id: FileId) -> FileResult<Source> {
         if id == self.main_source.id() {
             Ok(self.main_source.clone())
+        } else if id.package().is_some() {
+            let bytes = self.load_verified_preview_file(id)?;
+            let text = String::from_utf8(bytes).map_err(|_| FileError::InvalidUtf8)?;
+            Ok(Source::new(id, text))
         } else {
             Err(FileError::NotFound(id.vpath().as_rootless_path().into()))
         }
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
+        if id.package().is_some() {
+            let bytes = self.load_verified_preview_file(id)?;
+            return Ok(Bytes::new(bytes));
+        }
         let path = id.vpath().as_rooted_path().to_string_lossy();
         match path.as_ref() {
             "/_ctx/data.json" => Ok(self.data_bytes.clone()),
@@ -577,6 +801,7 @@ fn resolve_logo_filename(assets_dir: Option<&Path>, slot: Option<&str>) -> Optio
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_document(
     template: &str,
     data: &Value,
@@ -584,13 +809,33 @@ fn compile_document(
     profile_id: &str,
     print_profile: Option<&PrintProfile>,
     assets_dir: Option<PathBuf>,
+    templates_dir: Option<PathBuf>,
+    packages_dir: Option<PathBuf>,
+    allowed_packages: Vec<String>,
+    allow_custom_templates: bool,
     max_json_bytes: usize,
 ) -> HostResult<PagedDocument> {
-    let tpl_src = match template {
-        "@platform/table:1.0" => TEMPLATE_TABLE_1_0,
-        "@platform/report:1.0" => TEMPLATE_REPORT_1_0,
-        "@platform/receipt:1.0" => TEMPLATE_RECEIPT_1_0,
-        "@platform/letter:1.0" => TEMPLATE_LETTER_1_0,
+    let (tpl_src, prepend_preamble): (String, bool) = match template {
+        "@platform/table:1.0" => (TEMPLATE_TABLE_1_0.to_string(), true),
+        "@platform/report:1.0" => (TEMPLATE_REPORT_1_0.to_string(), true),
+        "@platform/receipt:1.0" => (TEMPLATE_RECEIPT_1_0.to_string(), true),
+        "@platform/letter:1.0" => (TEMPLATE_LETTER_1_0.to_string(), true),
+        other
+            if allow_custom_templates
+                && other.starts_with("templates/")
+                && other.ends_with(".typ") =>
+        {
+            let rel = &other["templates/".len()..];
+            let slug = validate_template_slug(rel)?;
+            let dir = templates_dir.ok_or_else(|| {
+                HostError::not_found("Directorio de plantillas del perfil no disponible.")
+            })?;
+            let path = dir.join(format!("{slug}.typ"));
+            let src = fs::read_to_string(&path).map_err(|_| {
+                HostError::not_found(format!("La plantilla personalizada '{other}' no existe."))
+            })?;
+            (src, false)
+        }
         _ => {
             return Err(HostError::permission_denied(format!(
                 "Plantilla Typst no habilitada: '{template}'."
@@ -649,7 +894,15 @@ fn compile_document(
 
     let use_utc = options.tz.eq_ignore_ascii_case("UTC");
     let world = PlatformWorld::new(
-        tpl_src, data_bytes, meta_bytes, assets_dir, fixed_date, use_utc,
+        &tpl_src,
+        prepend_preamble,
+        data_bytes,
+        meta_bytes,
+        assets_dir,
+        packages_dir,
+        allowed_packages,
+        fixed_date,
+        use_utc,
     );
 
     let warned = typst::compile::<PagedDocument>(&world);
@@ -761,6 +1014,10 @@ pub fn compile_platform_pdf(
         "default",
         None,
         None,
+        None,
+        None,
+        Vec::new(),
+        false,
         MAX_TYPST_JSON_BYTES,
     )?;
     let page_count = doc.pages.len();
@@ -796,13 +1053,23 @@ pub async fn dispatch(
             &paths.profile_print_profile_path(&module_id, &profile_id),
         );
         let assets_dir = Some(paths.profile_assets_dir(&module_id, &profile_id));
+        let templates_dir = Some(paths.profile_templates_dir(&module_id, &profile_id));
+        let packages_dir = Some(paths.typst_packages_dir());
+
+        let is_template_allowed = |tpl: &str| {
+            scope.allowed_templates.contains(&tpl.to_string())
+                || (scope.allow_custom_templates
+                    && tpl.starts_with("templates/")
+                    && tpl.ends_with(".typ")
+                    && !tpl.contains(".."))
+        };
 
         match method.as_str() {
             "export_pdf" => {
                 let p: ExportPdfParams = serde_json::from_value(params).map_err(|_| {
                     HostError::invalid_params("Parámetros inválidos para typst.export_pdf.")
                 })?;
-                if !scope.allowed_templates.contains(&p.template) {
+                if !is_template_allowed(&p.template) {
                     return Err(HostError::permission_denied(format!(
                         "La plantilla '{}' no está autorizada en [permissions.typst].",
                         p.template
@@ -821,6 +1088,10 @@ pub async fn dispatch(
                     &profile_id,
                     Some(&print_profile),
                     assets_dir,
+                    templates_dir,
+                    packages_dir,
+                    scope.allowed_packages.clone(),
+                    scope.allow_custom_templates,
                     MAX_TYPST_JSON_BYTES,
                 )?;
                 let page_count = doc.pages.len();
@@ -845,7 +1116,7 @@ pub async fn dispatch(
                 let p: RenderPreviewParams = serde_json::from_value(params).map_err(|_| {
                     HostError::invalid_params("Parámetros inválidos para typst.render_preview.")
                 })?;
-                if !scope.allowed_templates.contains(&p.template) {
+                if !is_template_allowed(&p.template) {
                     return Err(HostError::permission_denied(format!(
                         "La plantilla '{}' no está autorizada en [permissions.typst].",
                         p.template
@@ -858,6 +1129,10 @@ pub async fn dispatch(
                     &profile_id,
                     Some(&print_profile),
                     assets_dir,
+                    templates_dir,
+                    packages_dir,
+                    scope.allowed_packages.clone(),
+                    scope.allow_custom_templates,
                     MAX_TYPST_JSON_BYTES,
                 )?;
                 render_svg_preview_pages(&doc, p.page_range)
@@ -866,7 +1141,7 @@ pub async fn dispatch(
                 let p: RenderFromSqliteParams = serde_json::from_value(params).map_err(|_| {
                     HostError::invalid_params("Parámetros inválidos para typst.render_from_sqlite.")
                 })?;
-                if !scope.allowed_templates.contains(&p.template) {
+                if !is_template_allowed(&p.template) {
                     return Err(HostError::permission_denied(format!(
                         "La plantilla '{}' no está autorizada en [permissions.typst].",
                         p.template
@@ -892,8 +1167,6 @@ pub async fn dispatch(
                     Some(Value::Object(map)) => map,
                     _ => serde_json::Map::new(),
                 };
-                // Convenience: if there's a query named "main" or a single query and columns/rows aren't set,
-                // promote them to top-level for `@platform/table:1.0` compatibility.
                 if !merged.contains_key("columns") && !merged.contains_key("rows") {
                     let primary = query_results.get("main").or_else(|| {
                         (query_results.len() == 1)
@@ -919,6 +1192,10 @@ pub async fn dispatch(
                     &profile_id,
                     Some(&print_profile),
                     assets_dir,
+                    templates_dir,
+                    packages_dir,
+                    scope.allowed_packages.clone(),
+                    scope.allow_custom_templates,
                     MAX_TYPST_DIRECT_JSON_BYTES,
                 )?;
 
@@ -1091,6 +1368,8 @@ mod tests {
             allowed_templates: vec!["@platform/table:1.0".into()],
             allow_sqlite_direct: vec!["principal".into()],
             allowed_standards: vec!["1.7".into(), "a-2b".into()],
+            allowed_packages: vec![],
+            allow_custom_templates: false,
         };
 
         let preview = dispatch(
@@ -1141,6 +1420,84 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(evil.code, crate::error::E_PERMISSION_DENIED);
+    }
+
+    #[test]
+    fn supports_custom_profile_templates_and_sha256_verified_preview_packages() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+
+        let pkg_dir = paths
+            .typst_packages_dir()
+            .join("preview")
+            .join("badge")
+            .join("0.1.0");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        let pkg_toml =
+            b"[package]\nname = \"badge\"\nversion = \"0.1.0\"\nentrypoint = \"lib.typ\"\n";
+        let pkg_lib = b"#let pill(body) = box(inset: 3pt, stroke: 0.5pt)[#body]\n";
+        fs::write(pkg_dir.join("typst.toml"), pkg_toml).unwrap();
+        fs::write(pkg_dir.join("lib.typ"), pkg_lib).unwrap();
+
+        let mut files = BTreeMap::new();
+        files.insert("typst.toml".into(), hex::encode(Sha256::digest(pkg_toml)));
+        files.insert("lib.typ".into(), hex::encode(Sha256::digest(pkg_lib)));
+        let mut lock = TypstPackagesLock::default();
+        lock.packages.insert(
+            "@preview/badge:0.1.0".into(),
+            TypstPackageLockEntry { files },
+        );
+        fs::write(
+            paths.typst_packages_dir().join("packages-lock.json"),
+            serde_json::to_vec(&lock).unwrap(),
+        )
+        .unwrap();
+
+        let tpl_src = r#"
+#import "@preview/badge:0.1.0": pill
+#let data = json("/_ctx/data.json")
+= #data.title
+#pill[Verificado por SHA-256]
+"#;
+        save_profile_template(&paths, "org.test.app", "default", "mi-ficha", tpl_src).unwrap();
+        let listed = list_profile_templates(&paths, "org.test.app", "default");
+        assert!(listed.iter().any(|t| t.id == "templates/mi-ficha.typ"));
+
+        let doc = compile_document(
+            "templates/mi-ficha.typ",
+            &json!({"title": "Ficha"}),
+            &ExportPdfOptions::default(),
+            "default",
+            None,
+            None,
+            Some(paths.profile_templates_dir("org.test.app", "default")),
+            Some(paths.typst_packages_dir()),
+            vec!["@preview/badge:0.1.0".into()],
+            true,
+            MAX_TYPST_JSON_BYTES,
+        )
+        .unwrap();
+        assert_eq!(doc.pages.len(), 1);
+
+        // Tampering with package lib.typ fails compilation (SHA-256 mismatch)
+        fs::write(pkg_dir.join("lib.typ"), b"#let pill(body) = [PWN]\n").unwrap();
+        assert!(compile_document(
+            "templates/mi-ficha.typ",
+            &json!({"title": "Ficha"}),
+            &ExportPdfOptions::default(),
+            "default",
+            None,
+            None,
+            Some(paths.profile_templates_dir("org.test.app", "default")),
+            Some(paths.typst_packages_dir()),
+            vec!["@preview/badge:0.1.0".into()],
+            true,
+            MAX_TYPST_JSON_BYTES,
+        )
+        .is_err());
+
+        assert!(delete_profile_template(&paths, "org.test.app", "default", "mi-ficha").unwrap());
     }
 
     #[test]

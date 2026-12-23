@@ -1,10 +1,10 @@
-use crate::config::{AppPaths, FilesScope};
+use crate::config::{AppPaths, FilesScope, FoldersScope};
 use crate::error::{HostError, HostResult, E_FILE_HANDLE_EXPIRED, E_FILE_TYPE_NOT_ALLOWED};
 use crate::plugins::{sanitize_suggested_name, write_file_atomic, DialogProvider};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use rand::RngCore;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -748,21 +748,425 @@ struct CopyToAssetParams {
     asset_slot: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistentFolderRecord {
+    pub folder_id: String,
+    pub root_path: String,
+    pub display_name: String,
+    pub read_only: bool,
+    #[serde(default)]
+    pub bookmark_token: Option<String>,
+    pub granted_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct FoldersStoreFile {
+    folders: Vec<PersistentFolderRecord>,
+}
+
+impl FoldersStoreFile {
+    fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> HostResult<()> {
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|_| HostError::backend("No se pudo guardar folders.json."))?;
+        write_file_atomic(path, &bytes)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PickFolderParams {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FolderListParams {
+    folder_id: String,
+    #[serde(default)]
+    subpath: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FolderReadTextParams {
+    folder_id: String,
+    rel_path: String,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FolderWriteTextParams {
+    folder_id: String,
+    rel_path: String,
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FolderIdParams {
+    folder_id: String,
+}
+
+/// Resolves a relative path inside a persistent folder while rejecting `..`, symlinks at every
+/// path segment (mitigating TOCTOU races alongside `O_NOFOLLOW`), and escapes outside `canon_root`.
+fn resolve_confined_folder_path(
+    root: &Path,
+    rel: &str,
+    must_exist: bool,
+) -> HostResult<(PathBuf, PathBuf)> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|_| HostError::not_found("La carpeta persistente ya no está accesible."))?;
+    let trimmed = rel.trim_start_matches('/');
+    if trimmed.contains('\\') {
+        return Err(HostError::permission_denied(
+            "Ruta relativa inválida dentro de la carpeta persistente.",
+        ));
+    }
+
+    let mut cur = canon_root.clone();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(HostError::new(
+                            E_FILE_TYPE_NOT_ALLOWED,
+                            "Se rechazan enlaces simbólicos dentro de carpetas persistentes.",
+                            false,
+                        ));
+                    }
+                } else if must_exist {
+                    return Err(HostError::not_found(
+                        "El archivo o subdirectorio solicitado no existe.",
+                    ));
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(HostError::permission_denied(
+                    "Acceso fuera de la carpeta persistente bloqueado ('..').",
+                ));
+            }
+        }
+    }
+
+    if must_exist {
+        let canon_target = fs::canonicalize(&cur)
+            .map_err(|_| HostError::not_found("No se pudo resolver el archivo solicitado."))?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(HostError::permission_denied(
+                "Escape de carpeta persistente bloqueado.",
+            ));
+        }
+        Ok((canon_root, canon_target))
+    } else {
+        if let Some(parent) = cur.parent() {
+            if parent.exists() {
+                let canon_parent = fs::canonicalize(parent).map_err(|_| {
+                    HostError::permission_denied("Directorio padre inválido en carpeta.")
+                })?;
+                if !canon_parent.starts_with(&canon_root) {
+                    return Err(HostError::permission_denied(
+                        "Escape de carpeta persistente bloqueado.",
+                    ));
+                }
+            }
+        }
+        Ok((canon_root, cur))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch(
     paths: AppPaths,
     module_id: String,
     profile_id: String,
     scope: Option<FilesScope>,
+    folders_scope: Option<FoldersScope>,
     store: Arc<FileHandleStore>,
     dialogs: Arc<dyn DialogProvider>,
     method: &str,
     params: Value,
 ) -> HostResult<Value> {
+    let method = method.to_string();
+
+    // Persistent folder methods (`folder_id` — Phase 3)
+    if matches!(
+        method.as_str(),
+        "pick_folder"
+            | "folder_list_granted"
+            | "folder_list"
+            | "folder_read_text"
+            | "folder_write_text"
+            | "folder_revoke"
+    ) {
+        let fscope = folders_scope.ok_or_else(|| {
+            HostError::permission_denied("El módulo no tiene permisos [permissions.folders].")
+        })?;
+        return tokio::task::spawn_blocking(move || {
+            let store_path = paths.profile_folders_path(&module_id, &profile_id);
+            match method.as_str() {
+                "pick_folder" => {
+                    let p: PickFolderParams = serde_json::from_value(params).map_err(|_| {
+                        HostError::invalid_params("Parámetros inválidos para files.pick_folder.")
+                    })?;
+                    let mut st = FoldersStoreFile::load(&store_path);
+                    if st.folders.len() >= fscope.max_folders as usize {
+                        return Err(HostError::quota_exceeded(format!(
+                            "Se alcanzó el máximo de {} carpetas persistentes para esta aplicación.",
+                            fscope.max_folders
+                        )));
+                    }
+                    let Some(picked) = dialogs.pick_folder(p.title.as_deref())? else {
+                        return Ok(json!({ "cancelled": true, "folder_id": Value::Null }));
+                    };
+                    let canon = fs::canonicalize(&picked).map_err(|_| {
+                        HostError::not_found("La carpeta seleccionada no es accesible.")
+                    })?;
+                    if !canon.is_dir() {
+                        return Err(HostError::invalid_params(
+                            "La ruta seleccionada no es un directorio.",
+                        ));
+                    }
+                    let display_name = canon
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("carpeta")
+                        .to_string();
+                    let mut rand_bytes = [0u8; 12];
+                    rand::thread_rng().fill_bytes(&mut rand_bytes);
+                    let folder_id = format!("fld_{}", hex::encode(rand_bytes));
+                    let rec = PersistentFolderRecord {
+                        folder_id: folder_id.clone(),
+                        root_path: canon.to_string_lossy().to_string(),
+                        display_name: display_name.clone(),
+                        read_only: fscope.read_only,
+                        bookmark_token: None,
+                        granted_at: chrono::Utc::now().to_rfc3339(),
+                    };
+                    st.folders.push(rec);
+                    st.save(&store_path)?;
+                    Ok(json!({
+                        "cancelled": false,
+                        "folder_id": folder_id,
+                        "display_name": display_name,
+                        "read_only": fscope.read_only,
+                    }))
+                }
+                "folder_list_granted" => {
+                    let st = FoldersStoreFile::load(&store_path);
+                    let items: Vec<Value> = st
+                        .folders
+                        .iter()
+                        .map(|f| {
+                            json!({
+                                "folder_id": f.folder_id,
+                                "display_name": f.display_name,
+                                "read_only": f.read_only,
+                                "granted_at": f.granted_at,
+                            })
+                        })
+                        .collect();
+                    Ok(json!({ "folders": items }))
+                }
+                "folder_list" => {
+                    let p: FolderListParams = serde_json::from_value(params).map_err(|_| {
+                        HostError::invalid_params("Parámetros inválidos para files.folder_list.")
+                    })?;
+                    let st = FoldersStoreFile::load(&store_path);
+                    let rec = st
+                        .folders
+                        .iter()
+                        .find(|f| f.folder_id == p.folder_id)
+                        .ok_or_else(|| HostError::not_found("folder_id desconocido o revocado."))?;
+                    let root = PathBuf::from(&rec.root_path);
+                    let (_canon_root, target_dir) =
+                        resolve_confined_folder_path(&root, p.subpath.as_deref().unwrap_or(""), true)?;
+                    if !target_dir.is_dir() {
+                        return Err(HostError::invalid_params("La ruta indicada no es una carpeta."));
+                    }
+                    let mut entries_out = Vec::new();
+                    for entry in fs::read_dir(&target_dir)
+                        .map_err(|_| HostError::backend("No se pudo listar la carpeta."))?
+                        .flatten()
+                    {
+                        let ep = entry.path();
+                        let Ok(meta) = fs::symlink_metadata(&ep) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if meta.is_dir() {
+                            entries_out.push(json!({
+                                "name": name,
+                                "kind": "dir",
+                                "size_bytes": 0,
+                            }));
+                        } else if meta.is_file() {
+                            let ext = ep
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                                .unwrap_or_default();
+                            if !fscope.read_extensions.is_empty()
+                                && !fscope.read_extensions.contains(&ext)
+                            {
+                                continue;
+                            }
+                            entries_out.push(json!({
+                                "name": name,
+                                "kind": "file",
+                                "extension": ext,
+                                "size_bytes": meta.len(),
+                            }));
+                        }
+                    }
+                    Ok(json!({ "entries": entries_out }))
+                }
+                "folder_read_text" => {
+                    let p: FolderReadTextParams = serde_json::from_value(params).map_err(|_| {
+                        HostError::invalid_params(
+                            "Parámetros inválidos para files.folder_read_text.",
+                        )
+                    })?;
+                    let st = FoldersStoreFile::load(&store_path);
+                    let rec = st
+                        .folders
+                        .iter()
+                        .find(|f| f.folder_id == p.folder_id)
+                        .ok_or_else(|| HostError::not_found("folder_id desconocido o revocado."))?;
+                    let root = PathBuf::from(&rec.root_path);
+                    let (_canon_root, file_path) =
+                        resolve_confined_folder_path(&root, &p.rel_path, true)?;
+                    let ext = file_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                        .unwrap_or_default();
+                    if !fscope.read_extensions.is_empty() && !fscope.read_extensions.contains(&ext) {
+                        return Err(HostError::new(
+                            E_FILE_TYPE_NOT_ALLOWED,
+                            format!("Extensión '{ext}' no permitida en [permissions.folders]."),
+                            false,
+                        ));
+                    }
+                    let meta = fs::symlink_metadata(&file_path)
+                        .map_err(|_| HostError::not_found("El archivo no existe."))?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(HostError::new(
+                            E_FILE_TYPE_NOT_ALLOWED,
+                            "Enlaces simbólicos y archivos especiales prohibidos.",
+                            false,
+                        ));
+                    }
+                    let max_file = (fscope.max_file_size_mb as u64) * 1024 * 1024;
+                    if meta.len() > max_file {
+                        return Err(HostError::quota_exceeded(
+                            "El archivo supera el límite de tamaño de [permissions.folders].",
+                        ));
+                    }
+                    validate_file_signature(&file_path, &ext)?;
+                    let cap = p
+                        .max_bytes
+                        .unwrap_or(MAX_READ_TEXT_BYTES)
+                        .clamp(4, MAX_READ_TEXT_BYTES);
+                    let mut f = open_nofollow(&file_path)
+                        .map_err(|_| HostError::backend("No se pudo abrir el archivo con O_NOFOLLOW."))?;
+                    f.seek(SeekFrom::Start(p.offset))
+                        .map_err(|_| HostError::backend("Error al posicionar offset."))?;
+                    let mut buf = vec![0u8; cap];
+                    let mut read_total = 0usize;
+                    while read_total < cap {
+                        let n = f
+                            .read(&mut buf[read_total..])
+                            .map_err(|_| HostError::backend("Error al leer archivo."))?;
+                        if n == 0 {
+                            break;
+                        }
+                        read_total += n;
+                    }
+                    buf.truncate(read_total);
+                    let valid_len = utf8_valid_prefix_len(&buf)?;
+                    let next_offset = p.offset + valid_len as u64;
+                    let text = String::from_utf8(buf[..valid_len].to_vec())
+                        .map_err(|_| HostError::backend("Error interno UTF-8."))?;
+                    Ok(json!({
+                        "text": text,
+                        "truncated": next_offset < meta.len(),
+                        "next_offset": next_offset,
+                    }))
+                }
+                "folder_write_text" => {
+                    let p: FolderWriteTextParams = serde_json::from_value(params).map_err(|_| {
+                        HostError::invalid_params(
+                            "Parámetros inválidos para files.folder_write_text.",
+                        )
+                    })?;
+                    let st = FoldersStoreFile::load(&store_path);
+                    let rec = st
+                        .folders
+                        .iter()
+                        .find(|f| f.folder_id == p.folder_id)
+                        .ok_or_else(|| HostError::not_found("folder_id desconocido o revocado."))?;
+                    if fscope.read_only || rec.read_only {
+                        return Err(HostError::permission_denied(
+                            "La carpeta persistente está autorizada en modo solo lectura.",
+                        ));
+                    }
+                    let root = PathBuf::from(&rec.root_path);
+                    let (_canon_root, dest_path) =
+                        resolve_confined_folder_path(&root, &p.rel_path, false)?;
+                    let ext = dest_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                        .unwrap_or_default();
+                    if !fscope.write_extensions.contains(&ext) {
+                        return Err(HostError::new(
+                            E_FILE_TYPE_NOT_ALLOWED,
+                            format!("La extensión '{ext}' no está permitida en folders.write_extensions."),
+                            false,
+                        ));
+                    }
+                    let max_file = (fscope.max_file_size_mb as u64) * 1024 * 1024;
+                    if (p.text.len() as u64) > max_file {
+                        return Err(HostError::quota_exceeded(
+                            "El contenido supera max_file_size_mb de la carpeta.",
+                        ));
+                    }
+                    write_file_atomic(&dest_path, p.text.as_bytes())?;
+                    Ok(json!({ "written_bytes": p.text.len() }))
+                }
+                "folder_revoke" => {
+                    let p: FolderIdParams = serde_json::from_value(params).map_err(|_| {
+                        HostError::invalid_params("Parámetros inválidos para files.folder_revoke.")
+                    })?;
+                    let mut st = FoldersStoreFile::load(&store_path);
+                    let before = st.folders.len();
+                    st.folders.retain(|f| f.folder_id != p.folder_id);
+                    st.save(&store_path)?;
+                    Ok(json!({ "revoked": st.folders.len() < before }))
+                }
+                _ => unreachable!(),
+            }
+        })
+        .await
+        .map_err(|_| HostError::backend("Error en hilo de carpetas persistentes."))?;
+    }
+
     let scope = scope.ok_or_else(|| {
         HostError::permission_denied("El módulo no tiene permisos [permissions.files].")
     })?;
-    let method = method.to_string();
 
     tokio::task::spawn_blocking(move || match method.as_str() {
         "pick_open" => {
@@ -1181,6 +1585,7 @@ mod tests {
     struct MockDialogs {
         open_path: Option<PathBuf>,
         save_path: Option<PathBuf>,
+        folder_path: Option<PathBuf>,
     }
     impl DialogProvider for MockDialogs {
         fn pick_open(
@@ -1193,6 +1598,9 @@ mod tests {
         }
         fn pick_save(&self, _: Option<&str>, _: &str, _: &[String]) -> HostResult<Option<PathBuf>> {
             Ok(self.save_path.clone())
+        }
+        fn pick_folder(&self, _: Option<&str>) -> HostResult<Option<PathBuf>> {
+            Ok(self.folder_path.clone())
         }
     }
 
@@ -1214,6 +1622,7 @@ mod tests {
         let dialogs = Arc::new(MockDialogs {
             open_path: Some(csv_path),
             save_path: None,
+            folder_path: None,
         });
 
         let picked = dispatch(
@@ -1221,6 +1630,7 @@ mod tests {
             "org.test.app".into(),
             "default".into(),
             Some(scope.clone()),
+            None,
             store.clone(),
             dialogs.clone(),
             "pick_open",
@@ -1241,6 +1651,7 @@ mod tests {
                 "org.test.app".into(),
                 "default".into(),
                 Some(scope.clone()),
+                None,
                 store.clone(),
                 dialogs.clone(),
                 "read_text",
@@ -1261,6 +1672,7 @@ mod tests {
             "org.test.app".into(),
             "default".into(),
             Some(scope.clone()),
+            None,
             store.clone(),
             dialogs.clone(),
             "release",
@@ -1274,6 +1686,7 @@ mod tests {
             "org.test.app".into(),
             "default".into(),
             Some(scope),
+            None,
             store,
             dialogs,
             "stat",
@@ -1301,6 +1714,7 @@ mod tests {
         let dialogs = Arc::new(MockDialogs {
             open_path: None,
             save_path: Some(out_csv.clone()),
+            folder_path: None,
         });
 
         let picked = dispatch(
@@ -1308,6 +1722,7 @@ mod tests {
             "org.test.app".into(),
             "default".into(),
             Some(scope.clone()),
+            None,
             store.clone(),
             dialogs.clone(),
             "pick_save",
@@ -1323,6 +1738,7 @@ mod tests {
             "org.test.app".into(),
             "default".into(),
             Some(scope.clone()),
+            None,
             store.clone(),
             dialogs.clone(),
             "write_text",
@@ -1338,6 +1754,7 @@ mod tests {
             "org.test.app".into(),
             "default".into(),
             Some(scope.clone()),
+            None,
             store.clone(),
             dialogs.clone(),
             "write_text",
@@ -1350,6 +1767,7 @@ mod tests {
             "org.test.app".into(),
             "default".into(),
             Some(scope.clone()),
+            None,
             store.clone(),
             dialogs.clone(),
             "commit_save",
@@ -1365,6 +1783,7 @@ mod tests {
             "org.test.app".into(),
             "default".into(),
             Some(scope.clone()),
+            None,
             store.clone(),
             dialogs.clone(),
             "write_text",
@@ -1380,6 +1799,7 @@ mod tests {
             "org.test.app".into(),
             "default".into(),
             Some(scope.clone()),
+            None,
             store.clone(),
             dialogs.clone(),
             "private_put",
@@ -1392,6 +1812,7 @@ mod tests {
             "org.test.app".into(),
             "default".into(),
             Some(scope.clone()),
+            None,
             store.clone(),
             dialogs.clone(),
             "private_get",
@@ -1408,6 +1829,7 @@ mod tests {
             "org.test.app".into(),
             "default".into(),
             Some(scope.clone()),
+            None,
             store.clone(),
             dialogs.clone(),
             "private_put",
@@ -1422,10 +1844,161 @@ mod tests {
             "org.test.app".into(),
             "default".into(),
             Some(scope),
+            None,
             store,
             dialogs,
             "private_delete",
             json!({"key": "notas/resumen.txt"}),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn enforces_persistent_folders_containment_and_blocks_symlinks_and_traversal() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+
+        let shared_dir = dir.path().join("workspace_docs");
+        fs::create_dir_all(&shared_dir).unwrap();
+        fs::write(shared_dir.join("nota.md"), "# Hola carpeta").unwrap();
+
+        let outside_secret = dir.path().join("secret.md");
+        fs::write(&outside_secret, "TOP SECRET").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_secret, shared_dir.join("escape.md")).unwrap();
+
+        let fscope = FoldersScope {
+            read_extensions: vec![".md".into(), ".txt".into()],
+            write_extensions: vec![".md".into()],
+            max_file_size_mb: 5,
+            max_folders: 2,
+            read_only: false,
+        };
+        let store = Arc::new(FileHandleStore::new());
+        let dialogs = Arc::new(MockDialogs {
+            open_path: None,
+            save_path: None,
+            folder_path: Some(shared_dir.clone()),
+        });
+
+        let picked = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            None,
+            Some(fscope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "pick_folder",
+            json!({}),
+        )
+        .await
+        .unwrap();
+        let fid = picked["folder_id"].as_str().unwrap().to_string();
+        assert!(fid.starts_with("fld_"));
+
+        let listed = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            None,
+            Some(fscope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "folder_list",
+            json!({"folder_id": fid}),
+        )
+        .await
+        .unwrap();
+        let names: Vec<&str> = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["nota.md"]); // symlink excluded!
+
+        let read = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            None,
+            Some(fscope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "folder_read_text",
+            json!({"folder_id": fid, "rel_path": "nota.md"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read["text"], "# Hola carpeta");
+
+        // Traversal blocked
+        let trav = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            None,
+            Some(fscope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "folder_read_text",
+            json!({"folder_id": fid, "rel_path": "../secret.md"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(trav.code, crate::error::E_PERMISSION_DENIED);
+
+        // Symlink escape blocked
+        #[cfg(unix)]
+        {
+            let sym = dispatch(
+                paths.clone(),
+                "org.test.app".into(),
+                "default".into(),
+                None,
+                Some(fscope.clone()),
+                store.clone(),
+                dialogs.clone(),
+                "folder_read_text",
+                json!({"folder_id": fid, "rel_path": "escape.md"}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(sym.code, E_FILE_TYPE_NOT_ALLOWED);
+        }
+
+        // Write + revoke
+        dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            None,
+            Some(fscope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "folder_write_text",
+            json!({"folder_id": fid, "rel_path": "nuevo.md", "text": "Escrito"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(shared_dir.join("nuevo.md")).unwrap(),
+            "Escrito"
+        );
+
+        dispatch(
+            paths,
+            "org.test.app".into(),
+            "default".into(),
+            None,
+            Some(fscope),
+            store,
+            dialogs,
+            "folder_revoke",
+            json!({"folder_id": fid}),
         )
         .await
         .unwrap();

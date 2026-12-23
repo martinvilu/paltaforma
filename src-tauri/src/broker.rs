@@ -3,7 +3,7 @@ use crate::error::{CapabilityRequest, CapabilityResponse, HostError, HostResult}
 use crate::plugins::files::FileHandleStore;
 use crate::plugins::host::UiEventSink;
 use crate::plugins::net::NetLimiter;
-use crate::plugins::{files, host, net, sqlite, typst_pdf, DialogProvider};
+use crate::plugins::{files, host, net, sidecar, sqlite, typst_pdf, DialogProvider};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
@@ -25,6 +25,7 @@ pub enum NativeCapability {
     Net,
     Files,
     Host,
+    Sidecar,
 }
 
 impl NativeCapability {
@@ -35,6 +36,7 @@ impl NativeCapability {
             "native.net" => Ok(Self::Net),
             "native.files" => Ok(Self::Files),
             "native.host" => Ok(Self::Host),
+            "native.sidecar" => Ok(Self::Sidecar),
             _ => Err(HostError::not_found(format!(
                 "Capacidad desconocida: '{s}'."
             ))),
@@ -50,8 +52,11 @@ pub struct ActiveInstance {
     pub profile_id: String,
     pub profile_label: String,
     pub safe_mode: bool,
+    pub tainted: bool,
     pub version: String,
     pub entry: String,
+    pub ui_mode: String,
+    pub iframe_entry: Option<String>,
     pub dependencies: Vec<String>,
 }
 
@@ -63,8 +68,11 @@ pub struct LaunchInfo {
     pub profile_id: String,
     pub profile_label: String,
     pub safe_mode: bool,
+    pub tainted: bool,
     pub version: String,
     pub entry: String,
+    pub ui_mode: String,
+    pub iframe_entry: Option<String>,
     pub dependencies: Vec<String>,
 }
 
@@ -167,8 +175,11 @@ impl CapabilityBroker {
                     profile_id: existing.profile_id,
                     profile_label: profile.label.clone(),
                     safe_mode: existing.safe_mode,
+                    tainted: existing.tainted,
                     version: existing.version,
                     entry: existing.entry,
+                    ui_mode: existing.ui_mode,
+                    iframe_entry: existing.iframe_entry,
                     dependencies: existing.dependencies,
                 });
             }
@@ -185,8 +196,11 @@ impl CapabilityBroker {
             profile_id: pid.to_string(),
             profile_label: profile.label.clone(),
             safe_mode,
+            tainted: false,
             version: record.version.clone(),
             entry: record.entry.clone(),
+            ui_mode: record.ui_mode.clone(),
+            iframe_entry: record.iframe_entry.clone(),
             dependencies: record.dependencies.clone(),
         };
 
@@ -206,10 +220,23 @@ impl CapabilityBroker {
             profile_id: inst.profile_id,
             profile_label: inst.profile_label,
             safe_mode: inst.safe_mode,
+            tainted: inst.tainted,
             version: inst.version,
             entry: inst.entry,
+            ui_mode: inst.ui_mode,
+            iframe_entry: inst.iframe_entry,
             dependencies: inst.dependencies,
         })
+    }
+
+    /// Sets runtime taint flag on an active instance (e.g. triggered by external `paltaforma://` URI).
+    pub fn set_instance_tainted(&self, instance_token: &str, tainted: bool) -> HostResult<()> {
+        let mut map = self.instances.lock().unwrap();
+        let inst = map.get_mut(instance_token).ok_or_else(|| {
+            HostError::invalid_params("instance_token desconocido o instancia cerrada.")
+        })?;
+        inst.tainted = tainted;
+        Ok(())
     }
 
     pub fn resolve_prefix(&self, prefix: &str) -> Option<ActiveInstance> {
@@ -447,6 +474,38 @@ impl CapabilityBroker {
 
         let cap = NativeCapability::parse(&req.capability)?;
 
+        // Runtime taint enforcement for external `paltaforma://` deep-link calls (SPEC.md Apéndice A — Fase 3)
+        if inst.tainted {
+            let blocked_by_taint = match cap {
+                NativeCapability::Sidecar => true,
+                NativeCapability::Files => matches!(
+                    req.method.as_str(),
+                    "pick_save"
+                        | "write_text"
+                        | "write_bytes"
+                        | "commit_save"
+                        | "folder_write_text"
+                        | "private_delete"
+                ),
+                NativeCapability::Net => {
+                    let m = req
+                        .params
+                        .get("method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("GET")
+                        .to_ascii_uppercase();
+                    req.method == "download_and_save" || !matches!(m.as_str(), "GET" | "HEAD")
+                }
+                _ => false,
+            };
+            if blocked_by_taint {
+                return Err(HostError::permission_denied(
+                    "Acción bloqueada por tainting: esta sesión fue disparada desde un enlace externo paltaforma:// y requiere confirmación del usuario.",
+                )
+                .with_details(json!({ "tainted": true })));
+            }
+        }
+
         let cancel = CancellationToken::new();
         self.in_flight.lock().unwrap().insert(
             req.request_id.clone(),
@@ -505,6 +564,7 @@ impl CapabilityBroker {
                     inst.module_id,
                     inst.profile_id,
                     scopes.files,
+                    scopes.folders,
                     self.file_handles.clone(),
                     self.dialogs.clone(),
                     &req.method,
@@ -520,6 +580,16 @@ impl CapabilityBroker {
                     self.ui_sink.clone(),
                     &req.method,
                     req.params,
+                )
+                .await
+            }
+            NativeCapability::Sidecar => {
+                sidecar::dispatch(
+                    self.paths.clone(),
+                    scopes.sidecar,
+                    &req.method,
+                    req.params,
+                    cancel,
                 )
                 .await
             }
@@ -581,6 +651,8 @@ mod tests {
                 keywords: vec![],
                 version: "1.0.0".into(),
                 entry: "main.py".into(),
+                ui_mode: "declarative".into(),
+                iframe_entry: None,
                 icon: None,
                 dependencies: vec![],
                 supports_profiles: true,
@@ -707,6 +779,34 @@ mod tests {
             denied.error.unwrap().code,
             crate::error::E_PERMISSION_DENIED
         );
+
+        // Runtime tainting from paltaforma:// blocks sidecar & write ops until cleared
+        broker
+            .set_instance_tainted(&launch_default.instance_token, true)
+            .unwrap();
+        let tainted_err = broker
+            .handle_call(CapabilityRequest {
+                request_id: "r_taint".into(),
+                instance_token: launch_default.instance_token.clone(),
+                capability: "native.sidecar".into(),
+                method: "call".into(),
+                params: json!({"sidecar": "x", "method": "run"}),
+            })
+            .await;
+        assert!(!tainted_err.ok);
+        assert_eq!(
+            tainted_err
+                .error
+                .as_ref()
+                .unwrap()
+                .details
+                .as_ref()
+                .unwrap()["tainted"],
+            true
+        );
+        broker
+            .set_instance_tainted(&launch_default.instance_token, false)
+            .unwrap();
 
         broker.unload_instance(&launch_default.instance_token);
         assert!(broker

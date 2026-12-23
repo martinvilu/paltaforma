@@ -216,6 +216,25 @@ pub fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     false
 }
 
+/// Checks whether an IP is ALWAYS blocked even for Phase 3 `allowed_local_hosts`
+/// (cloud metadata `169.254.0.0/16`, `0.0.0.0/8`, `::`, `fe80::/10`, and IPv4-mapped equivalents).
+pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 0 || (o[0] == 169 && o[1] == 254)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let o = v4.octets();
+                return o[0] == 0 || (o[0] == 169 && o[1] == 254);
+            }
+            let s = v6.segments();
+            v6.is_unspecified() || (s[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
@@ -244,12 +263,62 @@ fn has_env_proxy() -> bool {
         .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
 }
 
+fn matches_allowed_local_host(url: &Url, host: &str, scope: &NetScope) -> bool {
+    let port = url.port();
+    scope.allowed_local_hosts.iter().any(|entry| {
+        let norm = entry.to_ascii_lowercase();
+        if let Some((h, p)) = norm.rsplit_once(':') {
+            if let Ok(pnum) = p.parse::<u16>() {
+                return h.trim_matches(|c| c == '[' || c == ']') == host && port == Some(pnum);
+            }
+        }
+        norm == host
+    })
+}
+
 fn validate_target_url(
     raw: &str,
     scope: &NetScope,
     is_redirect: bool,
-) -> HostResult<(Url, String)> {
+) -> HostResult<(Url, String, bool)> {
     let url = Url::parse(raw).map_err(|_| HostError::invalid_params("URL inválida."))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| HostError::invalid_params("URL sin nombre de host."))?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+
+    // Cloud metadata & unspecified IPs are ALWAYS blocked regardless of allowed_local_hosts
+    if host == "metadata.google.internal" || host == "metadata" {
+        return Err(HostError::new(
+            E_SSRF_BLOCKED,
+            "Acceso a metadatos cloud bloqueado permanentemente.",
+            false,
+        ));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_always_blocked_ip(ip) {
+            return Err(HostError::new(
+                E_SSRF_BLOCKED,
+                "169.254.0.0/16 (incl. 169.254.169.254) y 0.0.0.0/8 están bloqueados permanentemente.",
+                false,
+            ));
+        }
+    }
+
+    // Phase 3 optional LAN/intranet local host path
+    if matches_allowed_local_host(&url, &host, scope) {
+        let scheme = url.scheme();
+        if scheme == "https" || (scheme == "http" && scope.allow_local_http) {
+            return Ok((url, host, true));
+        }
+        return Err(HostError::new(
+            E_UNSUPPORTED_SCHEME,
+            "Para usar HTTP en allowed_local_hosts se requiere allow_local_http = true.",
+            false,
+        ));
+    }
+
     if url.scheme() != "https" {
         return Err(if is_redirect {
             HostError::new(
@@ -270,10 +339,6 @@ fn validate_target_url(
             "Solo se permite el puerto HTTPS estándar (443).",
         ));
     }
-    let host = url
-        .host_str()
-        .ok_or_else(|| HostError::invalid_params("URL sin nombre de host."))?
-        .to_ascii_lowercase();
 
     if host.parse::<IpAddr>().is_ok() {
         return Err(HostError::new(
@@ -316,7 +381,7 @@ fn validate_target_url(
         });
     }
 
-    Ok((url, host))
+    Ok((url, host, false))
 }
 
 #[derive(Debug, Deserialize)]
@@ -534,17 +599,20 @@ fn inject_auth_profile(
 
 async fn build_pinned_client(
     current_host: &str,
+    port: u16,
+    is_local: bool,
+    allow_http: bool,
     timeout_ms: u64,
     proxied: bool,
 ) -> HostResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
-        .https_only(true)
+        .https_only(!(is_local && allow_http))
         .redirect(Policy::none())
         .timeout(Duration::from_millis(timeout_ms));
 
-    if !proxied {
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((current_host, 443))
+    if !proxied || is_local {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((current_host, port))
             .await
             .map_err(|_| {
                 HostError::new(
@@ -563,7 +631,7 @@ async fn build_pinned_client(
             ));
         }
         for addr in &addrs {
-            if is_blocked_ip(addr.ip()) {
+            if is_always_blocked_ip(addr.ip()) || (!is_local && is_blocked_ip(addr.ip())) {
                 return Err(HostError::new(
                     E_SSRF_BLOCKED,
                     "Conexión bloqueada: el host resolvió a una dirección IP privada o reservada.",
@@ -663,7 +731,8 @@ async fn handle_request(
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(500, MAX_TIMEOUT_MS);
 
-    let (mut current_url, mut current_host) = validate_target_url(&p.url, &scope, false)?;
+    let (mut current_url, mut current_host, mut current_is_local) =
+        validate_target_url(&p.url, &scope, false)?;
     if !p.query.is_empty() {
         let mut pairs = current_url.query_pairs_mut();
         for (k, v) in &p.query {
@@ -777,7 +846,17 @@ async fn handle_request(
             return Err(HostError::cancelled());
         }
 
-        let client = match build_pinned_client(&current_host, timeout_ms, proxied).await {
+        let cur_port = current_url.port_or_known_default().unwrap_or(443);
+        let client = match build_pinned_client(
+            &current_host,
+            cur_port,
+            current_is_local,
+            scope.allow_local_http,
+            timeout_ms,
+            proxied,
+        )
+        .await
+        {
             Ok(c) => c,
             Err(e) if e.code == E_OFFLINE && p.cache_mode == "prefer_cache_offline" => {
                 if let Some((cmeta, cbody)) = cached {
@@ -935,7 +1014,8 @@ async fn handle_request(
             let next_url = current_url.join(loc).map_err(|_| {
                 HostError::new(E_REDIRECT_BLOCKED, "URL de redirección inválida.", false)
             })?;
-            let (validated_url, next_host) = validate_target_url(next_url.as_str(), &scope, true)?;
+            let (validated_url, next_host, next_is_local) =
+                validate_target_url(next_url.as_str(), &scope, true)?;
             let next_origin = (
                 validated_url.scheme().to_string(),
                 next_host.clone(),
@@ -954,6 +1034,7 @@ async fn handle_request(
             }
             current_url = validated_url;
             current_host = next_host;
+            current_is_local = next_is_local;
             continue;
         }
 
@@ -1055,7 +1136,8 @@ async fn handle_download_and_save(
         .timeout_ms
         .unwrap_or(DEFAULT_TIMEOUT_MS * 2)
         .clamp(1000, MAX_TIMEOUT_MS);
-    let (mut current_url, mut current_host) = validate_target_url(&p.url, &scope, false)?;
+    let (mut current_url, mut current_host, mut current_is_local) =
+        validate_target_url(&p.url, &scope, false)?;
     limiter.check_rate_limit(&module_id, &profile_id, &current_host)?;
 
     let mut req_headers = HeaderMap::new();
@@ -1119,7 +1201,16 @@ async fn handle_download_and_save(
     );
 
     for hop in 0..=MAX_REDIRECTS {
-        let client = build_pinned_client(&current_host, timeout_ms, proxied).await?;
+        let cur_port = current_url.port_or_known_default().unwrap_or(443);
+        let client = build_pinned_client(
+            &current_host,
+            cur_port,
+            current_is_local,
+            scope.allow_local_http,
+            timeout_ms,
+            proxied,
+        )
+        .await?;
         let resp = tokio::select! {
             _ = cancel.cancelled() => return Err(HostError::cancelled()),
             r = client.get(current_url.clone()).headers(req_headers.clone()).send() => r.map_err(|e| {
@@ -1149,7 +1240,8 @@ async fn handle_download_and_save(
             let next_url = current_url
                 .join(loc)
                 .map_err(|_| HostError::new(E_REDIRECT_BLOCKED, "URL inválida.", false))?;
-            let (validated, next_host) = validate_target_url(next_url.as_str(), &scope, true)?;
+            let (validated, next_host, next_is_local) =
+                validate_target_url(next_url.as_str(), &scope, true)?;
             let next_origin = (
                 validated.scheme().to_string(),
                 next_host.clone(),
@@ -1161,6 +1253,7 @@ async fn handle_download_and_save(
             }
             current_url = validated;
             current_host = next_host;
+            current_is_local = next_is_local;
             continue;
         }
         if !status.is_success() {
@@ -1320,9 +1413,24 @@ mod tests {
             allow_cache: true,
             auth_profiles: BTreeMap::new(),
             approved_user_hosts: vec!["api.miempresa.ar".into()],
+            allowed_local_hosts: vec!["localhost:8080".into(), "192.168.1.50".into()],
+            allow_local_http: true,
         };
         assert!(validate_target_url("https://api.dolarapi.com/v1", &scope, false).is_ok());
         assert!(validate_target_url("https://api.miempresa.ar/datos", &scope, false).is_ok());
+        // Phase 3 allowed_local_hosts works for declared LAN/localhost while ALWAYS blocking 169.254.169.254
+        let (_, _, is_local) =
+            validate_target_url("http://localhost:8080/health", &scope, false).unwrap();
+        assert!(is_local);
+        let (_, _, is_lan) =
+            validate_target_url("http://192.168.1.50/status", &scope, false).unwrap();
+        assert!(is_lan);
+        assert_eq!(
+            validate_target_url("http://169.254.169.254/latest/meta-data/", &scope, false)
+                .unwrap_err()
+                .code,
+            E_SSRF_BLOCKED
+        );
         // Unapproved user host returns requires_prompt = true
         let err = validate_target_url("https://nuevo.sitio.ar/x", &scope, false).unwrap_err();
         assert_eq!(err.code, E_HOST_NOT_ALLOWED);

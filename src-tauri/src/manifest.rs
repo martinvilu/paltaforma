@@ -1,6 +1,6 @@
 use crate::config::{
-    AuthProfileConfig, FilesScope, GrantedScopes, NetScope, SqliteMode, SqliteScope, TypstScope,
-    HOST_VERSION,
+    AuthProfileConfig, FilesScope, FoldersScope, GrantedScopes, NetScope, SidecarScope,
+    SidecarTrustLevel, SqliteMode, SqliteScope, TypstScope, HOST_VERSION,
 };
 use crate::error::{HostError, HostResult};
 use semver::Version;
@@ -110,6 +110,8 @@ fn default_paper() -> String {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UiSection {
     pub mode: String,
+    #[serde(default)]
+    pub entry: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -122,6 +124,10 @@ pub struct PermissionsSection {
     pub net: Option<NetPermissionDecl>,
     #[serde(default)]
     pub files: Option<FilesPermissionDecl>,
+    #[serde(default)]
+    pub folders: Option<FoldersPermissionDecl>,
+    #[serde(default)]
+    pub sidecar: Option<SidecarPermissionDecl>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -142,6 +148,10 @@ pub struct TypstPermissionDecl {
     #[serde(default = "default_pdf_standards")]
     pub allowed_standards: Vec<String>,
     #[serde(default)]
+    pub allowed_packages: Vec<String>,
+    #[serde(default)]
+    pub allow_custom_templates: bool,
+    #[serde(default)]
     pub description: Option<String>,
 }
 
@@ -161,6 +171,10 @@ pub struct NetPermissionDecl {
     pub allow_cache: bool,
     #[serde(default)]
     pub auth_profiles: BTreeMap<String, AuthProfileConfig>,
+    #[serde(default)]
+    pub allowed_local_hosts: Vec<String>,
+    #[serde(default)]
+    pub allow_local_http: bool,
     #[serde(default)]
     pub description: Option<String>,
 }
@@ -185,6 +199,154 @@ pub struct FilesPermissionDecl {
 
 fn default_max_file_size_mb() -> u32 {
     25
+}
+
+fn default_max_folders() -> u32 {
+    3
+}
+
+fn default_folders_ro() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FoldersPermissionDecl {
+    #[serde(default)]
+    pub read_extensions: Vec<String>,
+    #[serde(default)]
+    pub write_extensions: Vec<String>,
+    #[serde(default = "default_max_file_size_mb")]
+    pub max_file_size_mb: u32,
+    #[serde(default = "default_max_folders")]
+    pub max_folders: u32,
+    #[serde(default = "default_folders_ro")]
+    pub read_only: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SidecarPermissionDecl {
+    #[serde(default)]
+    pub allowed_sidecars: Vec<String>,
+    pub trust_level: SidecarTrustLevel,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Validates a Phase 3 `allowed_local_hosts` entry (LAN/intranet tools).
+/// ALWAYS blocks cloud metadata / link-local ranges (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0/8`).
+pub fn validate_local_host(host: &str) -> HostResult<()> {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.len() > 253 || lower.contains('*') || lower.contains('/') {
+        return Err(HostError::invalid_params(format!(
+            "Host local inválido en allowed_local_hosts: '{host}'."
+        )));
+    }
+    if lower == "metadata.google.internal" || lower == "metadata" {
+        return Err(HostError::permission_denied(
+            "Los endpoints de metadatos cloud están siempre prohibidos.",
+        ));
+    }
+    // Strip optional :port for validation
+    let host_only = if lower.starts_with('[') {
+        lower
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or("")
+    } else if lower.matches(':').count() == 1 {
+        lower.split(':').next().unwrap_or("")
+    } else {
+        lower.as_str()
+    };
+
+    if let Ok(ip) = host_only.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                if (o[0] == 169 && o[1] == 254) || o[0] == 0 {
+                    return Err(HostError::permission_denied(
+                        "169.254.0.0/16 (incl. 169.254.169.254) y 0.0.0.0/8 están SIEMPRE bloqueados.",
+                    ));
+                }
+                let is_private_or_loopback = o[0] == 127
+                    || o[0] == 10
+                    || (o[0] == 172 && (o[1] & 0b1111_0000) == 16)
+                    || (o[0] == 192 && o[1] == 168);
+                if !is_private_or_loopback {
+                    return Err(HostError::invalid_params(format!(
+                        "allowed_local_hosts solo admite IPs privadas/loopback LAN, no '{host}'."
+                    )));
+                }
+                return Ok(());
+            }
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    let o = v4.octets();
+                    if (o[0] == 169 && o[1] == 254) || o[0] == 0 {
+                        return Err(HostError::permission_denied(
+                            "169.254.169.254 mapeado en IPv6 está SIEMPRE bloqueado.",
+                        ));
+                    }
+                }
+                let s = v6.segments();
+                if (s[0] & 0xffc0) == 0xfe80 || v6.is_unspecified() {
+                    return Err(HostError::permission_denied(
+                        "Direcciones IPv6 link-local (fe80::/10) o :: están bloqueadas.",
+                    ));
+                }
+                if !(v6.is_loopback() || (s[0] & 0xfe00) == 0xfc00) {
+                    return Err(HostError::invalid_params(
+                        "allowed_local_hosts solo admite ::1 o ULA (fc00::/7) en IPv6.",
+                    ));
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    if host_only == "localhost"
+        || host_only.ends_with(".local")
+        || host_only.ends_with(".lan")
+        || host_only.ends_with(".home.arpa")
+        || host_only.ends_with(".internal")
+    {
+        return Ok(());
+    }
+
+    Err(HostError::invalid_params(format!(
+        "allowed_local_hosts solo admite localhost, *.local, *.lan, *.home.arpa o IPs privadas LAN ('{host}')."
+    )))
+}
+
+pub fn validate_preview_package_spec(spec: &str) -> HostResult<(String, String)> {
+    let rest = spec.strip_prefix("@preview/").ok_or_else(|| {
+        HostError::invalid_params(format!(
+            "Paquete Typst inválido '{spec}': debe usar formato '@preview/<nombre>:<semver>'."
+        ))
+    })?;
+    let (name, ver) = rest.split_once(':').ok_or_else(|| {
+        HostError::invalid_params(format!(
+            "Paquete Typst inválido '{spec}': falta versión SemVer."
+        ))
+    })?;
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(HostError::invalid_params(format!(
+            "Nombre de paquete @preview inválido: '{name}'."
+        )));
+    }
+    Version::parse(ver).map_err(|_| {
+        HostError::invalid_params(format!(
+            "Versión SemVer inválida en paquete @preview '{spec}'."
+        ))
+    })?;
+    Ok((name.to_string(), ver.to_string()))
 }
 
 pub fn validate_module_id(id: &str) -> HostResult<()> {
@@ -351,10 +513,28 @@ impl ModuleManifest {
             }
         }
 
-        if manifest.ui.mode != "declarative" {
+        if !matches!(
+            manifest.ui.mode.as_str(),
+            "declarative" | "sandboxed_iframe"
+        ) {
             return Err(HostError::invalid_params(
-                "Únicamente está habilitado ui.mode = 'declarative'.",
+                "ui.mode debe ser 'declarative' o 'sandboxed_iframe'.",
             ));
+        }
+        if manifest.ui.mode == "sandboxed_iframe" {
+            let Some(ref ui_entry) = manifest.ui.entry else {
+                return Err(HostError::invalid_params(
+                    "ui.mode = 'sandboxed_iframe' requiere especificar ui.entry (ej. 'ui/index.html').",
+                ));
+            };
+            if ui_entry.contains("..")
+                || ui_entry.starts_with('/')
+                || !ui_entry.to_ascii_lowercase().ends_with(".html")
+            {
+                return Err(HostError::invalid_params(
+                    "ui.entry debe ser un archivo .html relativo dentro del paquete.",
+                ));
+            }
         }
 
         if manifest.runtime.python_api != "3.12" {
@@ -410,11 +590,19 @@ impl ModuleManifest {
 
         if let Some(t) = &manifest.permissions.typst {
             for tpl in &t.allowed_templates {
-                if !ALLOWED_PLATFORM_TEMPLATES.contains(&tpl.as_str()) {
+                let is_platform = ALLOWED_PLATFORM_TEMPLATES.contains(&tpl.as_str());
+                let is_custom = t.allow_custom_templates
+                    && tpl.starts_with("templates/")
+                    && tpl.ends_with(".typ")
+                    && !tpl.contains("..");
+                if !is_platform && !is_custom {
                     return Err(HostError::invalid_params(format!(
                         "Plantilla Typst no habilitada: '{tpl}'."
                     )));
                 }
+            }
+            for pkg in &t.allowed_packages {
+                validate_preview_package_spec(pkg)?;
             }
             for std_name in &t.allowed_standards {
                 if !ALLOWED_PDF_STANDARDS.contains(&std_name.as_str()) {
@@ -435,12 +623,17 @@ impl ModuleManifest {
                 allowed_templates: t.allowed_templates.clone(),
                 allow_sqlite_direct: t.allow_sqlite_direct.clone(),
                 allowed_standards: t.allowed_standards.clone(),
+                allowed_packages: t.allowed_packages.clone(),
+                allow_custom_templates: t.allow_custom_templates,
             });
         }
 
         if let Some(n) = &manifest.permissions.net {
             for host in &n.allowed_hosts {
                 validate_host_pattern(host)?;
+            }
+            for local in &n.allowed_local_hosts {
+                validate_local_host(local)?;
             }
             let mut normalized_methods = Vec::new();
             for m in &n.allowed_methods {
@@ -452,7 +645,6 @@ impl ModuleManifest {
                 }
                 normalized_methods.push(upper);
             }
-            // Auth profiles MUST bind to an exact host without wildcards
             for (prof_name, prof) in &n.auth_profiles {
                 if prof_name.is_empty() || prof_name.len() > 64 {
                     return Err(HostError::invalid_params(
@@ -473,6 +665,12 @@ impl ModuleManifest {
                 allow_cache: n.allow_cache,
                 auth_profiles: n.auth_profiles.clone(),
                 approved_user_hosts: Vec::new(),
+                allowed_local_hosts: n
+                    .allowed_local_hosts
+                    .iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .collect(),
+                allow_local_http: n.allow_local_http,
             });
         }
 
@@ -498,6 +696,56 @@ impl ModuleManifest {
                 write_extensions: f.write_extensions.clone(),
                 max_file_size_mb: f.max_file_size_mb,
                 private_storage_mb: f.private_storage_mb,
+            });
+        }
+
+        if let Some(fl) = &manifest.permissions.folders {
+            if fl.max_folders < 1 || fl.max_folders > 20 {
+                return Err(HostError::invalid_params(
+                    "folders.max_folders debe estar entre 1 y 20.",
+                ));
+            }
+            if fl.max_file_size_mb < 1 || fl.max_file_size_mb > 512 {
+                return Err(HostError::invalid_params(
+                    "folders.max_file_size_mb debe estar entre 1 y 512 MB.",
+                ));
+            }
+            for ext in &fl.read_extensions {
+                validate_extension(ext)?;
+            }
+            for ext in &fl.write_extensions {
+                validate_extension(ext)?;
+            }
+            scopes.folders = Some(FoldersScope {
+                read_extensions: fl.read_extensions.clone(),
+                write_extensions: fl.write_extensions.clone(),
+                max_file_size_mb: fl.max_file_size_mb,
+                max_folders: fl.max_folders,
+                read_only: fl.read_only,
+            });
+        }
+
+        if let Some(sc) = &manifest.permissions.sidecar {
+            if sc.allowed_sidecars.is_empty() {
+                return Err(HostError::invalid_params(
+                    "permissions.sidecar.allowed_sidecars no puede estar vacío.",
+                ));
+            }
+            for name in &sc.allowed_sidecars {
+                if name.is_empty()
+                    || name.len() > 48
+                    || !name.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                    })
+                {
+                    return Err(HostError::invalid_params(format!(
+                        "Nombre de sidecar inválido: '{name}' (solo [a-z0-9_-])."
+                    )));
+                }
+            }
+            scopes.sidecar = Some(SidecarScope {
+                allowed_sidecars: sc.allowed_sidecars.clone(),
+                trust_level: sc.trust_level,
             });
         }
 

@@ -1,6 +1,7 @@
 pub mod files;
 pub mod host;
 pub mod net;
+pub mod sidecar;
 pub mod sqlite;
 pub mod typst_pdf;
 
@@ -91,6 +92,10 @@ pub trait DialogProvider: Send + Sync {
         suggested_name: &str,
         extensions: &[String],
     ) -> HostResult<Option<PathBuf>>;
+
+    fn pick_folder(&self, _title: Option<&str>) -> HostResult<Option<PathBuf>> {
+        Ok(None)
+    }
 }
 
 /// Shared internal helper `save_dialog_atomic` (SPEC.md §6.2).

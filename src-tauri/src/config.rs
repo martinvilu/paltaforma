@@ -61,6 +61,14 @@ impl AppPaths {
         self.runtime_dir().join("wheels_cache")
     }
 
+    pub fn typst_packages_dir(&self) -> PathBuf {
+        self.runtime_dir().join("typst_packages")
+    }
+
+    pub fn sidecars_registry_path(&self) -> PathBuf {
+        self.config_dir().join("sidecars.json")
+    }
+
     pub fn temp_files_dir(&self) -> PathBuf {
         self.root.join("temp").join("files")
     }
@@ -119,6 +127,14 @@ impl AppPaths {
     pub fn profile_print_profile_path(&self, module_id: &str, profile_id: &str) -> PathBuf {
         self.profile_dir(module_id, profile_id)
             .join("print_profile.json")
+    }
+
+    pub fn profile_folders_path(&self, module_id: &str, profile_id: &str) -> PathBuf {
+        self.profile_dir(module_id, profile_id).join("folders.json")
+    }
+
+    pub fn profile_templates_dir(&self, module_id: &str, profile_id: &str) -> PathBuf {
+        self.profile_dir(module_id, profile_id).join("templates")
     }
 
     pub fn clear_temp_files(&self) {
@@ -257,6 +273,10 @@ pub struct TypstScope {
     pub allow_sqlite_direct: Vec<String>,
     #[serde(default = "default_typst_standards")]
     pub allowed_standards: Vec<String>,
+    #[serde(default)]
+    pub allowed_packages: Vec<String>,
+    #[serde(default)]
+    pub allow_custom_templates: bool,
 }
 
 fn default_typst_standards() -> Vec<String> {
@@ -285,6 +305,10 @@ pub struct NetScope {
     pub auth_profiles: BTreeMap<String, AuthProfileConfig>,
     #[serde(default)]
     pub approved_user_hosts: Vec<String>,
+    #[serde(default)]
+    pub allowed_local_hosts: Vec<String>,
+    #[serde(default)]
+    pub allow_local_http: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -294,6 +318,32 @@ pub struct FilesScope {
     pub max_file_size_mb: u32,
     #[serde(default)]
     pub private_storage_mb: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FoldersScope {
+    #[serde(default)]
+    pub read_extensions: Vec<String>,
+    #[serde(default)]
+    pub write_extensions: Vec<String>,
+    pub max_file_size_mb: u32,
+    pub max_folders: u32,
+    #[serde(default = "default_true")]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarTrustLevel {
+    TrustedSigned,
+    Sandboxed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SidecarScope {
+    #[serde(default)]
+    pub allowed_sidecars: Vec<String>,
+    pub trust_level: SidecarTrustLevel,
 }
 
 /// Effective permissions granted to `(module_id, profile_id)`.
@@ -307,6 +357,10 @@ pub struct GrantedScopes {
     pub net: Option<NetScope>,
     #[serde(default)]
     pub files: Option<FilesScope>,
+    #[serde(default)]
+    pub folders: Option<FoldersScope>,
+    #[serde(default)]
+    pub sidecar: Option<SidecarScope>,
 }
 
 impl GrantedScopes {
@@ -349,6 +403,12 @@ impl GrantedScopes {
                         .to_string(),
                 );
             }
+            if !n.allowed_local_hosts.is_empty() {
+                out.push(format!(
+                    "Conectarse a herramientas de tu red local / LAN: {} (metadatos cloud 169.254.169.254 siempre bloqueados).",
+                    n.allowed_local_hosts.join(", ")
+                ));
+            }
         }
         if let Some(f) = &self.files {
             if !f.read_extensions.is_empty() {
@@ -369,6 +429,27 @@ impl GrantedScopes {
                     f.private_storage_mb
                 ));
             }
+        }
+        if let Some(fl) = &self.folders {
+            let mode = if fl.read_only {
+                "solo lectura"
+            } else {
+                "lectura y escritura"
+            };
+            out.push(format!(
+                "Acceder de forma persistente ({mode}) a hasta {} carpeta(s) que elijas explícitamente.",
+                fl.max_folders
+            ));
+        }
+        if let Some(sc) = &self.sidecar {
+            let trust = match sc.trust_level {
+                SidecarTrustLevel::TrustedSigned => "firmado de confianza",
+                SidecarTrustLevel::Sandboxed => "sandboxed",
+            };
+            out.push(format!(
+                "Ejecutar procesos nativos sidecar ({trust}) verificados por SHA-256: {}.",
+                sc.allowed_sidecars.join(", ")
+            ));
         }
         out
     }
@@ -398,6 +479,10 @@ impl GrantedScopes {
                             || t.allow_sqlite_direct
                                 .iter()
                                 .any(|db| !prev.allow_sqlite_direct.contains(db))
+                            || t.allowed_packages
+                                .iter()
+                                .any(|pkg| !prev.allowed_packages.contains(pkg))
+                            || (t.allow_custom_templates && !prev.allow_custom_templates)
                         {
                             return true;
                         }
@@ -407,7 +492,12 @@ impl GrantedScopes {
         }
         if let Some(n) = &self.net {
             match &previous.net {
-                None if !n.allowed_hosts.is_empty() || n.allow_user_urls => return true,
+                None if !n.allowed_hosts.is_empty()
+                    || n.allow_user_urls
+                    || !n.allowed_local_hosts.is_empty() =>
+                {
+                    return true;
+                }
                 Some(prev)
                     if n.allowed_hosts
                         .iter()
@@ -415,7 +505,11 @@ impl GrantedScopes {
                         || n.allowed_methods
                             .iter()
                             .any(|m| !prev.allowed_methods.contains(m))
-                        || (n.allow_user_urls && !prev.allow_user_urls) =>
+                        || n.allowed_local_hosts
+                            .iter()
+                            .any(|h| !prev.allowed_local_hosts.contains(h))
+                        || (n.allow_user_urls && !prev.allow_user_urls)
+                        || (n.allow_local_http && !prev.allow_local_http) =>
                 {
                     return true;
                 }
@@ -434,6 +528,33 @@ impl GrantedScopes {
                         || f.write_extensions
                             .iter()
                             .any(|e| !prev.write_extensions.contains(e))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(fl) = &self.folders {
+            match &previous.folders {
+                None => return true,
+                Some(prev) => {
+                    if (!fl.read_only && prev.read_only)
+                        || fl.max_folders > prev.max_folders
+                        || fl.max_file_size_mb > prev.max_file_size_mb
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(sc) = &self.sidecar {
+            match &previous.sidecar {
+                None => return true,
+                Some(prev) => {
+                    if sc
+                        .allowed_sidecars
+                        .iter()
+                        .any(|s| !prev.allowed_sidecars.contains(s))
                     {
                         return true;
                     }
@@ -486,6 +607,10 @@ pub fn validate_profile_id(id: &str) -> HostResult<()> {
     Ok(())
 }
 
+fn default_ui_mode() -> String {
+    "declarative".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledModuleRecord {
     pub module_id: String,
@@ -495,6 +620,10 @@ pub struct InstalledModuleRecord {
     pub keywords: Vec<String>,
     pub version: String,
     pub entry: String,
+    #[serde(default = "default_ui_mode")]
+    pub ui_mode: String,
+    #[serde(default)]
+    pub iframe_entry: Option<String>,
     pub icon: Option<String>,
     #[serde(default)]
     pub dependencies: Vec<String>,

@@ -167,6 +167,14 @@ pub fn inspect_local_zip(
             manifest.module.entry
         )));
     }
+    if let Some(ref ui_entry) = manifest.ui.entry {
+        if !entry_names.iter().any(|(n, _)| n == ui_entry) {
+            return Err(HostError::invalid_params(format!(
+                "El archivo ui.entry '{}' no existe dentro del paquete.",
+                ui_entry
+            )));
+        }
+    }
 
     // Validate PNG icon if declared (SPEC.md §3.3 & §8.1)
     if let Some(icon_rel) = &manifest.module.icon {
@@ -350,6 +358,8 @@ pub fn confirm_install_local_zip(
         keywords: manifest.module.keywords,
         version: manifest.module.version,
         entry: manifest.module.entry,
+        ui_mode: manifest.ui.mode,
+        iframe_entry: manifest.ui.entry,
         icon: manifest.module.icon,
         dependencies,
         supports_profiles: manifest.module.supports_profiles,

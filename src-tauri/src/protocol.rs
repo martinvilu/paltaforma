@@ -168,6 +168,8 @@ mod tests {
                 keywords: vec![],
                 version: "1.0.0".into(),
                 entry: "main.py".into(),
+                ui_mode: "declarative".into(),
+                iframe_entry: None,
                 icon: None,
                 dependencies: vec![],
                 supports_profiles: true,
