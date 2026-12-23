@@ -418,26 +418,129 @@ export function renderTimeline(doc: Document, items: TimelineItem[]): HTMLElemen
   return ol;
 }
 
+export interface TableColumnDef {
+  key?: string;
+  label: string;
+  format?: "currency" | "date" | "percent" | "number";
+  currency?: string;
+  align?: "left" | "right" | "center";
+}
+
+export type TableColumnSpec = string | TableColumnDef;
+
+export interface RowActionSpec {
+  label: string;
+  action: string;
+  id_column?: number;
+  tone?: "default" | "primary" | "danger";
+}
+
+export interface SortableTableOptions {
+  searchable?: boolean;
+  storageKey?: string;
+  rowActions?: RowActionSpec[];
+  onRowAction?: (action: string, payload: Record<string, unknown>) => void | Promise<void>;
+  onCopy?: (text: string) => void | Promise<void>;
+  onExportCsv?: (csv: string, suggestedName: string) => void | Promise<void>;
+}
+
+function normalizeColumn(col: TableColumnSpec): TableColumnDef {
+  return typeof col === "string" ? { label: col } : col;
+}
+
+export function formatCellValue(raw: unknown, col: TableColumnDef): string {
+  if (raw === null || raw === undefined) return "-";
+  if (col.format === "currency" && typeof raw === "number" && Number.isFinite(raw)) {
+    return new Intl.NumberFormat("es-AR", {
+      style: "currency",
+      currency: col.currency ?? "ARS",
+      maximumFractionDigits: 2,
+    }).format(raw);
+  }
+  if (col.format === "percent" && typeof raw === "number" && Number.isFinite(raw)) {
+    return new Intl.NumberFormat("es-AR", {
+      style: "percent",
+      maximumFractionDigits: 1,
+    }).format(raw);
+  }
+  if (col.format === "number" && typeof raw === "number" && Number.isFinite(raw)) {
+    return new Intl.NumberFormat("es-AR", { maximumFractionDigits: 2 }).format(raw);
+  }
+  if (col.format === "date") {
+    const d = new Date(String(raw));
+    if (!Number.isNaN(d.getTime())) {
+      return new Intl.DateTimeFormat("es-AR", { timeZone: "UTC" }).format(d);
+    }
+  }
+  return String(raw);
+}
+
+function escapeCsvField(val: string): string {
+  if (/[",\r\n]/.test(val)) {
+    return `"${val.replace(/"/g, '""')}"`;
+  }
+  return val;
+}
+
+function loadHiddenCols(storageKey?: string): Set<number> {
+  if (!storageKey) return new Set();
+  try {
+    const raw = globalThis.localStorage?.getItem(`palta_cols:${storageKey}`);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.map(Number)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveHiddenCols(storageKey: string | undefined, hidden: Set<number>): void {
+  if (!storageKey) return;
+  try {
+    globalThis.localStorage?.setItem(`palta_cols:${storageKey}`, JSON.stringify([...hidden]));
+  } catch {
+    // ignore storage errors in restricted environments
+  }
+}
+
+async function copyTextSafe(text: string, customCopy?: (t: string) => void | Promise<void>) {
+  if (customCopy) {
+    await customCopy(text);
+    return;
+  }
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+  }
+}
+
 /**
- * Accessible sortable + searchable data table per modern-web-guidance:
- * - `<button type="button">` inside `<th scope="col">`
- * - `aria-sort` only on active column
- * - `Intl.Collator` for text, numeric comparison for numbers
- * - Reorders existing `<tr>` DOM elements in `<tbody>`
+ * Accessible sortable + searchable data table with Category 3 QoL enhancements (#25–#30):
+ * - #25 Column visibility picker persisted per table
+ * - #26 Row & cell copy to clipboard
+ * - #27 Automatic es-AR currency/date/percent/number formatting with raw sort values
+ * - #28 Declarative per-row actions (`row_actions`)
+ * - #29 Export currently visible/filtered rows & columns to CSV
+ * - #30 Slide-over record detail drawer preserving filter & sort state
  */
 export function renderSortableTable(
   doc: Document,
   captionText: string,
-  columns: string[],
+  columns: TableColumnSpec[],
   rows: unknown[][],
-  opts?: { searchable?: boolean }
+  opts?: SortableTableOptions
 ): HTMLElement {
+  const colDefs = columns.map(normalizeColumn);
+  const hiddenCols = loadHiddenCols(opts?.storageKey);
   const wrapper = doc.createElement("div");
+  wrapper.className = "table-wrapper";
 
   const status = doc.createElement("div");
   status.setAttribute("role", "status");
   status.className = "sr-only";
   wrapper.appendChild(status);
+
+  const toolbar = doc.createElement("div");
+  toolbar.className = "table-toolbar";
 
   if (opts?.searchable !== false && rows.length > 0) {
     const filterInput = doc.createElement("input");
@@ -455,8 +558,85 @@ export function renderSortableTable(
       }
       status.textContent = `${visible} fila(s) visible(s)`;
     });
-    wrapper.appendChild(filterInput);
+    toolbar.appendChild(filterInput);
   }
+
+  const toolsRight = doc.createElement("div");
+  toolsRight.className = "table-tools-right";
+
+  // #25 Column visibility selector
+  if (colDefs.length > 1) {
+    const colPicker = doc.createElement("details");
+    colPicker.className = "column-picker";
+    const summary = doc.createElement("summary");
+    summary.className = "btn btn-sm";
+    summary.textContent = "Columnas";
+    colPicker.appendChild(summary);
+
+    const menu = doc.createElement("div");
+    menu.className = "column-picker-menu";
+    colDefs.forEach((col, idx) => {
+      const lbl = doc.createElement("label");
+      lbl.className = "inline-option";
+      const cb = doc.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = !hiddenCols.has(idx);
+      cb.addEventListener("change", () => {
+        if (cb.checked) hiddenCols.delete(idx);
+        else hiddenCols.add(idx);
+        saveHiddenCols(opts?.storageKey, hiddenCols);
+        applyColumnVisibility();
+      });
+      lbl.append(cb, doc.createTextNode(col.label));
+      menu.appendChild(lbl);
+    });
+    colPicker.appendChild(menu);
+    toolsRight.appendChild(colPicker);
+  }
+
+  // #29 Export currently visible rows & columns as CSV
+  if (rows.length > 0) {
+    const btnExportCsv = doc.createElement("button");
+    btnExportCsv.type = "button";
+    btnExportCsv.className = "btn btn-sm";
+    btnExportCsv.textContent = "Exportar CSV visible";
+    btnExportCsv.addEventListener("click", async () => {
+      const visibleColIdxs = colDefs
+        .map((_, i) => i)
+        .filter((i) => !hiddenCols.has(i));
+      const lines: string[] = [];
+      lines.push(visibleColIdxs.map((i) => escapeCsvField(colDefs[i].label)).join(","));
+      for (const tr of Array.from(tbody.rows)) {
+        if (tr.hidden) continue;
+        const cells = visibleColIdxs.map((i) =>
+          escapeCsvField(tr.cells[i]?.textContent?.trim() ?? "")
+        );
+        lines.push(cells.join(","));
+      }
+      const csv = `${lines.join("\n")}\n`;
+      const slug = captionText
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") || "tabla";
+      const fname = `${slug}.csv`;
+      if (opts?.onExportCsv) {
+        await opts.onExportCsv(csv, fname);
+      } else if (typeof URL.createObjectURL === "function") {
+        const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = doc.createElement("a");
+        a.href = url;
+        a.download = fname;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+      status.textContent = `CSV exportado (${lines.length - 1} filas)`;
+    });
+    toolsRight.appendChild(btnExportCsv);
+  }
+
+  toolbar.appendChild(toolsRight);
+  wrapper.appendChild(toolbar);
 
   const region = doc.createElement("div");
   region.className = "table-region";
@@ -475,27 +655,145 @@ export function renderSortableTable(
 
   const thead = doc.createElement("thead");
   const headRow = doc.createElement("tr");
-  const colTypes = columns.map((_, colIdx) => {
+  const colTypes = colDefs.map((col, colIdx) => {
+    if (col.format === "currency" || col.format === "number" || col.format === "percent") {
+      return "number";
+    }
     const sample = rows.find((r) => r[colIdx] !== null && r[colIdx] !== undefined)?.[colIdx];
     return typeof sample === "number" ? "number" : "string";
   });
 
   const collator = new Intl.Collator("es-AR", { numeric: true, sensitivity: "base" });
 
+  // #30 Detail drawer element (mounted inside wrapper, shown when clicking "Detalle")
+  const drawer = doc.createElement("aside");
+  drawer.className = "detail-drawer";
+  drawer.setAttribute("role", "complementary");
+  drawer.setAttribute("aria-label", "Detalle del registro");
+  drawer.hidden = true;
+
+  function openDetailDrawer(rowValues: unknown[]) {
+    drawer.replaceChildren();
+    const head = doc.createElement("div");
+    head.className = "drawer-head";
+    const h = doc.createElement("strong");
+    h.textContent = "Detalle del registro";
+    const closeBtn = doc.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn btn-sm btn-ghost";
+    closeBtn.textContent = "Cerrar";
+    closeBtn.addEventListener("click", () => {
+      drawer.hidden = true;
+    });
+    head.append(h, closeBtn);
+
+    const items: KeyValueItem[] = colDefs.map((c, idx) => ({
+      label: c.label,
+      value: formatCellValue(rowValues[idx], c),
+    }));
+    drawer.append(head, renderKeyValue(doc, items));
+    drawer.hidden = false;
+  }
+
   const tbody = doc.createElement("tbody");
-  for (const row of rows) {
+  rows.forEach((row, rowIdx) => {
     const tr = doc.createElement("tr");
-    for (let i = 0; i < columns.length; i++) {
+    for (let i = 0; i < colDefs.length; i++) {
+      const col = colDefs[i];
       const td = doc.createElement("td");
       const raw = row[i];
-      const text = raw === null || raw === undefined ? "-" : String(raw);
-      td.textContent = text;
+      const formatted = formatCellValue(raw, col);
+      td.textContent = formatted;
       if (typeof raw === "number") {
         td.dataset.value = String(raw);
       }
+      const isRight =
+        col.align === "right" ||
+        (!col.align &&
+          (col.format === "currency" ||
+            col.format === "percent" ||
+            col.format === "number" ||
+            typeof raw === "number"));
+      if (isRight) td.classList.add("cell-num");
+      else if (col.align === "center") td.classList.add("cell-center");
+
+      // #26 Double-click cell to copy value
+      td.title = "Doble clic para copiar esta celda";
+      td.addEventListener("dblclick", () => {
+        void copyTextSafe(formatted, opts?.onCopy);
+        status.textContent = "Celda copiada al portapapeles";
+      });
       tr.appendChild(td);
     }
+
+    // Actions column: #26 Copy row, #30 Detail drawer, #28 Declarative row_actions
+    const actTd = doc.createElement("td");
+    actTd.className = "table-row-actions";
+
+    const btnDetail = doc.createElement("button");
+    btnDetail.type = "button";
+    btnDetail.className = "btn btn-sm btn-ghost";
+    btnDetail.textContent = "Detalle";
+    btnDetail.addEventListener("click", () => openDetailDrawer(row));
+    actTd.appendChild(btnDetail);
+
+    const btnCopy = doc.createElement("button");
+    btnCopy.type = "button";
+    btnCopy.className = "btn btn-sm btn-ghost";
+    btnCopy.textContent = "Copiar";
+    btnCopy.addEventListener("click", async () => {
+      const tsv = colDefs
+        .map((_, idx) => (hiddenCols.has(idx) ? null : tr.cells[idx]?.textContent?.trim() ?? ""))
+        .filter((v): v is string => v !== null)
+        .join("\t");
+      await copyTextSafe(tsv, opts?.onCopy);
+      btnCopy.textContent = "Copiada";
+      setTimeout(() => {
+        btnCopy.textContent = "Copiar";
+      }, 1400);
+    });
+    actTd.appendChild(btnCopy);
+
+    for (const act of opts?.rowActions ?? []) {
+      const b = doc.createElement("button");
+      b.type = "button";
+      b.className =
+        act.tone === "danger"
+          ? "btn btn-sm btn-danger"
+          : act.tone === "primary"
+            ? "btn btn-sm btn-primary"
+            : "btn btn-sm";
+      b.textContent = act.label;
+      b.addEventListener("click", () => {
+        const idCol = act.id_column ?? 0;
+        const rowMap: Record<string, unknown> = {};
+        colDefs.forEach((c, idx) => {
+          rowMap[c.key ?? c.label] = row[idx];
+        });
+        void opts?.onRowAction?.(act.action, {
+          id: row[idCol],
+          row_index: rowIdx,
+          row: rowMap,
+          values: row,
+        });
+      });
+      actTd.appendChild(b);
+    }
+
+    tr.appendChild(actTd);
     tbody.appendChild(tr);
+  });
+
+  function applyColumnVisibility() {
+    for (let i = 0; i < colDefs.length; i++) {
+      const isHidden = hiddenCols.has(i);
+      const th = headRow.cells[i];
+      if (th) th.hidden = isHidden;
+      for (const tr of Array.from(tbody.rows)) {
+        const td = tr.cells[i];
+        if (td) td.hidden = isHidden;
+      }
+    }
   }
 
   function sortBy(button: HTMLButtonElement) {
@@ -532,27 +830,36 @@ export function renderSortableTable(
     status.textContent = `Ordenado por ${button.textContent?.trim()}, ${direction}, ${keyed.length} filas`;
   }
 
-  columns.forEach((col, idx) => {
+  colDefs.forEach((col, idx) => {
     const th = doc.createElement("th");
     th.scope = "col";
     th.dataset.type = colTypes[idx];
+    if (col.align === "right" || colTypes[idx] === "number") {
+      th.classList.add("cell-num");
+    }
 
     const btn = doc.createElement("button");
     btn.type = "button";
     btn.setAttribute("aria-description", "Ordenable");
-    btn.textContent = col;
+    btn.textContent = col.label;
     btn.addEventListener("click", () => sortBy(btn));
 
     th.appendChild(btn);
     headRow.appendChild(th);
   });
 
+  const thAct = doc.createElement("th");
+  thAct.scope = "col";
+  thAct.textContent = "Acciones";
+  headRow.appendChild(thAct);
+
   thead.appendChild(headRow);
   table.appendChild(thead);
   table.appendChild(tbody);
   region.appendChild(table);
-  wrapper.appendChild(region);
+  applyColumnVisibility();
 
+  wrapper.append(region, drawer);
   return wrapper;
 }
 
@@ -560,7 +867,11 @@ export function renderSortableTable(
  * Renders any visualization block (`cards`, `key_value`, `chart`, `progress_list`,
  * `timeline`, `markdown`, `table`, or composite `dashboard`).
  */
-export function renderVisualizationBlock(doc: Document, block: any): HTMLElement {
+export function renderVisualizationBlock(
+  doc: Document,
+  block: any,
+  tableOpts?: SortableTableOptions
+): HTMLElement {
   const section = doc.createElement("section");
   section.className = "viz-block";
 
@@ -592,14 +903,23 @@ export function renderVisualizationBlock(doc: Document, block: any): HTMLElement
       break;
     case "table":
       section.appendChild(
-        renderSortableTable(doc, String(block.title ?? "Tabla"), block.columns ?? [], block.rows ?? [])
+        renderSortableTable(
+          doc,
+          String(block.title ?? "Tabla"),
+          block.columns ?? [],
+          block.rows ?? [],
+          {
+            ...tableOpts,
+            rowActions: block.row_actions ?? tableOpts?.rowActions,
+          }
+        )
       );
       break;
     case "dashboard": {
       const grid = doc.createElement("div");
       grid.className = "dashboard-stack";
       for (const child of block.blocks ?? []) {
-        grid.appendChild(renderVisualizationBlock(doc, child));
+        grid.appendChild(renderVisualizationBlock(doc, child, tableOpts));
       }
       section.appendChild(grid);
       break;

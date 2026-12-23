@@ -1,17 +1,14 @@
 /**
  * Data Entry Controls & Declarative JSON Schema Form Renderer (TCB).
  *
- * Supported controls:
- * - text / email / url / date / time / datetime-local
- * - number / integer / range (slider with live <output>)
- * - enum (<select>) / radio (<fieldset>) / multiselect (checkbox group)
- * - tags (dynamic string[] chip editor)
- * - boolean / switch (role="switch")
- * - color (<input type="color"> + hex readout)
- * - file-picker (Powerbox native.files with automatic handle release)
- * - textarea / markdown-editor / code (from text-editor.ts)
+ * Phase 3 / Category 3 QoL enhancements (#21–#24):
+ * - #21 Inline per-field validation with Rioplatense Argentine Spanish messages + aria-invalid
+ * - #22 Automatic in-memory session form draft saving & restoration across view switches
+ * - #23 "Limpiar formulario" button with accessible two-step inline confirmation
+ * - #24 Keyboard form submission via Ctrl+Enter / Cmd+Enter from any input or editor
  */
 
+import { clearFormDraft, loadFormDraft, saveFormDraft } from "./drafts";
 import {
   createCodeEditorControl,
   createMarkdownEditorControl,
@@ -31,6 +28,10 @@ export interface FilePickerHost {
   release(fileHandle: string): Promise<void>;
 }
 
+export interface DeclarativeFormOptions {
+  draftKey?: string;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -40,8 +41,9 @@ export function formatBytes(bytes: number): string {
 function createTagsControl(
   doc: Document,
   id: string,
-  initial: string[]
-): { element: HTMLElement; getValue: () => string[] } {
+  initial: string[],
+  onChange: () => void
+): { element: HTMLElement; getValue: () => string[]; setValue: (next: string[]) => void } {
   const wrap = doc.createElement("div");
   wrap.className = "tags-control";
 
@@ -80,6 +82,7 @@ function createTagsControl(
       rm.addEventListener("click", () => {
         tags.splice(idx, 1);
         renderChips();
+        onChange();
       });
 
       chip.append(txt, rm);
@@ -99,6 +102,7 @@ function createTagsControl(
     }
     input.value = "";
     renderChips();
+    onChange();
   };
 
   input.addEventListener("keydown", (e) => {
@@ -112,34 +116,178 @@ function createTagsControl(
 
   inputRow.append(input, addBtn);
   wrap.append(chipList, inputRow);
-  return { element: wrap, getValue: () => [...tags] };
+  return {
+    element: wrap,
+    getValue: () => [...tags],
+    setValue: (next: string[]) => {
+      tags.splice(0, tags.length, ...next);
+      input.value = "";
+      renderChips();
+    },
+  };
+}
+
+function validateFieldValue(
+  key: string,
+  prop: Record<string, any>,
+  val: unknown,
+  isRequired: boolean
+): string | null {
+  const xui: string | undefined = prop["x-ui"];
+
+  if (xui === "file-picker") {
+    if (isRequired && !val) {
+      return "Tenés que elegir un archivo antes de continuar.";
+    }
+    return null;
+  }
+
+  if (prop.type === "number" || prop.type === "integer") {
+    if (val === "" || val === null || val === undefined || Number.isNaN(Number(val))) {
+      return isRequired ? "Ingresá un número válido." : null;
+    }
+    const num = Number(val);
+    if (prop.type === "integer" && !Number.isInteger(num)) {
+      return "Ingresá un número entero (sin decimales).";
+    }
+    if (typeof prop.minimum === "number" && num < prop.minimum) {
+      return `Ingresá un valor mayor o igual a ${prop.minimum}.`;
+    }
+    if (typeof prop.maximum === "number" && num > prop.maximum) {
+      return `Ingresá un valor menor o igual a ${prop.maximum}.`;
+    }
+    return null;
+  }
+
+  if (prop.type === "array") {
+    const arr = Array.isArray(val) ? val : [];
+    if (isRequired && arr.length === 0) {
+      return "Seleccioná al menos una opción.";
+    }
+    return null;
+  }
+
+  if (prop.type === "boolean") {
+    return null;
+  }
+
+  const str = String(val ?? "");
+  if (isRequired && !str.trim()) {
+    return "Este campo es obligatorio.";
+  }
+  if (!str) return null;
+
+  if (typeof prop.minLength === "number" && str.length < prop.minLength) {
+    return `Escribí al menos ${prop.minLength} caracteres.`;
+  }
+  if (typeof prop.maxLength === "number" && str.length > prop.maxLength) {
+    return `Superaste el máximo de ${prop.maxLength} caracteres.`;
+  }
+  if (prop.format === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(str)) {
+    return "Ingresá un correo electrónico válido.";
+  }
+  if (prop.format === "uri") {
+    try {
+      new URL(str);
+    } catch {
+      return "Ingresá una URL válida (ej.: https://ejemplo.org).";
+    }
+  }
+  if (typeof prop.pattern === "string") {
+    try {
+      if (!new RegExp(prop.pattern).test(str)) {
+        return `El valor de '${prop.title ?? key}' no cumple el formato esperado.`;
+      }
+    } catch {
+      // ignore invalid regex from module schema
+    }
+  }
+  if (xui === "code" && prop["x-language"] === "json") {
+    try {
+      JSON.parse(str);
+    } catch {
+      return "El contenido debe ser JSON válido.";
+    }
+  }
+
+  return null;
 }
 
 /**
- * Renders a JSON Schema form supporting all data-entry and text-authoring controls.
- * Returns `{ element, cleanup }` where `cleanup()` releases any active `file_handle`s.
+ * Renders a JSON Schema form supporting all data-entry and text-authoring controls,
+ * inline Rioplatense validation (#21), session drafts (#22), reset with confirmation (#23),
+ * and Ctrl+Enter submission (#24).
  */
 export function renderDeclarativeForm(
   doc: Document,
   schema: Record<string, any>,
   submitLabel: string,
   fileHost: FilePickerHost,
-  onSubmit: (payload: Record<string, unknown>) => Promise<void>
+  onSubmit: (payload: Record<string, unknown>) => Promise<void>,
+  formOpts?: DeclarativeFormOptions
 ): { element: HTMLFormElement; cleanup: () => Promise<void> } {
   const form = doc.createElement("form");
   form.className = "declarative-form";
+  form.noValidate = true; // Use custom Rioplatense inline validation (#21)
 
   const properties: Record<string, any> = schema?.properties ?? {};
   const required = new Set<string>(schema?.required ?? []);
   const activeFileHandles = new Map<string, PickedFilePayload>();
   const valueReaders = new Map<string, () => unknown>();
+  const valueResetters = new Map<string, () => void>();
+  const fieldErrorEls = new Map<string, HTMLElement>();
+  const fieldInputEls = new Map<string, HTMLElement>();
+
+  const draftKey = formOpts?.draftKey;
+  const restoredDraft = draftKey ? loadFormDraft(draftKey) : null;
+
+  const draftNotice = doc.createElement("div");
+  draftNotice.className = "draft-banner muted";
+  draftNotice.textContent = "Borrador restaurado automáticamente de esta sesión.";
+  draftNotice.hidden = !restoredDraft;
+  form.appendChild(draftNotice);
+
+  const persistDraft = () => {
+    if (!draftKey) return;
+    const snap: Record<string, unknown> = {};
+    for (const [key, prop] of Object.entries(properties)) {
+      if (prop["x-ui"] === "file-picker") continue;
+      const reader = valueReaders.get(key);
+      if (reader) snap[key] = reader();
+    }
+    saveFormDraft(draftKey, snap);
+  };
+
+  const setFieldError = (key: string, message: string | null) => {
+    const errEl = fieldErrorEls.get(key);
+    const inpEl = fieldInputEls.get(key);
+    if (errEl) {
+      errEl.textContent = message ?? "";
+      errEl.hidden = !message;
+    }
+    if (inpEl) {
+      if (message) inpEl.setAttribute("aria-invalid", "true");
+      else inpEl.removeAttribute("aria-invalid");
+    }
+  };
+
+  const onFieldInteraction = (key: string) => {
+    setFieldError(key, null);
+    persistDraft();
+  };
 
   for (const [key, prop] of Object.entries(properties)) {
     const xui: string | undefined = prop["x-ui"];
     const inputId = `field_${key}`;
     const title = String(prop.title ?? key);
+    const initialOverride = restoredDraft && key in restoredDraft ? restoredDraft[key] : undefined;
 
-    // Group controls using semantic <fieldset>
+    const errEl = doc.createElement("p");
+    errEl.className = "field-error";
+    errEl.setAttribute("role", "alert");
+    errEl.hidden = true;
+    fieldErrorEls.set(key, errEl);
+
     if (xui === "radio" && Array.isArray(prop.enum)) {
       const fieldset = doc.createElement("fieldset");
       fieldset.className = "form-fieldset";
@@ -149,7 +297,10 @@ export function renderDeclarativeForm(
 
       const group = doc.createElement("div");
       group.className = "radio-group";
-      const defaultVal = prop.default !== undefined ? String(prop.default) : String(prop.enum[0] ?? "");
+      const schemaDefault =
+        prop.default !== undefined ? String(prop.default) : String(prop.enum[0] ?? "");
+      const startVal = initialOverride !== undefined ? String(initialOverride) : schemaDefault;
+      const radios: HTMLInputElement[] = [];
 
       for (const optVal of prop.enum) {
         const strVal = String(optVal);
@@ -159,16 +310,22 @@ export function renderDeclarativeForm(
         radio.type = "radio";
         radio.name = key;
         radio.value = strVal;
-        if (strVal === defaultVal) radio.checked = true;
+        if (strVal === startVal) radio.checked = true;
+        radio.addEventListener("change", () => onFieldInteraction(key));
+        radios.push(radio);
         lbl.append(radio, doc.createTextNode(strVal));
         group.appendChild(lbl);
       }
-      fieldset.appendChild(group);
+      fieldset.append(group, errEl);
       form.appendChild(fieldset);
+      fieldInputEls.set(key, fieldset);
 
       valueReaders.set(key, () => {
-        const checked = fieldset.querySelector<HTMLInputElement>(`input[name="${key}"]:checked`);
+        const checked = radios.find((r) => r.checked);
         return checked ? checked.value : "";
+      });
+      valueResetters.set(key, () => {
+        for (const r of radios) r.checked = r.value === schemaDefault;
       });
       continue;
     }
@@ -178,7 +335,12 @@ export function renderDeclarativeForm(
       Array.isArray(prop.items?.enum ?? prop.enum)
     ) {
       const choices: unknown[] = prop.items?.enum ?? prop.enum;
-      const defaults = new Set<string>(Array.isArray(prop.default) ? prop.default.map(String) : []);
+      const schemaDefaults = new Set<string>(
+        Array.isArray(prop.default) ? prop.default.map(String) : []
+      );
+      const startDefaults = Array.isArray(initialOverride)
+        ? new Set<string>(initialOverride.map(String))
+        : schemaDefaults;
       const fieldset = doc.createElement("fieldset");
       fieldset.className = "form-fieldset";
       const legend = doc.createElement("legend");
@@ -195,15 +357,20 @@ export function renderDeclarativeForm(
         const cb = doc.createElement("input");
         cb.type = "checkbox";
         cb.value = strVal;
-        cb.checked = defaults.has(strVal);
+        cb.checked = startDefaults.has(strVal);
+        cb.addEventListener("change", () => onFieldInteraction(key));
         boxes.push(cb);
         lbl.append(cb, doc.createTextNode(strVal));
         group.appendChild(lbl);
       }
-      fieldset.appendChild(group);
+      fieldset.append(group, errEl);
       form.appendChild(fieldset);
+      fieldInputEls.set(key, fieldset);
 
       valueReaders.set(key, () => boxes.filter((b) => b.checked).map((b) => b.value));
+      valueResetters.set(key, () => {
+        for (const b of boxes) b.checked = schemaDefaults.has(b.value);
+      });
       continue;
     }
 
@@ -212,7 +379,7 @@ export function renderDeclarativeForm(
 
     const label = doc.createElement("label");
     label.htmlFor = inputId;
-    label.textContent = title;
+    label.textContent = required.has(key) ? `${title} *` : title;
     field.appendChild(label);
 
     if (prop.description) {
@@ -223,8 +390,8 @@ export function renderDeclarativeForm(
     }
 
     if (xui === "file-picker") {
-      const accept: string[] | undefined = Array.isArray(prop["x-accept"])
-        ? prop["x-accept"].map(String)
+      const accept: string[] | undefined = Array.isArray(prop["x-accept"] ?? prop["x-extensions"])
+        ? (prop["x-accept"] ?? prop["x-extensions"]).map(String)
         : undefined;
 
       const card = doc.createElement("div");
@@ -255,56 +422,78 @@ export function renderDeclarativeForm(
         activeFileHandles.set(key, picked);
         info.textContent = `${picked.display_name} · ${formatBytes(picked.size_bytes)}`;
         btnClear.hidden = false;
+        setFieldError(key, null);
       });
 
-      btnClear.addEventListener("click", async () => {
+      const clearPicked = () => {
         const prev = activeFileHandles.get(key);
         if (prev) {
           activeFileHandles.delete(key);
-          await fileHost.release(prev.file_handle);
+          void fileHost.release(prev.file_handle);
         }
         info.textContent = "Ningún archivo elegido";
         btnClear.hidden = true;
-      });
+      };
+
+      btnClear.addEventListener("click", clearPicked);
 
       actions.append(btnPick, btnClear);
       card.append(info, actions);
       field.appendChild(card);
+      fieldInputEls.set(key, btnPick);
 
       valueReaders.set(key, () => activeFileHandles.get(key) ?? null);
+      valueResetters.set(key, clearPicked);
     } else if (xui === "markdown-editor") {
+      const schemaDefault = prop.default !== undefined ? String(prop.default) : "";
       const ctrl = createMarkdownEditorControl(doc, inputId, key, {
-        defaultValue: prop.default !== undefined ? String(prop.default) : "",
+        defaultValue: initialOverride !== undefined ? String(initialOverride) : schemaDefault,
         placeholder: prop["x-placeholder"] ? String(prop["x-placeholder"]) : undefined,
         rows: typeof prop["x-rows"] === "number" ? prop["x-rows"] : 8,
         required: required.has(key),
       });
+      ctrl.element.addEventListener("input", () => onFieldInteraction(key));
       field.appendChild(ctrl.element);
+      fieldInputEls.set(key, ctrl.element);
       valueReaders.set(key, ctrl.getValue);
+      valueResetters.set(key, () => ctrl.setValue(schemaDefault));
     } else if (xui === "textarea") {
+      const schemaDefault = prop.default !== undefined ? String(prop.default) : "";
       const ctrl = createTextareaControl(doc, inputId, key, {
-        defaultValue: prop.default !== undefined ? String(prop.default) : "",
+        defaultValue: initialOverride !== undefined ? String(initialOverride) : schemaDefault,
         placeholder: prop["x-placeholder"] ? String(prop["x-placeholder"]) : undefined,
         rows: typeof prop["x-rows"] === "number" ? prop["x-rows"] : 4,
         maxLength: typeof prop.maxLength === "number" ? prop.maxLength : undefined,
         required: required.has(key),
       });
+      ctrl.element.addEventListener("input", () => onFieldInteraction(key));
       field.appendChild(ctrl.element);
+      fieldInputEls.set(key, ctrl.element);
       valueReaders.set(key, ctrl.getValue);
+      valueResetters.set(key, () => ctrl.setValue(schemaDefault));
     } else if (xui === "code") {
+      const schemaDefault = prop.default !== undefined ? String(prop.default) : "";
       const ctrl = createCodeEditorControl(doc, inputId, key, {
-        defaultValue: prop.default !== undefined ? String(prop.default) : "",
+        defaultValue: initialOverride !== undefined ? String(initialOverride) : schemaDefault,
         language: prop["x-language"] ? String(prop["x-language"]) : undefined,
         rows: typeof prop["x-rows"] === "number" ? prop["x-rows"] : 6,
         required: required.has(key),
       });
+      ctrl.element.addEventListener("input", () => onFieldInteraction(key));
       field.appendChild(ctrl.element);
+      fieldInputEls.set(key, ctrl.element);
       valueReaders.set(key, ctrl.getValue);
+      valueResetters.set(key, () => ctrl.setValue(schemaDefault));
     } else if (xui === "tags") {
-      const initial = Array.isArray(prop.default) ? prop.default.map(String) : [];
-      const ctrl = createTagsControl(doc, inputId, initial);
+      const schemaDefault = Array.isArray(prop.default) ? prop.default.map(String) : [];
+      const startTags = Array.isArray(initialOverride)
+        ? initialOverride.map(String)
+        : schemaDefault;
+      const ctrl = createTagsControl(doc, inputId, startTags, () => onFieldInteraction(key));
       field.appendChild(ctrl.element);
+      fieldInputEls.set(key, ctrl.element);
       valueReaders.set(key, ctrl.getValue);
+      valueResetters.set(key, () => ctrl.setValue(schemaDefault));
     } else if (xui === "range") {
       const row = doc.createElement("div");
       row.className = "range-row";
@@ -315,7 +504,8 @@ export function renderDeclarativeForm(
       input.min = String(prop.minimum ?? 0);
       input.max = String(prop.maximum ?? 100);
       input.step = String(prop["x-step"] ?? (prop.type === "integer" ? 1 : 0.5));
-      input.value = String(prop.default ?? prop.minimum ?? 50);
+      const schemaDefault = String(prop.default ?? prop.minimum ?? 50);
+      input.value = initialOverride !== undefined ? String(initialOverride) : schemaDefault;
 
       const out = doc.createElement("output");
       out.className = "range-value";
@@ -324,12 +514,20 @@ export function renderDeclarativeForm(
       const sync = () => {
         out.textContent = `${input.value}${suffix}`;
       };
-      input.addEventListener("input", sync);
+      input.addEventListener("input", () => {
+        sync();
+        onFieldInteraction(key);
+      });
       sync();
 
       row.append(input, out);
       field.appendChild(row);
+      fieldInputEls.set(key, input);
       valueReaders.set(key, () => Number(input.value));
+      valueResetters.set(key, () => {
+        input.value = schemaDefault;
+        sync();
+      });
     } else if (xui === "color") {
       const row = doc.createElement("div");
       row.className = "color-row";
@@ -337,7 +535,8 @@ export function renderDeclarativeForm(
       input.type = "color";
       input.id = inputId;
       input.name = key;
-      input.value = typeof prop.default === "string" ? prop.default : "#2d6a4f";
+      const schemaDefault = typeof prop.default === "string" ? prop.default : "#2d6a4f";
+      input.value = typeof initialOverride === "string" ? initialOverride : schemaDefault;
 
       const out = doc.createElement("output");
       out.className = "muted";
@@ -345,12 +544,20 @@ export function renderDeclarativeForm(
       const sync = () => {
         out.textContent = input.value.toUpperCase();
       };
-      input.addEventListener("input", sync);
+      input.addEventListener("input", () => {
+        sync();
+        onFieldInteraction(key);
+      });
       sync();
 
       row.append(input, out);
       field.appendChild(row);
+      fieldInputEls.set(key, input);
       valueReaders.set(key, () => input.value);
+      valueResetters.set(key, () => {
+        input.value = schemaDefault;
+        sync();
+      });
     } else if (prop.type === "boolean") {
       const lbl = doc.createElement("label");
       lbl.className = xui === "switch" ? "switch-option" : "inline-option";
@@ -359,25 +566,37 @@ export function renderDeclarativeForm(
       input.id = inputId;
       input.name = key;
       if (xui === "switch") input.setAttribute("role", "switch");
-      if (prop.default === true) input.checked = true;
+      const schemaDefault = prop.default === true;
+      input.checked = typeof initialOverride === "boolean" ? initialOverride : schemaDefault;
+      input.addEventListener("change", () => onFieldInteraction(key));
       lbl.append(input, doc.createTextNode(prop["x-label"] ? String(prop["x-label"]) : "Activado"));
       field.appendChild(lbl);
+      fieldInputEls.set(key, input);
       valueReaders.set(key, () => input.checked);
+      valueResetters.set(key, () => {
+        input.checked = schemaDefault;
+      });
     } else if (Array.isArray(prop.enum)) {
       const select = doc.createElement("select");
       select.id = inputId;
       select.name = key;
+      const schemaDefault =
+        prop.default !== undefined ? String(prop.default) : String(prop.enum[0] ?? "");
+      const startVal = initialOverride !== undefined ? String(initialOverride) : schemaDefault;
       for (const optVal of prop.enum) {
         const opt = doc.createElement("option");
         opt.value = String(optVal);
         opt.textContent = String(optVal);
-        if (prop.default !== undefined && String(prop.default) === opt.value) {
-          opt.selected = true;
-        }
+        if (startVal === opt.value) opt.selected = true;
         select.appendChild(opt);
       }
+      select.addEventListener("change", () => onFieldInteraction(key));
       field.appendChild(select);
+      fieldInputEls.set(key, select);
       valueReaders.set(key, () => select.value);
+      valueResetters.set(key, () => {
+        select.value = schemaDefault;
+      });
     } else {
       const input = doc.createElement("input");
       input.id = inputId;
@@ -401,42 +620,121 @@ export function renderDeclarativeForm(
         input.type = "text";
       }
       if (prop["x-placeholder"]) input.placeholder = String(prop["x-placeholder"]);
-      if (prop.default !== undefined && prop.default !== null) {
-        input.value = String(prop.default);
-      }
+      const schemaDefault =
+        prop.default !== undefined && prop.default !== null ? String(prop.default) : "";
+      input.value =
+        initialOverride !== undefined && initialOverride !== null
+          ? String(initialOverride)
+          : schemaDefault;
       if (typeof prop.maxLength === "number") input.maxLength = prop.maxLength;
       if (required.has(key)) input.required = true;
+      input.addEventListener("input", () => onFieldInteraction(key));
       field.appendChild(input);
+      fieldInputEls.set(key, input);
 
-      valueReaders.set(key, () =>
-        prop.type === "number" || prop.type === "integer" ? Number(input.value) : input.value
-      );
+      valueReaders.set(key, () => {
+        if (prop.type === "number" || prop.type === "integer") {
+          return input.value === "" ? "" : Number(input.value);
+        }
+        return input.value;
+      });
+      valueResetters.set(key, () => {
+        input.value = schemaDefault;
+      });
     }
 
+    field.appendChild(errEl);
     form.appendChild(field);
   }
+
+  // Action buttons row: Submit (Ctrl+Enter hint) + Reset with two-step confirmation (#23, #24)
+  const actionsRow = doc.createElement("div");
+  actionsRow.className = "form-actions-row";
 
   const submitBtn = doc.createElement("button");
   submitBtn.type = "submit";
   submitBtn.className = "btn btn-primary";
+  submitBtn.title = "Atajo: Ctrl+Enter";
   submitBtn.textContent = submitLabel || "Enviar";
-  form.appendChild(submitBtn);
+
+  const resetBtn = doc.createElement("button");
+  resetBtn.type = "button";
+  resetBtn.className = "btn btn-ghost";
+  resetBtn.textContent = "Limpiar formulario";
+  let confirmResetArmed = false;
+  let resetArmTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const disarmReset = () => {
+    confirmResetArmed = false;
+    resetBtn.textContent = "Limpiar formulario";
+    resetBtn.classList.remove("btn-danger");
+    if (resetArmTimer) {
+      clearTimeout(resetArmTimer);
+      resetArmTimer = null;
+    }
+  };
+
+  resetBtn.addEventListener("click", () => {
+    if (!confirmResetArmed) {
+      confirmResetArmed = true;
+      resetBtn.textContent = "¿Confirmar limpieza?";
+      resetBtn.classList.add("btn-danger");
+      resetArmTimer = setTimeout(disarmReset, 4500);
+      return;
+    }
+    disarmReset();
+    for (const [k, resetFn] of valueResetters) {
+      resetFn();
+      setFieldError(k, null);
+    }
+    if (draftKey) clearFormDraft(draftKey);
+    draftNotice.hidden = true;
+  });
+
+  actionsRow.append(submitBtn, resetBtn);
+  form.appendChild(actionsRow);
+
+  // Ctrl+Enter / Cmd+Enter submits form from any input/textarea/editor (#24)
+  form.addEventListener("keydown", (e: KeyboardEvent) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      if (typeof form.requestSubmit === "function") {
+        form.requestSubmit();
+      } else {
+        form.dispatchEvent(new Event("submit", { cancelable: true }));
+      }
+    }
+  });
 
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
+    disarmReset();
     const payload: Record<string, unknown> = {};
+    let firstInvalidKey: string | null = null;
+
     for (const [key, prop] of Object.entries(properties)) {
       const reader = valueReaders.get(key);
       const val = reader ? reader() : null;
-      if (prop["x-ui"] === "file-picker" && !val && required.has(key)) {
-        return;
+      const errMsg = validateFieldValue(key, prop, val, required.has(key));
+      setFieldError(key, errMsg);
+      if (errMsg && !firstInvalidKey) {
+        firstInvalidKey = key;
       }
       payload[key] = val;
     }
+
+    if (firstInvalidKey) {
+      fieldInputEls.get(firstInvalidKey)?.focus();
+      return;
+    }
+
+    if (draftKey) clearFormDraft(draftKey);
+    draftNotice.hidden = true;
     await onSubmit(payload);
   });
 
   const cleanup = async () => {
+    disarmReset();
     const handles = [...activeFileHandles.values()].map((f) => f.file_handle);
     activeFileHandles.clear();
     await Promise.all(handles.map((h) => fileHost.release(h)));

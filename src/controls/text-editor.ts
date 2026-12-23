@@ -161,6 +161,7 @@ export function countWords(text: string): number {
 export interface TextControlHandle {
   element: HTMLElement;
   getValue: () => string;
+  setValue: (next: string) => void;
 }
 
 /**
@@ -204,7 +205,14 @@ export function createTextareaControl(
   updateStats();
 
   wrap.append(textarea, counter);
-  return { element: wrap, getValue: () => textarea.value };
+  return {
+    element: wrap,
+    getValue: () => textarea.value,
+    setValue: (next: string) => {
+      textarea.value = next;
+      updateStats();
+    },
+  };
 }
 
 export type MarkdownEditorMode = "edit" | "split" | "preview";
@@ -357,7 +365,14 @@ export function createMarkdownEditorControl(
 
   workspace.append(textarea, preview);
   wrap.append(toolbar, workspace, stats);
-  return { element: wrap, getValue: () => textarea.value };
+  return {
+    element: wrap,
+    getValue: () => textarea.value,
+    setValue: (next: string) => {
+      textarea.value = next;
+      onContentChanged();
+    },
+  };
 }
 
 /**
@@ -414,5 +429,12 @@ export function createCodeEditorControl(
   validate();
 
   wrap.append(textarea, status);
-  return { element: wrap, getValue: () => textarea.value };
+  return {
+    element: wrap,
+    getValue: () => textarea.value,
+    setValue: (next: string) => {
+      textarea.value = next;
+      validate();
+    },
+  };
 }
