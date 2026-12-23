@@ -11,6 +11,7 @@ import {
   renderDeclarativeForm,
   renderSafeMarkdown,
   renderSortableTable,
+  renderVisualizationBlock,
   type PickedFilePayload,
 } from "./declarative";
 import { createMessageHistory, renderHistoryList } from "./history";
@@ -291,7 +292,7 @@ async function executeAction(modId: string, action: string, payload: unknown): P
   }
 }
 
-async function renderView(view: any) {
+async function renderView(view: any, tablePage: number = 1) {
   if (currentViewCleanup) {
     await currentViewCleanup();
     currentViewCleanup = null;
@@ -302,7 +303,16 @@ async function renderView(view: any) {
   const modId = activeModuleId;
   currentViewId = String(view.id ?? "");
 
+  // Optional header action buttons on any view
+  if (Array.isArray(view.header_actions) && view.header_actions.length > 0) {
+    const bar = docActionBar(modId, view.header_actions);
+    elAppContent.appendChild(bar);
+  }
+
   if (view.type === "form") {
+    const outputSlot = document.createElement("div");
+    outputSlot.className = "action-output-slot";
+
     const { element, cleanup } = renderDeclarativeForm(
       document,
       view.input_schema,
@@ -329,39 +339,20 @@ async function renderView(view: any) {
       async (payload) => {
         try {
           const res = await executeAction(modId, view.action, payload);
-          await handleActionResponse(res);
+          await handleActionResponse(res, outputSlot);
         } catch (err: any) {
           showToast("error", err?.message ?? String(err));
         }
       }
     );
     currentViewCleanup = cleanup;
-    elAppContent.appendChild(element);
+    elAppContent.append(element, outputSlot);
     return;
   }
 
   if (view.type === "data_table") {
-    const bar = document.createElement("div");
-    bar.className = "topbar-right";
-    for (const act of view.header_actions ?? []) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn";
-      btn.textContent = String(act.label);
-      btn.addEventListener("click", async () => {
-        try {
-          const res = await executeAction(modId, act.action, {});
-          await handleActionResponse(res);
-        } catch (err: any) {
-          showToast("error", err?.message ?? String(err));
-        }
-      });
-      bar.appendChild(btn);
-    }
-    elAppContent.appendChild(bar);
-
     try {
-      const res = await executeAction(modId, view.data_action, { page: 1 });
+      const res = await executeAction(modId, view.data_action, { page: tablePage });
       if (res?.type === "table") {
         const tbl = renderSortableTable(
           document,
@@ -370,6 +361,53 @@ async function renderView(view: any) {
           res.rows ?? []
         );
         elAppContent.appendChild(tbl);
+
+        if (tablePage > 1 || res.has_more) {
+          const pager = document.createElement("div");
+          pager.className = "pagination-bar";
+
+          const btnPrev = document.createElement("button");
+          btnPrev.type = "button";
+          btnPrev.className = "btn btn-sm";
+          btnPrev.textContent = "← Anterior";
+          btnPrev.disabled = tablePage <= 1;
+          btnPrev.addEventListener("click", () => renderView(view, tablePage - 1));
+
+          const pageLbl = document.createElement("span");
+          pageLbl.className = "muted";
+          pageLbl.textContent = `Página ${tablePage}`;
+
+          const btnNext = document.createElement("button");
+          btnNext.type = "button";
+          btnNext.className = "btn btn-sm";
+          btnNext.textContent = "Siguiente →";
+          btnNext.disabled = !res.has_more;
+          btnNext.addEventListener("click", () => renderView(view, tablePage + 1));
+
+          pager.append(btnPrev, pageLbl, btnNext);
+          elAppContent.appendChild(pager);
+        }
+      }
+    } catch (err: any) {
+      showToast("error", err?.message ?? String(err));
+    }
+    return;
+  }
+
+  if (
+    view.type === "dashboard" ||
+    view.type === "cards" ||
+    view.type === "key_value" ||
+    view.type === "chart" ||
+    view.type === "progress_list" ||
+    view.type === "timeline"
+  ) {
+    try {
+      const block = view.data_action
+        ? await executeAction(modId, view.data_action, {})
+        : view;
+      if (block) {
+        elAppContent.appendChild(renderVisualizationBlock(document, block));
       }
     } catch (err: any) {
       showToast("error", err?.message ?? String(err));
@@ -378,14 +416,48 @@ async function renderView(view: any) {
   }
 
   if (view.type === "markdown") {
-    elAppContent.appendChild(renderSafeMarkdown(document, String(view.content ?? "")));
+    const content = view.data_action
+      ? (await executeAction(modId, view.data_action, {}))?.content ?? ""
+      : view.content ?? "";
+    elAppContent.appendChild(renderSafeMarkdown(document, String(content)));
   }
 }
 
-async function handleActionResponse(res: any) {
+function docActionBar(modId: string, headerActions: any[]): HTMLElement {
+  const bar = document.createElement("div");
+  bar.className = "view-actions-bar";
+  for (const act of headerActions) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn";
+    btn.textContent = String(act.label);
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await executeAction(modId, act.action, {});
+        await handleActionResponse(res);
+      } catch (err: any) {
+        showToast("error", err?.message ?? String(err));
+      }
+    });
+    bar.appendChild(btn);
+  }
+  return bar;
+}
+
+async function handleActionResponse(res: any, outputSlot?: HTMLElement) {
   if (!res) return;
   if (res.type === "notification") {
     showToast(res.level ?? "info", String(res.message ?? ""));
+  } else if (
+    outputSlot &&
+    ["dashboard", "cards", "key_value", "chart", "progress_list", "timeline", "markdown", "table"].includes(
+      res.type
+    )
+  ) {
+    outputSlot.replaceChildren(renderVisualizationBlock(document, res));
+    if (res.notice) {
+      showToast("success", String(res.notice));
+    }
   }
   if (Array.isArray(res.refresh_views) && currentViewId && res.refresh_views.includes(currentViewId)) {
     const view = activeSchema.views.find((v) => v.id === currentViewId);
