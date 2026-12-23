@@ -13,6 +13,7 @@ export {
 } from "./drafts";
 export {
   renderSafeMarkdown,
+  renderSearchableMarkdown,
   sanitizeLinkHref,
   countWords,
   createTextareaControl,
@@ -22,6 +23,7 @@ export {
   type TextControlHandle,
 } from "./text-editor";
 export {
+  CHART_PALETTE,
   renderKpiCards,
   renderKeyValue,
   renderChart,
@@ -34,6 +36,7 @@ export {
   type KeyValueItem,
   type ChartDatum,
   type ChartSpec,
+  type ChartRenderOptions,
   type ProgressListItem,
   type TimelineItem,
   type TableColumnDef,

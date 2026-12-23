@@ -4,6 +4,13 @@
  * Security invariants:
  * - Zero `innerHTML` usage; all Markdown output is built via DOM nodes (`textContent`).
  * - Links allowlist strictly `https:` and `mailto:` (blocking `javascript:`, `data:`, etc.).
+ *
+ * Category 4 QoL enhancements (#31–#34, #40):
+ * - #31 Synchronized scrolling in split Markdown editor
+ * - #32 Distraction-free fullscreen toggle (`Escape` exits)
+ * - #33 Standard formatting keyboard shortcuts (`Ctrl+B`, `Ctrl+I`, `Ctrl+K`)
+ * - #34 GFM tables (with column alignment) and task checklists (`- [x]` / `- [ ]`)
+ * - #40 Quick search filter inside rendered Markdown documents (`renderSearchableMarkdown`)
  */
 
 const ALLOWED_LINK_SCHEMES = new Set(["https:", "mailto:"]);
@@ -20,10 +27,28 @@ export function sanitizeLinkHref(rawHref: string): string | null {
   }
 }
 
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((cell) => cell.trim());
+}
+
+function isTableSeparatorLine(line: string): boolean {
+  const cells = splitTableRow(line);
+  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+}
+
+function parseTableAlignments(line: string): Array<"left" | "center" | "right"> {
+  return splitTableRow(line).map((c) => {
+    if (c.startsWith(":") && c.endsWith(":")) return "center";
+    if (c.endsWith(":")) return "right";
+    return "left";
+  });
+}
+
 /**
  * Renders safe Markdown into DOM nodes with zero raw HTML execution.
- * Supports #, ##, ###, blockquotes (>), unordered lists (- / *), bold (**), italic (*),
- * inline code (`), and allowlisted links [label](https://... | mailto:...).
+ * Supports #, ##, ###, blockquotes (>), unordered lists (- / *), GFM task lists (- [x] / - [ ]),
+ * GFM tables, bold (**), italic (*), inline code (`), and allowlisted links [label](https://... | mailto:...).
  */
 export function renderSafeMarkdown(doc: Document, source: string): DocumentFragment {
   const frag = doc.createDocumentFragment();
@@ -42,10 +67,55 @@ export function renderSafeMarkdown(doc: Document, source: string): DocumentFragm
     }
   };
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
     if (!line) {
       flushBlocks();
+      continue;
+    }
+
+    // #34 GFM Table detection: header row with `|` followed by separator row `| --- |`
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      flushBlocks();
+      const headers = splitTableRow(line);
+      const aligns = parseTableAlignments(lines[i + 1]);
+      i += 1;
+
+      const wrap = doc.createElement("div");
+      wrap.className = "table-region";
+      const table = doc.createElement("table");
+      table.className = "data-table md-table";
+
+      const thead = doc.createElement("thead");
+      const htr = doc.createElement("tr");
+      headers.forEach((cell, cIdx) => {
+        const th = doc.createElement("th");
+        th.scope = "col";
+        if (aligns[cIdx] === "right") th.className = "cell-num";
+        else if (aligns[cIdx] === "center") th.className = "cell-center";
+        appendInlineMarkdown(doc, th, cell);
+        htr.appendChild(th);
+      });
+      thead.appendChild(htr);
+      table.appendChild(thead);
+
+      const tbody = doc.createElement("tbody");
+      while (i + 1 < lines.length && lines[i + 1].trim().includes("|")) {
+        i += 1;
+        const rowCells = splitTableRow(lines[i]);
+        const tr = doc.createElement("tr");
+        headers.forEach((_, cIdx) => {
+          const td = doc.createElement("td");
+          if (aligns[cIdx] === "right") td.className = "cell-num";
+          else if (aligns[cIdx] === "center") td.className = "cell-center";
+          appendInlineMarkdown(doc, td, rowCells[cIdx] ?? "");
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      frag.appendChild(wrap);
       continue;
     }
 
@@ -88,6 +158,30 @@ export function renderSafeMarkdown(doc: Document, source: string): DocumentFragm
       continue;
     }
 
+    // #34 GFM Task list items: `- [x] done` / `- [ ] todo`
+    const taskMatch = line.match(/^[-*]\s+\[([ xX])\]\s+(.*)$/);
+    if (taskMatch) {
+      if (currentQuote) {
+        frag.appendChild(currentQuote);
+        currentQuote = null;
+      }
+      if (!currentList) {
+        currentList = doc.createElement("ul");
+        currentList.className = "md-task-list";
+      }
+      const li = doc.createElement("li");
+      li.className = "md-task-item";
+      const cb = doc.createElement("input");
+      cb.type = "checkbox";
+      cb.disabled = true;
+      cb.checked = taskMatch[1].toLowerCase() === "x";
+      const span = doc.createElement("span");
+      appendInlineMarkdown(doc, span, taskMatch[2]);
+      li.append(cb, span);
+      currentList.appendChild(li);
+      continue;
+    }
+
     if (line.startsWith("- ") || line.startsWith("* ")) {
       if (currentQuote) {
         frag.appendChild(currentQuote);
@@ -108,6 +202,56 @@ export function renderSafeMarkdown(doc: Document, source: string): DocumentFragm
 
   flushBlocks();
   return frag;
+}
+
+/**
+ * Renders safe Markdown with a built-in search bar for filtering long documents (QoL #40).
+ */
+export function renderSearchableMarkdown(doc: Document, source: string): HTMLElement {
+  const wrap = doc.createElement("div");
+  wrap.className = "md-searchable";
+
+  const bar = doc.createElement("div");
+  bar.className = "md-search-bar";
+  const input = doc.createElement("input");
+  input.type = "search";
+  input.className = "search-input";
+  input.placeholder = "Buscar en el documento...";
+  input.setAttribute("aria-label", "Buscar en el documento Markdown");
+
+  const count = doc.createElement("span");
+  count.className = "muted";
+  count.setAttribute("role", "status");
+
+  bar.append(input, count);
+
+  const body = doc.createElement("div");
+  body.className = "md-document-body";
+  body.appendChild(renderSafeMarkdown(doc, source));
+
+  input.addEventListener("input", () => {
+    const q = input.value.trim().toLowerCase();
+    const children = Array.from(body.children) as HTMLElement[];
+    if (!q) {
+      for (const el of children) {
+        el.hidden = false;
+        el.classList.remove("md-match");
+      }
+      count.textContent = "";
+      return;
+    }
+    let matches = 0;
+    for (const el of children) {
+      const hit = (el.textContent ?? "").toLowerCase().includes(q);
+      el.hidden = !hit;
+      el.classList.toggle("md-match", hit);
+      if (hit) matches += 1;
+    }
+    count.textContent = `${matches} coincidencia(s)`;
+  });
+
+  wrap.append(bar, body);
+  return wrap;
 }
 
 function appendInlineMarkdown(doc: Document, parent: HTMLElement, text: string): void {
@@ -218,8 +362,8 @@ export function createTextareaControl(
 export type MarkdownEditorMode = "edit" | "split" | "preview";
 
 /**
- * Structured Markdown editor with formatting toolbar, live side-by-side safe preview
- * (modes: Editar / Dividida / Vista previa), and word/reading-time stats.
+ * Structured Markdown editor with formatting toolbar, live side-by-side safe preview,
+ * scroll sync (#31), distraction-free fullscreen (#32), and Ctrl+B/I/K shortcuts (#33).
  */
 export function createMarkdownEditorControl(
   doc: Document,
@@ -296,14 +440,15 @@ export function createMarkdownEditorControl(
 
   const actions: Array<{ label: string; title: string; run: () => void }> = [
     { label: "H2", title: "Encabezado", run: () => applyWrap("## ", "", "Título") },
-    { label: "Negrita", title: "Negrita", run: () => applyWrap("**", "**", "texto") },
-    { label: "Cursiva", title: "Cursiva", run: () => applyWrap("*", "*", "texto") },
+    { label: "Negrita", title: "Negrita (Ctrl+B)", run: () => applyWrap("**", "**", "texto") },
+    { label: "Cursiva", title: "Cursiva (Ctrl+I)", run: () => applyWrap("*", "*", "texto") },
     { label: "Código", title: "Código en línea", run: () => applyWrap("`", "`", "código") },
     { label: "Lista", title: "Lista con viñetas", run: () => applyWrap("- ", "", "elemento") },
+    { label: "Tarea", title: "Lista de tareas", run: () => applyWrap("- [ ] ", "", "tarea") },
     { label: "Cita", title: "Cita", run: () => applyWrap("> ", "", "cita") },
     {
       label: "Enlace",
-      title: "Insertar enlace HTTPS",
+      title: "Insertar enlace HTTPS (Ctrl+K)",
       run: () => applyWrap("[", "](https://ejemplo.org)", "enlace"),
     },
   ];
@@ -358,6 +503,55 @@ export function createMarkdownEditorControl(
     modeGroup.appendChild(btn);
   }
   toolbar.appendChild(modeGroup);
+
+  // #32 Fullscreen distraction-free toggle
+  const btnFullscreen = doc.createElement("button");
+  btnFullscreen.type = "button";
+  btnFullscreen.className = "btn btn-sm";
+  btnFullscreen.textContent = "Pantalla completa";
+  btnFullscreen.setAttribute("aria-pressed", "false");
+  const setFullscreen = (on: boolean) => {
+    wrap.classList.toggle("is-fullscreen", on);
+    btnFullscreen.setAttribute("aria-pressed", on ? "true" : "false");
+    btnFullscreen.textContent = on ? "Salir" : "Pantalla completa";
+  };
+  btnFullscreen.addEventListener("click", () => {
+    setFullscreen(!wrap.classList.contains("is-fullscreen"));
+  });
+  toolbar.appendChild(btnFullscreen);
+
+  // #31 Synchronized scroll from textarea to preview in split mode
+  textarea.addEventListener("scroll", () => {
+    if (mode !== "split") return;
+    const maxSrc = textarea.scrollHeight - textarea.clientHeight;
+    const maxDst = preview.scrollHeight - preview.clientHeight;
+    if (maxSrc > 0 && maxDst > 0) {
+      preview.scrollTop = Math.round((textarea.scrollTop / maxSrc) * maxDst);
+    }
+  });
+
+  // #33 Standard keyboard formatting shortcuts Ctrl+B, Ctrl+I, Ctrl+K (+ Escape exits fullscreen)
+  textarea.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.key === "Escape" && wrap.classList.contains("is-fullscreen")) {
+      e.preventDefault();
+      setFullscreen(false);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey) {
+      const k = e.key.toLowerCase();
+      if (k === "b") {
+        e.preventDefault();
+        applyWrap("**", "**", "texto");
+      } else if (k === "i") {
+        e.preventDefault();
+        applyWrap("*", "*", "texto");
+      } else if (k === "k") {
+        e.preventDefault();
+        e.stopPropagation();
+        applyWrap("[", "](https://ejemplo.org)", "enlace");
+      }
+    }
+  });
 
   textarea.addEventListener("input", onContentChanged);
   updateStats();

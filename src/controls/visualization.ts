@@ -11,15 +11,26 @@
  * - Composite Dashboard (`dashboard`)
  */
 
-import { renderSafeMarkdown } from "./text-editor";
+import { renderSafeMarkdown, renderSearchableMarkdown } from "./text-editor";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const CHART_PALETTE = ["#2d6a4f", "#40916c", "#2b6cb0", "#d97706", "#b42318", "#7c3aed"];
+// #37 Okabe-Ito colorblind-safe palette
+export const CHART_PALETTE = [
+  "#0072B2",
+  "#E69F00",
+  "#009E73",
+  "#CC79A7",
+  "#56B4E9",
+  "#D55E00",
+  "#004D40",
+  "#332288",
+];
 
 export interface KpiCardItem {
   label: string;
   value: string | number;
   delta?: string;
+  trend?: "up" | "down" | "flat";
   tone?: "neutral" | "positive" | "negative" | "warning";
 }
 
@@ -40,10 +51,19 @@ export function renderKpiCards(doc: Document, items: KpiCardItem[]): HTMLElement
     val.textContent = String(item.value);
 
     card.append(lbl, val);
-    if (item.delta) {
+    // #38 Trend arrow + variation badge
+    if (item.delta || item.trend) {
+      const inferredTrend =
+        item.trend ??
+        (item.delta?.trim().startsWith("+")
+          ? "up"
+          : item.delta?.trim().startsWith("-")
+            ? "down"
+            : "flat");
+      const arrow = inferredTrend === "up" ? "▲" : inferredTrend === "down" ? "▼" : "•";
       const delta = doc.createElement("span");
-      delta.className = "kpi-delta";
-      delta.textContent = String(item.delta);
+      delta.className = `kpi-delta trend-${inferredTrend}`;
+      delta.textContent = item.delta ? `${arrow} ${item.delta}` : arrow;
       card.appendChild(delta);
     }
     grid.appendChild(card);
@@ -93,7 +113,15 @@ export interface ChartSpec {
   chart_type: "bar" | "bar-horizontal" | "line" | "donut";
   title?: string;
   unit?: string;
-  data: ChartDatum[];
+  target?: number;
+  target_label?: string;
+  data?: ChartDatum[];
+  labels?: string[];
+  values?: number[];
+}
+
+export interface ChartRenderOptions {
+  onDownloadSvg?: (svgMarkup: string, fileName: string) => void;
 }
 
 function svgEl<K extends keyof SVGElementTagNameMap>(
@@ -108,18 +136,53 @@ function svgEl<K extends keyof SVGElementTagNameMap>(
   return el;
 }
 
-export function renderChart(doc: Document, spec: ChartSpec): HTMLElement {
+function serializeChartSvg(svg: SVGSVGElement): string {
+  svg.setAttribute("xmlns", SVG_NS);
+  if (typeof XMLSerializer !== "undefined") {
+    return new XMLSerializer().serializeToString(svg);
+  }
+  return svg.outerHTML;
+}
+
+export function renderChart(
+  doc: Document,
+  spec: ChartSpec,
+  opts?: ChartRenderOptions
+): HTMLElement {
   const card = doc.createElement("figure");
   card.className = "chart-card";
 
+  const rawData: ChartDatum[] = Array.isArray(spec.data)
+    ? spec.data
+    : Array.isArray(spec.labels) && Array.isArray(spec.values)
+      ? spec.labels.map((label, i) => ({ label: String(label), value: Number(spec.values?.[i] ?? 0) }))
+      : [];
+  const data = rawData.filter((d) => Number.isFinite(Number(d.value)));
+
+  // #35 Interactive tooltip container
+  const tooltip = doc.createElement("div");
+  tooltip.className = "chart-tooltip";
+  tooltip.setAttribute("role", "tooltip");
+  tooltip.hidden = true;
+
+  const showTip = (text: string) => {
+    tooltip.textContent = text;
+    tooltip.hidden = false;
+  };
+  const hideTip = () => {
+    tooltip.hidden = true;
+  };
+
+  const headBar = doc.createElement("div");
+  headBar.className = "chart-head-bar";
   if (spec.title) {
     const cap = doc.createElement("figcaption");
     cap.className = "chart-title";
     cap.textContent = spec.title;
-    card.appendChild(cap);
+    headBar.appendChild(cap);
   }
+  card.appendChild(headBar);
 
-  const data = (spec.data ?? []).filter((d) => Number.isFinite(Number(d.value)));
   if (data.length === 0) {
     const empty = doc.createElement("p");
     empty.className = "muted";
@@ -129,15 +192,56 @@ export function renderChart(doc: Document, spec: ChartSpec): HTMLElement {
   }
 
   const unit = spec.unit ? ` ${spec.unit}` : "";
+  let exportSvgRef: SVGSVGElement | null = null;
+
+  const attachDownloadBtn = (svgNode: SVGSVGElement) => {
+    exportSvgRef = svgNode;
+    const btnDl = doc.createElement("button");
+    btnDl.type = "button";
+    btnDl.className = "btn btn-sm btn-ghost";
+    btnDl.textContent = "Descargar SVG";
+    btnDl.addEventListener("click", () => {
+      if (!exportSvgRef) return;
+      const markup = serializeChartSvg(exportSvgRef);
+      const slug =
+        (spec.title ?? "grafico")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "") || "grafico";
+      const fileName = `${slug}.svg`;
+      if (opts?.onDownloadSvg) {
+        opts.onDownloadSvg(markup, fileName);
+      } else if (typeof URL.createObjectURL === "function") {
+        const blob = new Blob([markup], { type: "image/svg+xml;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = doc.createElement("a");
+        a.href = url;
+        a.download = fileName;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+    });
+    headBar.appendChild(btnDl);
+  };
 
   if (spec.chart_type === "bar-horizontal") {
-    const max = Math.max(...data.map((d) => Math.max(0, d.value)), 1);
+    const max = Math.max(
+      ...data.map((d) => Math.max(0, d.value)),
+      typeof spec.target === "number" ? spec.target : 0,
+      1
+    );
     const list = doc.createElement("div");
     list.className = "hbar-list";
 
     data.forEach((d, idx) => {
       const row = doc.createElement("div");
       row.className = "hbar-row";
+      row.tabIndex = 0;
+      const tipText = `${d.label}: ${d.value}${unit}`;
+      row.addEventListener("mouseenter", () => showTip(tipText));
+      row.addEventListener("focus", () => showTip(tipText));
+      row.addEventListener("mouseleave", hideTip);
+      row.addEventListener("blur", hideTip);
 
       const head = doc.createElement("div");
       head.className = "hbar-head";
@@ -159,7 +263,36 @@ export function renderChart(doc: Document, spec: ChartSpec): HTMLElement {
       row.append(head, track);
       list.appendChild(row);
     });
-    card.appendChild(list);
+
+    // Also build a clean SVG representation for #36 download
+    const dlSvg = svgEl(doc, "svg", {
+      viewBox: `0 0 480 ${Math.max(60, data.length * 32 + 20)}`,
+      width: 480,
+      height: Math.max(60, data.length * 32 + 20),
+    });
+    data.forEach((d, idx) => {
+      const y = 14 + idx * 30;
+      const w = Math.max(2, (Math.max(0, d.value) / max) * 260);
+      const t = svgEl(doc, "text", { x: 8, y: y + 13, "font-size": 12, fill: "#1b2620" });
+      t.textContent = d.label;
+      dlSvg.appendChild(t);
+      dlSvg.appendChild(
+        svgEl(doc, "rect", {
+          x: 150,
+          y,
+          width: w,
+          height: 16,
+          rx: 3,
+          fill: d.color ?? CHART_PALETTE[idx % CHART_PALETTE.length],
+        })
+      );
+      const v = svgEl(doc, "text", { x: 158 + w, y: y + 13, "font-size": 12, fill: "#1b2620" });
+      v.textContent = `${d.value}${unit}`;
+      dlSvg.appendChild(v);
+    });
+    attachDownloadBtn(dlSvg);
+
+    card.append(list, tooltip);
     return card;
   }
 
@@ -185,6 +318,7 @@ export function renderChart(doc: Document, spec: ChartSpec): HTMLElement {
     data.forEach((d, idx) => {
       const ratio = Math.max(0, d.value) / total;
       const dash = ratio * circumference;
+      const tipText = `${d.label}: ${d.value}${unit} (${Math.round(ratio * 100)}%)`;
       const seg = svgEl(doc, "circle", {
         cx,
         cy,
@@ -196,8 +330,10 @@ export function renderChart(doc: Document, spec: ChartSpec): HTMLElement {
         "stroke-dashoffset": -offset,
         transform: `rotate(-90 ${cx} ${cy})`,
       });
+      seg.addEventListener("mouseenter", () => showTip(tipText));
+      seg.addEventListener("mouseleave", hideTip);
       const title = svgEl(doc, "title");
-      title.textContent = `${d.label}: ${d.value}${unit} (${Math.round(ratio * 100)}%)`;
+      title.textContent = tipText;
       seg.appendChild(title);
       svg.appendChild(seg);
       offset += dash;
@@ -224,8 +360,9 @@ export function renderChart(doc: Document, spec: ChartSpec): HTMLElement {
       legend.appendChild(li);
     });
 
+    attachDownloadBtn(svg);
     layout.append(svg, legend);
-    card.appendChild(layout);
+    card.append(layout, tooltip);
     return card;
   }
 
@@ -238,7 +375,12 @@ export function renderChart(doc: Document, spec: ChartSpec): HTMLElement {
   const padB = 34;
   const plotW = width - padL - padR;
   const plotH = height - padT - padB;
-  const maxVal = Math.max(...data.map((d) => Math.max(0, d.value)), 1);
+  const targetVal = typeof spec.target === "number" && Number.isFinite(spec.target) ? spec.target : null;
+  const maxVal = Math.max(
+    ...data.map((d) => Math.max(0, d.value)),
+    targetVal ?? 0,
+    1
+  );
 
   const svg = svgEl(doc, "svg", {
     viewBox: `0 0 ${width} ${height}`,
@@ -283,14 +425,18 @@ export function renderChart(doc: Document, spec: ChartSpec): HTMLElement {
     svg.appendChild(polyline);
 
     for (const p of points) {
+      const tipText = `${p.d.label}: ${p.d.value}${unit}`;
       const dot = svgEl(doc, "circle", {
         cx: p.x,
         cy: p.y,
-        r: 4.5,
+        r: 5,
         fill: p.d.color ?? CHART_PALETTE[0],
+        class: "chart-point",
       });
+      dot.addEventListener("mouseenter", () => showTip(tipText));
+      dot.addEventListener("mouseleave", hideTip);
       const t = svgEl(doc, "title");
-      t.textContent = `${p.d.label}: ${p.d.value}${unit}`;
+      t.textContent = tipText;
       dot.appendChild(t);
       svg.appendChild(dot);
 
@@ -311,6 +457,7 @@ export function renderChart(doc: Document, spec: ChartSpec): HTMLElement {
       const barH = (Math.max(0, d.value) / maxVal) * plotH;
       const x = padL + idx * slotW + (slotW - barW) / 2;
       const y = padT + plotH - barH;
+      const tipText = `${d.label}: ${d.value}${unit}`;
 
       const rect = svgEl(doc, "rect", {
         x,
@@ -319,9 +466,12 @@ export function renderChart(doc: Document, spec: ChartSpec): HTMLElement {
         height: Math.max(1, barH),
         rx: 3,
         fill: d.color ?? CHART_PALETTE[idx % CHART_PALETTE.length],
+        class: "chart-bar",
       });
+      rect.addEventListener("mouseenter", () => showTip(tipText));
+      rect.addEventListener("mouseleave", hideTip);
       const t = svgEl(doc, "title");
-      t.textContent = `${d.label}: ${d.value}${unit}`;
+      t.textContent = tipText;
       rect.appendChild(t);
       svg.appendChild(rect);
 
@@ -336,7 +486,33 @@ export function renderChart(doc: Document, spec: ChartSpec): HTMLElement {
     });
   }
 
-  card.appendChild(svg);
+  // #39 Reference / target goal line
+  if (targetVal !== null && targetVal >= 0) {
+    const ty = padT + plotH - (targetVal / maxVal) * plotH;
+    svg.appendChild(
+      svgEl(doc, "line", {
+        x1: padL,
+        y1: ty,
+        x2: width - padR,
+        y2: ty,
+        class: "chart-target-line",
+        "stroke-dasharray": "5 4",
+      })
+    );
+    const tLbl = svgEl(doc, "text", {
+      x: width - padR - 4,
+      y: Math.max(padT + 10, ty - 4),
+      "text-anchor": "end",
+      class: "chart-target-label",
+    });
+    tLbl.textContent = spec.target_label
+      ? `${spec.target_label}: ${targetVal}${unit}`
+      : `Meta: ${targetVal}${unit}`;
+    svg.appendChild(tLbl);
+  }
+
+  attachDownloadBtn(svg);
+  card.append(svg, tooltip);
   return card;
 }
 
@@ -898,9 +1074,15 @@ export function renderVisualizationBlock(
     case "timeline":
       section.appendChild(renderTimeline(doc, block.items ?? []));
       break;
-    case "markdown":
-      section.appendChild(renderSafeMarkdown(doc, String(block.content ?? "")));
+    case "markdown": {
+      const content = String(block.content ?? "");
+      section.appendChild(
+        block.searchable || content.length > 260
+          ? renderSearchableMarkdown(doc, content)
+          : renderSafeMarkdown(doc, content)
+      );
       break;
+    }
     case "table":
       section.appendChild(
         renderSortableTable(
