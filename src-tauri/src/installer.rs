@@ -1,5 +1,7 @@
 use crate::bootstrap::RuntimeLock;
-use crate::config::{AppPaths, InstalledModuleRecord, PermissionsStore, DEFAULT_PROFILE_ID};
+use crate::config::{
+    default_profiles_map, AppPaths, InstalledModuleRecord, PermissionsStore, DEFAULT_PROFILE_ID,
+};
 use crate::error::{HostError, HostResult, E_FILE_TYPE_NOT_ALLOWED};
 use crate::manifest::ModuleManifest;
 use crate::plugins::sqlite::online_backup_file;
@@ -266,21 +268,43 @@ pub fn confirm_install_local_zip(
         files_to_write.push((clean, data));
     }
 
-    let (manifest, scopes) =
+    let (manifest, mut scopes) =
         ModuleManifest::parse_and_validate(&manifest_str, &lock.allowed_packages_set())?;
 
-    // On upgrade, back up existing SQLite DBs in `backups/` (SPEC.md §8.1)
+    let mut store = PermissionsStore::load(&paths.permissions_path())?;
+    let existing_rec = store.modules.get(&manifest.module.id).cloned();
+
+    // Preserve previously approved user hosts on upgrade
+    if let (Some(prev), Some(ref mut new_net)) = (
+        existing_rec
+            .as_ref()
+            .and_then(|r| r.granted_scopes.net.as_ref()),
+        &mut scopes.net,
+    ) {
+        if new_net.allow_user_urls {
+            new_net.approved_user_hosts = prev.approved_user_hosts.clone();
+        }
+    }
+
+    let mut profiles = existing_rec
+        .as_ref()
+        .map(|r| r.profiles.clone())
+        .unwrap_or_else(default_profiles_map);
+
+    // On upgrade, back up existing SQLite DBs across ALL profiles in `backups/` (SPEC.md §8.1)
     if inspection.is_upgrade {
-        let db_dir = paths.profile_db_dir(&manifest.module.id, DEFAULT_PROFILE_ID);
-        let backups_dir = paths.profile_backups_dir(&manifest.module.id, DEFAULT_PROFILE_ID);
-        if let Ok(entries) = fs::read_dir(&db_dir) {
-            let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("db") {
-                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                        let dst = backups_dir.join(format!("{stem}_preupgrade_{stamp}.db"));
-                        let _ = online_backup_file(&p, &dst);
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+        for pid in profiles.keys() {
+            let db_dir = paths.profile_db_dir(&manifest.module.id, pid);
+            let backups_dir = paths.profile_backups_dir(&manifest.module.id, pid);
+            if let Ok(entries) = fs::read_dir(&db_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("db") {
+                        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                            let dst = backups_dir.join(format!("{stem}_preupgrade_{stamp}.db"));
+                            let _ = online_backup_file(&p, &dst);
+                        }
                     }
                 }
             }
@@ -314,6 +338,10 @@ pub fn confirm_install_local_zip(
         .map(|d| crate::manifest::extract_package_name(d))
         .collect();
 
+    if !profiles.contains_key(DEFAULT_PROFILE_ID) {
+        profiles = default_profiles_map();
+    }
+
     let record = InstalledModuleRecord {
         module_id: manifest.module.id.clone(),
         name: manifest.module.name,
@@ -324,11 +352,12 @@ pub fn confirm_install_local_zip(
         entry: manifest.module.entry,
         icon: manifest.module.icon,
         dependencies,
+        supports_profiles: manifest.module.supports_profiles,
+        profiles,
         installed_at: chrono::Utc::now().to_rfc3339(),
         granted_scopes: scopes,
     };
 
-    let mut store = PermissionsStore::load(&paths.permissions_path())?;
     store
         .modules
         .insert(manifest.module.id.clone(), record.clone());

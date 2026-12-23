@@ -1,5 +1,6 @@
 use crate::config::{
-    FilesScope, GrantedScopes, NetScope, SqliteMode, SqliteScope, TypstScope, HOST_VERSION,
+    AuthProfileConfig, FilesScope, GrantedScopes, NetScope, SqliteMode, SqliteScope, TypstScope,
+    HOST_VERSION,
 };
 use crate::error::{HostError, HostResult};
 use semver::Version;
@@ -7,9 +8,50 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 
-pub const ALLOWED_PLATFORM_TEMPLATES: &[&str] = &["@platform/table:1.0", "@platform/report:1.0"];
+pub const ALLOWED_PLATFORM_TEMPLATES: &[&str] = &[
+    "@platform/table:1.0",
+    "@platform/report:1.0",
+    "@platform/receipt:1.0",
+    "@platform/letter:1.0",
+];
 pub const ALLOWED_HTTP_METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
-pub const ALLOWED_PAPERS: &[&str] = &["a4", "us-letter"];
+pub const ALLOWED_PAPERS: &[&str] = &[
+    "a4",
+    "a4-landscape",
+    "us-letter",
+    "us-letter-landscape",
+    "legal",
+    "ticket-80mm",
+    "ticket-58mm",
+];
+pub const ALLOWED_PDF_STANDARDS: &[&str] = &["1.7", "a-2b", "ua-1"];
+
+/// Common public suffixes prohibited as wildcard bases (e.g. `*.com`, `*.github.io`).
+const BLOCKED_WILDCARD_SUFFIXES: &[&str] = &[
+    "com",
+    "org",
+    "net",
+    "io",
+    "dev",
+    "app",
+    "gov",
+    "edu",
+    "ar",
+    "com.ar",
+    "co.uk",
+    "com.br",
+    "github.io",
+    "vercel.app",
+    "netlify.app",
+    "pages.dev",
+    "workers.dev",
+    "herokuapp.com",
+    "appspot.com",
+    "cloudfront.net",
+    "amazonaws.com",
+    "s3.amazonaws.com",
+    "azurewebsites.net",
+];
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ModuleManifest {
@@ -40,6 +82,12 @@ pub struct ModuleMeta {
     pub entry: String,
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default = "default_supports_profiles")]
+    pub supports_profiles: bool,
+}
+
+fn default_supports_profiles() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -90,7 +138,15 @@ pub struct TypstPermissionDecl {
     #[serde(default)]
     pub allowed_templates: Vec<String>,
     #[serde(default)]
+    pub allow_sqlite_direct: Vec<String>,
+    #[serde(default = "default_pdf_standards")]
+    pub allowed_standards: Vec<String>,
+    #[serde(default)]
     pub description: Option<String>,
+}
+
+fn default_pdf_standards() -> Vec<String> {
+    vec!["1.7".to_string()]
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -99,6 +155,12 @@ pub struct NetPermissionDecl {
     pub allowed_hosts: Vec<String>,
     #[serde(default = "default_net_methods")]
     pub allowed_methods: Vec<String>,
+    #[serde(default)]
+    pub allow_user_urls: bool,
+    #[serde(default)]
+    pub allow_cache: bool,
+    #[serde(default)]
+    pub auth_profiles: BTreeMap<String, AuthProfileConfig>,
     #[serde(default)]
     pub description: Option<String>,
 }
@@ -116,6 +178,8 @@ pub struct FilesPermissionDecl {
     #[serde(default = "default_max_file_size_mb")]
     pub max_file_size_mb: u32,
     #[serde(default)]
+    pub private_storage_mb: u32,
+    #[serde(default)]
     pub description: Option<String>,
 }
 
@@ -123,8 +187,6 @@ fn default_max_file_size_mb() -> u32 {
     25
 }
 
-/// Validates `module.id` per SPEC.md §8.2:
-/// `[a-z0-9.-]`, max 100 chars, no `..`, no leading/trailing `.`, no empty segments.
 pub fn validate_module_id(id: &str) -> HostResult<()> {
     if id.is_empty() || id.len() > 100 {
         return Err(HostError::invalid_params(
@@ -152,7 +214,7 @@ pub fn validate_module_id(id: &str) -> HostResult<()> {
     Ok(())
 }
 
-/// Validates an exact lowercase hostname for Phase 1 `allowed_hosts` (SPEC.md §6.1).
+/// Validates an exact lowercase hostname (no wildcards, ports, or IP literals).
 pub fn validate_exact_host(host: &str) -> HostResult<()> {
     if host.is_empty() || host.len() > 253 {
         return Err(HostError::invalid_params(
@@ -166,7 +228,7 @@ pub fn validate_exact_host(host: &str) -> HostResult<()> {
     }
     if host.contains('*') || host.contains(':') || host.contains('/') || host.ends_with('.') {
         return Err(HostError::invalid_params(
-            "Fase 1 solo permite dominios exactos sin comodines, puertos ni punto final.",
+            "Dominio exacto inválido: no se permiten comodines, puertos ni punto final.",
         ));
     }
     if host.parse::<IpAddr>().is_ok() {
@@ -195,6 +257,22 @@ pub fn validate_exact_host(host: &str) -> HostResult<()> {
         }
     }
     Ok(())
+}
+
+/// Phase 2 host pattern validator: exact host OR single-label subdomain wildcard (`*.ejemplo.org`).
+/// Rejects `"*"`, nested wildcards, IP literals, and public suffixes (`*.com`, `*.github.io`, etc.).
+pub fn validate_host_pattern(pattern: &str) -> HostResult<()> {
+    if let Some(base) = pattern.strip_prefix("*.") {
+        if base.contains('*') || BLOCKED_WILDCARD_SUFFIXES.contains(&base) {
+            return Err(HostError::invalid_params(format!(
+                "Comodín de dominio prohibido en allowed_hosts: '{pattern}'."
+            )));
+        }
+        validate_exact_host(base)?;
+        Ok(())
+    } else {
+        validate_exact_host(pattern)
+    }
 }
 
 pub fn validate_extension(ext: &str) -> HostResult<()> {
@@ -268,20 +346,20 @@ impl ModuleManifest {
                 || !icon.to_ascii_lowercase().ends_with(".png")
             {
                 return Err(HostError::invalid_params(
-                    "En Fase 1 module.icon solo admite archivos .png relativos (sin SVG).",
+                    "module.icon solo admite archivos .png relativos (sin SVG).",
                 ));
             }
         }
 
         if manifest.ui.mode != "declarative" {
             return Err(HostError::invalid_params(
-                "En Fase 1 únicamente está habilitado ui.mode = 'declarative'.",
+                "Únicamente está habilitado ui.mode = 'declarative'.",
             ));
         }
 
         if manifest.runtime.python_api != "3.12" {
             return Err(HostError::invalid_params(
-                "En Fase 1 runtime.python_api debe ser '3.12'.",
+                "runtime.python_api debe ser '3.12'.",
             ));
         }
 
@@ -296,13 +374,13 @@ impl ModuleManifest {
 
         if let Some(typst_cfg) = &manifest.typst {
             if !ALLOWED_PAPERS.contains(&typst_cfg.default_paper.as_str()) {
-                return Err(HostError::invalid_params(
-                    "typst.default_paper en Fase 1 solo admite 'a4' o 'us-letter'.",
-                ));
+                return Err(HostError::invalid_params(format!(
+                    "typst.default_paper inválido: '{}'.",
+                    typst_cfg.default_paper
+                )));
             }
         }
 
-        // Build and validate GrantedScopes
         let mut scopes = GrantedScopes::default();
 
         for (alias, decl) in &manifest.permissions.sqlite {
@@ -334,19 +412,35 @@ impl ModuleManifest {
             for tpl in &t.allowed_templates {
                 if !ALLOWED_PLATFORM_TEMPLATES.contains(&tpl.as_str()) {
                     return Err(HostError::invalid_params(format!(
-                        "Plantilla Typst no habilitada en Fase 1: '{tpl}'."
+                        "Plantilla Typst no habilitada: '{tpl}'."
+                    )));
+                }
+            }
+            for std_name in &t.allowed_standards {
+                if !ALLOWED_PDF_STANDARDS.contains(&std_name.as_str()) {
+                    return Err(HostError::invalid_params(format!(
+                        "Estándar PDF no soportado: '{std_name}'."
+                    )));
+                }
+            }
+            for db_alias in &t.allow_sqlite_direct {
+                if !scopes.sqlite.contains_key(db_alias) {
+                    return Err(HostError::invalid_params(format!(
+                        "allow_sqlite_direct referencia una base no declarada: '{db_alias}'."
                     )));
                 }
             }
             scopes.typst = Some(TypstScope {
                 enabled: t.enabled,
                 allowed_templates: t.allowed_templates.clone(),
+                allow_sqlite_direct: t.allow_sqlite_direct.clone(),
+                allowed_standards: t.allowed_standards.clone(),
             });
         }
 
         if let Some(n) = &manifest.permissions.net {
             for host in &n.allowed_hosts {
-                validate_exact_host(host)?;
+                validate_host_pattern(host)?;
             }
             let mut normalized_methods = Vec::new();
             for m in &n.allowed_methods {
@@ -358,9 +452,27 @@ impl ModuleManifest {
                 }
                 normalized_methods.push(upper);
             }
+            // Auth profiles MUST bind to an exact host without wildcards
+            for (prof_name, prof) in &n.auth_profiles {
+                if prof_name.is_empty() || prof_name.len() > 64 {
+                    return Err(HostError::invalid_params(
+                        "Nombre de auth_profile inválido.",
+                    ));
+                }
+                validate_exact_host(&prof.host)?;
+                if prof.header.trim().is_empty() {
+                    return Err(HostError::invalid_params(
+                        "auth_profile.header es obligatorio.",
+                    ));
+                }
+            }
             scopes.net = Some(NetScope {
                 allowed_hosts: n.allowed_hosts.clone(),
                 allowed_methods: normalized_methods,
+                allow_user_urls: n.allow_user_urls,
+                allow_cache: n.allow_cache,
+                auth_profiles: n.auth_profiles.clone(),
+                approved_user_hosts: Vec::new(),
             });
         }
 
@@ -368,6 +480,11 @@ impl ModuleManifest {
             if f.max_file_size_mb < 1 || f.max_file_size_mb > 100 {
                 return Err(HostError::invalid_params(
                     "files.max_file_size_mb debe estar entre 1 y 100 MB.",
+                ));
+            }
+            if f.private_storage_mb > 1024 {
+                return Err(HostError::invalid_params(
+                    "files.private_storage_mb no puede superar 1024 MB.",
                 ));
             }
             for ext in &f.read_extensions {
@@ -380,6 +497,7 @@ impl ModuleManifest {
                 read_extensions: f.read_extensions.clone(),
                 write_extensions: f.write_extensions.clone(),
                 max_file_size_mb: f.max_file_size_mb,
+                private_storage_mb: f.private_storage_mb,
             });
         }
 
@@ -411,14 +529,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wildcards_and_ip_literals_in_allowed_hosts() {
+    fn validates_exact_and_single_label_wildcards_while_rejecting_psl_and_ips() {
         assert!(validate_exact_host("api.dolarapi.com").is_ok());
         assert!(validate_exact_host("*.dolarapi.com").is_err());
-        assert!(validate_exact_host("*").is_err());
-        assert!(validate_exact_host("127.0.0.1").is_err());
-        assert!(validate_exact_host("api.dolarapi.com.").is_err());
-        assert!(validate_exact_host("api.dolarapi.com:8443").is_err());
-        assert!(validate_exact_host("API.DolarApi.com").is_err());
+        assert!(validate_host_pattern("*.dolarapi.com").is_ok());
+        assert!(validate_host_pattern("*").is_err());
+        assert!(validate_host_pattern("*.com").is_err());
+        assert!(validate_host_pattern("*.github.io").is_err());
+        assert!(validate_host_pattern("*.*.ejemplo.org").is_err());
+        assert!(validate_host_pattern("127.0.0.1").is_err());
+        assert!(validate_host_pattern("api.dolarapi.com.").is_err());
+        assert!(validate_host_pattern("api.dolarapi.com:8443").is_err());
     }
 
     #[test]
@@ -449,20 +570,25 @@ max_size_mb = 200
 
 [permissions.typst]
 enabled = true
-allowed_templates = ["@platform/table:1.0"]
+allowed_templates = ["@platform/table:1.0", "@platform/receipt:1.0"]
+allow_sqlite_direct = ["principal"]
+allowed_standards = ["1.7", "a-2b", "ua-1"]
 
 [permissions.net]
-allowed_hosts = ["api.dolarapi.com"]
+allowed_hosts = ["api.dolarapi.com", "*.ejemplo.org"]
 allowed_methods = ["GET"]
+allow_cache = true
 
 [permissions.files]
 read_extensions = [".csv", ".txt"]
 write_extensions = [".csv", ".pdf"]
 max_file_size_mb = 25
+private_storage_mb = 50
 "#;
         let (m, scopes) = ModuleManifest::parse_and_validate(valid, &default_pkgs()).unwrap();
         assert_eq!(m.module.id, "org.ejemplo.gestor-gastos");
         assert!(scopes.sqlite.contains_key("principal"));
+        assert_eq!(scopes.files.as_ref().unwrap().private_storage_mb, 50);
 
         let svg = valid.replace("icon.png", "icon.svg");
         assert!(ModuleManifest::parse_and_validate(&svg, &default_pkgs()).is_err());

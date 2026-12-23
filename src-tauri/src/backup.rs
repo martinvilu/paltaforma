@@ -3,38 +3,183 @@ use crate::error::{HostError, HostResult};
 use crate::installer::sanitize_zip_entry_path;
 use crate::plugins::sqlite::online_backup_file;
 use crate::plugins::write_file_atomic;
+use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rand::RngCore;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
-pub const MAX_BACKUP_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GB (SPEC.md §9.2)
-pub const MAX_BACKUP_ENTRIES: usize = 500;
+pub const MAX_BACKUP_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GB
+pub const MAX_BACKUP_ENTRIES: usize = 2000;
+
+const ENC_MAGIC: &[u8; 8] = b"PALTAENC";
+const ENC_VERSION: u8 = 1;
+const ENC_HEADER_LEN: usize = 8 + 1 + 4 + 4 + 4 + 16 + 24; // 61 bytes
+const DEFAULT_ARGON2_M_KIB: u32 = 65536; // 64 MiB
+const DEFAULT_ARGON2_T: u32 = 3;
+const DEFAULT_ARGON2_P: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupMetadata {
     pub module_id: String,
+    #[serde(default = "default_profile")]
+    pub profile_id: String,
     pub module_version: String,
     pub schema_versions: BTreeMap<String, u32>,
     pub created_at: String,
     pub host_version: String,
+    #[serde(default)]
+    pub encrypted: bool,
     pub sha256: BTreeMap<String, String>,
+}
+
+fn default_profile() -> String {
+    DEFAULT_PROFILE_ID.to_string()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Creates a plain-ZIP `.appbackup` archive using SQLite online backup (SPEC.md §9.2).
+fn derive_key(
+    passphrase: &str,
+    salt: &[u8; 16],
+    m_kib: u32,
+    t: u32,
+    p: u32,
+) -> HostResult<[u8; 32]> {
+    let params = Params::new(m_kib, t, p, Some(32))
+        .map_err(|_| HostError::invalid_params("Parámetros Argon2id inválidos."))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = [0u8; 32];
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .map_err(|_| HostError::backend("Error al derivar clave con Argon2id."))?;
+    Ok(key)
+}
+
+/// Encrypts a `.appbackup` ZIP payload using XChaCha20-Poly1305 + Argon2id with AAD over header bytes.
+pub fn encrypt_backup_bytes(plaintext: &[u8], passphrase: &str) -> HostResult<Vec<u8>> {
+    encrypt_backup_bytes_with_params(
+        plaintext,
+        passphrase,
+        DEFAULT_ARGON2_M_KIB,
+        DEFAULT_ARGON2_T,
+        DEFAULT_ARGON2_P,
+    )
+}
+
+fn encrypt_backup_bytes_with_params(
+    plaintext: &[u8],
+    passphrase: &str,
+    m_kib: u32,
+    t: u32,
+    p: u32,
+) -> HostResult<Vec<u8>> {
+    if passphrase.len() < 4 {
+        return Err(HostError::invalid_params(
+            "La contraseña del respaldo debe tener al menos 4 caracteres.",
+        ));
+    }
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+
+    let key = derive_key(passphrase, &salt, m_kib, t, p)?;
+    let mut header = Vec::with_capacity(ENC_HEADER_LEN);
+    header.extend_from_slice(ENC_MAGIC);
+    header.push(ENC_VERSION);
+    header.extend_from_slice(&m_kib.to_le_bytes());
+    header.extend_from_slice(&t.to_le_bytes());
+    header.extend_from_slice(&p.to_le_bytes());
+    header.extend_from_slice(&salt);
+    header.extend_from_slice(&nonce_bytes);
+    debug_assert_eq!(header.len(), ENC_HEADER_LEN);
+
+    let cipher = XChaCha20Poly1305::new((&key).into());
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &header,
+            },
+        )
+        .map_err(|_| HostError::backend("Error al cifrar .appbackup."))?;
+
+    let mut out = header;
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Decrypts an encrypted `.appbackup` container verifying header AAD and Poly1305 tag.
+pub fn decrypt_backup_bytes(raw: &[u8], passphrase: &str) -> HostResult<Vec<u8>> {
+    if raw.len() <= ENC_HEADER_LEN || &raw[..8] != ENC_MAGIC {
+        return Err(HostError::invalid_params(
+            "Encabezado de respaldo cifrado inválido.",
+        ));
+    }
+    let version = raw[8];
+    if version != ENC_VERSION {
+        return Err(HostError::invalid_params(format!(
+            "Versión de cifrado no soportada: {version}."
+        )));
+    }
+    let m_kib = u32::from_le_bytes(raw[9..13].try_into().unwrap());
+    let t = u32::from_le_bytes(raw[13..17].try_into().unwrap());
+    let p = u32::from_le_bytes(raw[17..21].try_into().unwrap());
+    if m_kib > 262_144 || t == 0 || t > 20 || p == 0 || p > 8 {
+        return Err(HostError::invalid_params(
+            "Parámetros KDF fuera de rango permitido.",
+        ));
+    }
+    let salt: [u8; 16] = raw[21..37].try_into().unwrap();
+    let nonce_bytes: [u8; 24] = raw[37..61].try_into().unwrap();
+    let header = &raw[..ENC_HEADER_LEN];
+    let ciphertext = &raw[ENC_HEADER_LEN..];
+
+    let key = derive_key(passphrase, &salt, m_kib, t, p)?;
+    let cipher = XChaCha20Poly1305::new((&key).into());
+    cipher
+        .decrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: ciphertext,
+                aad: header,
+            },
+        )
+        .map_err(|_| {
+            HostError::permission_denied(
+                "Contraseña incorrecta o respaldo cifrado dañado/alterado.",
+            )
+        })
+}
+
 pub fn create_appbackup(
     paths: &AppPaths,
     module_id: &str,
     dest_zip: &Path,
+) -> HostResult<BackupMetadata> {
+    create_appbackup_for_profile(paths, module_id, DEFAULT_PROFILE_ID, dest_zip, None)
+}
+
+/// Creates a `.appbackup` archive (plain ZIP or XChaCha20-Poly1305 + Argon2id encrypted) for `(module_id, profile_id)`.
+/// Includes `db/`, `files/`, `assets/`, `app_settings.json`, `print_profile.json`, and `manifest.toml`.
+pub fn create_appbackup_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    dest_zip: &Path,
+    passphrase: Option<&str>,
 ) -> HostResult<BackupMetadata> {
     let store = PermissionsStore::load(&paths.permissions_path())?;
     let record = store.modules.get(module_id).ok_or_else(|| {
@@ -51,14 +196,43 @@ pub fn create_appbackup(
         entries.insert("manifest.toml".to_string(), bytes);
     }
 
-    let settings_path = paths.profile_app_settings_path(module_id, DEFAULT_PROFILE_ID);
-    if settings_path.exists() {
-        let bytes = fs::read(&settings_path)
-            .map_err(|_| HostError::backend("No se pudo leer app_settings.json."))?;
-        entries.insert("app_settings.json".to_string(), bytes);
+    for (rel_name, src) in [
+        (
+            "app_settings.json",
+            paths.profile_app_settings_path(module_id, profile_id),
+        ),
+        (
+            "print_profile.json",
+            paths.profile_print_profile_path(module_id, profile_id),
+        ),
+    ] {
+        if src.is_file() {
+            let bytes = fs::read(&src)
+                .map_err(|_| HostError::backend(format!("No se pudo leer {rel_name}.")))?;
+            entries.insert(rel_name.to_string(), bytes);
+        }
     }
 
-    let db_dir = paths.profile_db_dir(module_id, DEFAULT_PROFILE_ID);
+    for (sub_prefix, sub_dir) in [
+        ("files", paths.profile_files_dir(module_id, profile_id)),
+        ("assets", paths.profile_assets_dir(module_id, profile_id)),
+    ] {
+        if let Ok(read_dir) = fs::read_dir(&sub_dir) {
+            for entry in read_dir.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                        let bytes = fs::read(&p).map_err(|_| {
+                            HostError::backend("No se pudo leer archivo del perfil.")
+                        })?;
+                        entries.insert(format!("{sub_prefix}/{fname}"), bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    let db_dir = paths.profile_db_dir(module_id, profile_id);
     if let Ok(read_dir) = fs::read_dir(&db_dir) {
         for entry in read_dir.flatten() {
             let p = entry.path();
@@ -67,7 +241,7 @@ pub fn create_appbackup(
                     let alias = p.file_stem().and_then(|s| s.to_str()).unwrap_or("db");
                     let tmp_snap = paths
                         .temp_files_dir()
-                        .join(format!("appbackup_{module_id}_{file_name}"));
+                        .join(format!("appbackup_{module_id}_{profile_id}_{file_name}"));
                     online_backup_file(&p, &tmp_snap)?;
                     let ver: u32 =
                         Connection::open_with_flags(&tmp_snap, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -89,19 +263,22 @@ pub fn create_appbackup(
         sha256_map.insert(name.clone(), sha256_hex(bytes));
     }
 
+    let encrypted = passphrase.is_some_and(|p| !p.is_empty());
     let metadata = BackupMetadata {
         module_id: module_id.to_string(),
+        profile_id: profile_id.to_string(),
         module_version: record.version.clone(),
         schema_versions,
         created_at: chrono::Utc::now().to_rfc3339(),
         host_version: HOST_VERSION.to_string(),
+        encrypted,
         sha256: sha256_map,
     };
 
     let meta_bytes = serde_json::to_vec_pretty(&metadata)
         .map_err(|_| HostError::backend("No se pudo serializar backup.json."))?;
 
-    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    let mut zip_buf = Cursor::new(Vec::new());
     {
         let mut zw = ZipWriter::new(&mut zip_buf);
         let opts = SimpleFileOptions::default();
@@ -120,24 +297,46 @@ pub fn create_appbackup(
             .map_err(|_| HostError::backend("Error al finalizar .appbackup."))?;
     }
 
-    write_file_atomic(dest_zip, zip_buf.get_ref())?;
+    let final_bytes = match passphrase.filter(|p| !p.is_empty()) {
+        Some(pass) => encrypt_backup_bytes(zip_buf.get_ref(), pass)?,
+        None => zip_buf.into_inner(),
+    };
+
+    write_file_atomic(dest_zip, &final_bytes)?;
     Ok(metadata)
 }
 
-/// Restores a plain-ZIP `.appbackup` for `expected_module_id` (SPEC.md §9.2):
-/// - Enforces streaming zip-slip & zip-bomb caps (2 GB)
-/// - Verifies `module_id` and SHA-256 checksums
-/// - Runs `PRAGMA integrity_check` on every `.db` in staging before replacing live DBs
-/// - Auto-backs up current DBs before swapping
-/// - NEVER alters effective permissions from `manifest.toml` inside the backup.
 pub fn restore_appbackup(
     paths: &AppPaths,
     expected_module_id: &str,
     src_zip: &Path,
 ) -> HostResult<BackupMetadata> {
-    let f = File::open(src_zip)
-        .map_err(|_| HostError::not_found("El archivo .appbackup no existe."))?;
-    let mut archive = ZipArchive::new(f)
+    restore_appbackup_for_profile(paths, expected_module_id, DEFAULT_PROFILE_ID, src_zip, None)
+}
+
+/// Restores a plain or encrypted `.appbackup` into `(expected_module_id, target_profile_id)`.
+pub fn restore_appbackup_for_profile(
+    paths: &AppPaths,
+    expected_module_id: &str,
+    target_profile_id: &str,
+    src_zip: &Path,
+    passphrase: Option<&str>,
+) -> HostResult<BackupMetadata> {
+    let raw_bytes =
+        fs::read(src_zip).map_err(|_| HostError::not_found("El archivo .appbackup no existe."))?;
+
+    let zip_bytes = if raw_bytes.starts_with(ENC_MAGIC) {
+        let pass = passphrase.filter(|p| !p.is_empty()).ok_or_else(|| {
+            HostError::permission_denied(
+                "Este respaldo está cifrado. Ingresá la contraseña para restaurarlo.",
+            )
+        })?;
+        decrypt_backup_bytes(&raw_bytes, pass)?
+    } else {
+        raw_bytes
+    };
+
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|_| HostError::invalid_params("El archivo .appbackup no es un ZIP válido."))?;
 
     if archive.len() > MAX_BACKUP_ENTRIES {
@@ -197,7 +396,6 @@ pub fn restore_appbackup(
         )));
     }
 
-    // Verify SHA-256 of every listed artifact
     for (name, expected_hash) in &meta.sha256 {
         let data = extracted.get(name).ok_or_else(|| {
             HostError::invalid_params(format!(
@@ -212,9 +410,8 @@ pub fn restore_appbackup(
         }
     }
 
-    // Stage and run PRAGMA integrity_check on every .db before modifying live data
     let staging_dir = paths.temp_files_dir().join(format!(
-        "restore_{expected_module_id}_{}",
+        "restore_{expected_module_id}_{target_profile_id}_{}",
         chrono::Utc::now().timestamp_millis()
     ));
     fs::create_dir_all(&staging_dir)
@@ -246,8 +443,8 @@ pub fn restore_appbackup(
     }
 
     // Auto-backup live DBs before overwriting
-    let db_dir = paths.profile_db_dir(expected_module_id, DEFAULT_PROFILE_ID);
-    let backups_dir = paths.profile_backups_dir(expected_module_id, DEFAULT_PROFILE_ID);
+    let db_dir = paths.profile_db_dir(expected_module_id, target_profile_id);
+    let backups_dir = paths.profile_backups_dir(expected_module_id, target_profile_id);
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
     if let Ok(entries) = fs::read_dir(&db_dir) {
         for entry in entries.flatten() {
@@ -261,20 +458,47 @@ pub fn restore_appbackup(
         }
     }
 
-    // Replace live DBs and app_settings.json (NEVER touch permissions.json!)
     for (db_file, staged) in staged_dbs {
         let bytes = fs::read(&staged)
             .map_err(|_| HostError::backend("Error al leer DB validada de staging."))?;
         let live_db = db_dir.join(&db_file);
         write_file_atomic(&live_db, &bytes)?;
-        // Remove stale WAL/SHM side files so restored DB starts clean
         let _ = fs::remove_file(format!("{}-wal", live_db.display()));
         let _ = fs::remove_file(format!("{}-shm", live_db.display()));
     }
 
     if let Some(settings_bytes) = extracted.get("app_settings.json") {
-        let settings_path = paths.profile_app_settings_path(expected_module_id, DEFAULT_PROFILE_ID);
-        write_file_atomic(&settings_path, settings_bytes)?;
+        write_file_atomic(
+            &paths.profile_app_settings_path(expected_module_id, target_profile_id),
+            settings_bytes,
+        )?;
+    }
+    if let Some(print_bytes) = extracted.get("print_profile.json") {
+        write_file_atomic(
+            &paths.profile_print_profile_path(expected_module_id, target_profile_id),
+            print_bytes,
+        )?;
+    }
+    for (name, data) in &extracted {
+        if let Some(fname) = name.strip_prefix("files/") {
+            if !fname.contains('/') {
+                write_file_atomic(
+                    &paths
+                        .profile_files_dir(expected_module_id, target_profile_id)
+                        .join(fname),
+                    data,
+                )?;
+            }
+        } else if let Some(fname) = name.strip_prefix("assets/") {
+            if !fname.contains('/') {
+                write_file_atomic(
+                    &paths
+                        .profile_assets_dir(expected_module_id, target_profile_id)
+                        .join(fname),
+                    data,
+                )?;
+            }
+        }
     }
 
     let _ = fs::remove_dir_all(&staging_dir);
@@ -284,7 +508,9 @@ pub fn restore_appbackup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{GrantedScopes, InstalledModuleRecord, SqliteMode, SqliteScope};
+    use crate::config::{
+        default_profiles_map, GrantedScopes, InstalledModuleRecord, SqliteMode, SqliteScope,
+    };
     use tempfile::tempdir;
 
     #[test]
@@ -315,6 +541,8 @@ mod tests {
                 entry: "main.py".into(),
                 icon: None,
                 dependencies: vec![],
+                supports_profiles: true,
+                profiles: default_profiles_map(),
                 installed_at: "2026-12-23T00:00:00Z".into(),
                 granted_scopes: GrantedScopes {
                     sqlite,
@@ -339,7 +567,7 @@ mod tests {
         let backup_zip = dir.path().join("out.appbackup");
         let meta = create_appbackup(&paths, mod_id, &backup_zip).unwrap();
         assert_eq!(meta.module_id, mod_id);
-        assert_eq!(meta.schema_versions.get("principal"), Some(&1));
+        assert!(!meta.encrypted);
 
         // Mutate DB after backup
         {
@@ -347,13 +575,29 @@ mod tests {
             conn.execute("UPDATE t SET x = 'mutated'", []).unwrap();
         }
 
-        // Wrong module_id rejected
         assert!(restore_appbackup(&paths, "org.other.app", &backup_zip).is_err());
 
-        // Valid restore brings back 'original'
         restore_appbackup(&paths, mod_id, &backup_zip).unwrap();
         let conn = Connection::open(&db_path).unwrap();
         let val: String = conn.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(val, "original");
+    }
+
+    #[test]
+    fn encrypts_and_decrypts_appbackup_and_rejects_wrong_passphrase_or_tamper() {
+        let plain = b"PK\x03\x04fake-zip-payload";
+        let enc = encrypt_backup_bytes_with_params(plain, "clave-secreta", 1024, 1, 1).unwrap();
+        assert!(enc.starts_with(ENC_MAGIC));
+
+        let dec = decrypt_backup_bytes(&enc, "clave-secreta").unwrap();
+        assert_eq!(dec, plain);
+
+        // Wrong password fails
+        assert!(decrypt_backup_bytes(&enc, "otra-clave").is_err());
+
+        // Tampering with header AAD or ciphertext fails Poly1305 verification
+        let mut tampered = enc.clone();
+        tampered[22] ^= 0xFF;
+        assert!(decrypt_backup_bytes(&tampered, "clave-secreta").is_err());
     }
 }

@@ -123,7 +123,9 @@ pub fn handle_runtime_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{GrantedScopes, InstalledModuleRecord, PermissionsStore};
+    use crate::config::{
+        default_profiles_map, GrantedScopes, InstalledModuleRecord, PermissionsStore,
+    };
     use crate::error::HostResult;
     use crate::plugins::host::NoopUiSink;
     use crate::plugins::DialogProvider;
@@ -168,6 +170,8 @@ mod tests {
                 entry: "main.py".into(),
                 icon: None,
                 dependencies: vec![],
+                supports_profiles: true,
+                profiles: default_profiles_map(),
                 installed_at: "2026-12-23T00:00:00Z".into(),
                 granted_scopes: GrantedScopes::default(),
             },
@@ -176,7 +180,7 @@ mod tests {
 
         let broker =
             CapabilityBroker::new(paths.clone(), Arc::new(NoopDialogs), Arc::new(NoopUiSink));
-        let launch = broker.launch_instance("org.test.a").unwrap();
+        let launch = broker.launch_instance("org.test.a", None, false).unwrap();
 
         let ok = handle_runtime_request(
             &paths,

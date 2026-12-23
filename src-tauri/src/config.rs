@@ -1,4 +1,5 @@
 use crate::error::{HostError, HostResult};
+use crate::plugins::sqlite::online_backup_file;
 use crate::plugins::write_file_atomic;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -9,7 +10,7 @@ pub const DEFAULT_PROFILE_ID: &str = "default";
 pub const DEFAULT_PROFILE_LABEL: &str = "Principal";
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Directory layout under `app_data_dir` (SPEC.md §2.3).
+/// Directory layout under `app_data_dir` (SPEC.md §2.3 & Phase 2).
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub root: PathBuf,
@@ -94,6 +95,18 @@ impl AppPaths {
         self.profile_dir(module_id, profile_id).join("db")
     }
 
+    pub fn profile_files_dir(&self, module_id: &str, profile_id: &str) -> PathBuf {
+        self.profile_dir(module_id, profile_id).join("files")
+    }
+
+    pub fn profile_net_cache_dir(&self, module_id: &str, profile_id: &str) -> PathBuf {
+        self.profile_dir(module_id, profile_id).join("net_cache")
+    }
+
+    pub fn profile_assets_dir(&self, module_id: &str, profile_id: &str) -> PathBuf {
+        self.profile_dir(module_id, profile_id).join("assets")
+    }
+
     pub fn profile_backups_dir(&self, module_id: &str, profile_id: &str) -> PathBuf {
         self.profile_dir(module_id, profile_id).join("backups")
     }
@@ -101,6 +114,11 @@ impl AppPaths {
     pub fn profile_app_settings_path(&self, module_id: &str, profile_id: &str) -> PathBuf {
         self.profile_dir(module_id, profile_id)
             .join("app_settings.json")
+    }
+
+    pub fn profile_print_profile_path(&self, module_id: &str, profile_id: &str) -> PathBuf {
+        self.profile_dir(module_id, profile_id)
+            .join("print_profile.json")
     }
 
     pub fn clear_temp_files(&self) {
@@ -118,13 +136,24 @@ impl AppPaths {
     }
 }
 
-/// Non-secret global preferences stored in `config/settings.json` (SPEC.md §2.3).
-/// MUST NOT store API keys, tokens, or secrets.
+/// Non-secret global preferences stored in `config/settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GlobalSettings {
     pub theme: String,
     pub locale: String,
     pub default_paper: String,
+    #[serde(default = "default_idle_suspend_minutes")]
+    pub idle_suspend_minutes: u32,
+    #[serde(default = "default_max_warm_workers")]
+    pub max_warm_workers: u32,
+}
+
+fn default_idle_suspend_minutes() -> u32 {
+    15
+}
+
+fn default_max_warm_workers() -> u32 {
+    3
 }
 
 impl Default for GlobalSettings {
@@ -133,6 +162,8 @@ impl Default for GlobalSettings {
             theme: "system".to_string(),
             locale: "es-AR".to_string(),
             default_paper: "a4".to_string(),
+            idle_suspend_minutes: default_idle_suspend_minutes(),
+            max_warm_workers: default_max_warm_workers(),
         }
     }
 }
@@ -148,6 +179,59 @@ impl GlobalSettings {
     pub fn save(&self, path: &Path) -> HostResult<()> {
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|_| HostError::backend("No se pudo serializar settings.json."))?;
+        write_file_atomic(path, &bytes)
+    }
+}
+
+/// Per-profile print branding & paper settings stored in `print_profile.json` (Phase 2).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PrintProfile {
+    #[serde(default)]
+    pub organization: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub footer: String,
+    #[serde(default = "default_paper_a4")]
+    pub paper: String,
+    #[serde(default)]
+    pub logo_slot: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_branding: bool,
+}
+
+fn default_paper_a4() -> String {
+    "a4".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for PrintProfile {
+    fn default() -> Self {
+        Self {
+            organization: String::new(),
+            subtitle: String::new(),
+            footer: String::new(),
+            paper: default_paper_a4(),
+            logo_slot: None,
+            include_branding: true,
+        }
+    }
+}
+
+impl PrintProfile {
+    pub fn load_or_default(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> HostResult<()> {
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|_| HostError::backend("No se pudo serializar print_profile.json."))?;
         write_file_atomic(path, &bytes)
     }
 }
@@ -169,12 +253,38 @@ pub struct SqliteScope {
 pub struct TypstScope {
     pub enabled: bool,
     pub allowed_templates: Vec<String>,
+    #[serde(default)]
+    pub allow_sqlite_direct: Vec<String>,
+    #[serde(default = "default_typst_standards")]
+    pub allowed_standards: Vec<String>,
+}
+
+fn default_typst_standards() -> Vec<String> {
+    vec!["1.7".to_string()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthProfileConfig {
+    pub host: String,
+    pub header: String,
+    #[serde(default)]
+    pub scheme: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NetScope {
     pub allowed_hosts: Vec<String>,
     pub allowed_methods: Vec<String>,
+    #[serde(default)]
+    pub allow_user_urls: bool,
+    #[serde(default)]
+    pub allow_cache: bool,
+    #[serde(default)]
+    pub auth_profiles: BTreeMap<String, AuthProfileConfig>,
+    #[serde(default)]
+    pub approved_user_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -182,9 +292,11 @@ pub struct FilesScope {
     pub read_extensions: Vec<String>,
     pub write_extensions: Vec<String>,
     pub max_file_size_mb: u32,
+    #[serde(default)]
+    pub private_storage_mb: u32,
 }
 
-/// Effective permissions granted to `(module_id, profile_id)` (SPEC.md §7.1).
+/// Effective permissions granted to `(module_id, profile_id)`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GrantedScopes {
     #[serde(default)]
@@ -198,7 +310,6 @@ pub struct GrantedScopes {
 }
 
 impl GrantedScopes {
-    /// Human-readable permission summaries generated by the host in Rioplatense voseo (SPEC.md §3.4).
     pub fn human_readable_summaries(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (alias, scope) in &self.sqlite {
@@ -232,6 +343,12 @@ impl GrantedScopes {
                 };
                 out.push(format!("{verb}: {}.", n.allowed_hosts.join(", ")));
             }
+            if n.allow_user_urls {
+                out.push(
+                    "Conectarse a dominios HTTPS adicionales únicamente cuando vos los apruebes."
+                        .to_string(),
+                );
+            }
         }
         if let Some(f) = &self.files {
             if !f.read_extensions.is_empty() {
@@ -246,11 +363,16 @@ impl GrantedScopes {
                     f.max_file_size_mb
                 ));
             }
+            if f.private_storage_mb > 0 {
+                out.push(format!(
+                    "Guardar adjuntos privados de la aplicación dentro del perfil (hasta {} MB).",
+                    f.private_storage_mb
+                ));
+            }
         }
         out
     }
 
-    /// Returns true if `candidate` expands any privilege relative to `self`.
     pub fn expands_over(&self, previous: &GrantedScopes) -> bool {
         for (alias, scope) in &self.sqlite {
             match previous.sqlite.get(alias) {
@@ -273,6 +395,9 @@ impl GrantedScopes {
                         if t.allowed_templates
                             .iter()
                             .any(|tpl| !prev.allowed_templates.contains(tpl))
+                            || t.allow_sqlite_direct
+                                .iter()
+                                .any(|db| !prev.allow_sqlite_direct.contains(db))
                         {
                             return true;
                         }
@@ -282,14 +407,15 @@ impl GrantedScopes {
         }
         if let Some(n) = &self.net {
             match &previous.net {
-                None if !n.allowed_hosts.is_empty() => return true,
+                None if !n.allowed_hosts.is_empty() || n.allow_user_urls => return true,
                 Some(prev)
                     if n.allowed_hosts
                         .iter()
                         .any(|h| !prev.allowed_hosts.contains(h))
                         || n.allowed_methods
                             .iter()
-                            .any(|m| !prev.allowed_methods.contains(m)) =>
+                            .any(|m| !prev.allowed_methods.contains(m))
+                        || (n.allow_user_urls && !prev.allow_user_urls) =>
                 {
                     return true;
                 }
@@ -301,6 +427,7 @@ impl GrantedScopes {
                 None => return true,
                 Some(prev) => {
                     if f.max_file_size_mb > prev.max_file_size_mb
+                        || f.private_storage_mb > prev.private_storage_mb
                         || f.read_extensions
                             .iter()
                             .any(|e| !prev.read_extensions.contains(e))
@@ -317,6 +444,48 @@ impl GrantedScopes {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileRecord {
+    pub profile_id: String,
+    pub label: String,
+    pub created_at: String,
+}
+
+pub fn default_profiles_map() -> BTreeMap<String, ProfileRecord> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        DEFAULT_PROFILE_ID.to_string(),
+        ProfileRecord {
+            profile_id: DEFAULT_PROFILE_ID.to_string(),
+            label: DEFAULT_PROFILE_LABEL.to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        },
+    );
+    map
+}
+
+pub fn validate_profile_id(id: &str) -> HostResult<()> {
+    if id.is_empty() || id.len() > 48 {
+        return Err(HostError::invalid_params(
+            "El identificador de perfil debe tener entre 1 y 48 caracteres.",
+        ));
+    }
+    if id.starts_with('-') || id.ends_with('-') {
+        return Err(HostError::invalid_params(
+            "El identificador de perfil no puede comenzar ni terminar con '-'.",
+        ));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(HostError::invalid_params(
+            "El identificador de perfil solo admite [a-z0-9-].",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledModuleRecord {
     pub module_id: String,
@@ -329,8 +498,27 @@ pub struct InstalledModuleRecord {
     pub icon: Option<String>,
     #[serde(default)]
     pub dependencies: Vec<String>,
+    #[serde(default = "default_true")]
+    pub supports_profiles: bool,
+    #[serde(default = "default_profiles_map")]
+    pub profiles: BTreeMap<String, ProfileRecord>,
     pub installed_at: String,
     pub granted_scopes: GrantedScopes,
+}
+
+impl InstalledModuleRecord {
+    pub fn ensure_default_profile(&mut self) {
+        if !self.profiles.contains_key(DEFAULT_PROFILE_ID) {
+            self.profiles.insert(
+                DEFAULT_PROFILE_ID.to_string(),
+                ProfileRecord {
+                    profile_id: DEFAULT_PROFILE_ID.to_string(),
+                    label: DEFAULT_PROFILE_LABEL.to_string(),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                },
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -343,21 +531,166 @@ impl PermissionsStore {
     pub fn load(path: &Path) -> HostResult<Self> {
         if !path.exists() {
             return Ok(Self {
-                schema_version: 1,
+                schema_version: 2,
                 modules: BTreeMap::new(),
             });
         }
         let raw = fs::read_to_string(path)
             .map_err(|_| HostError::backend("No se pudo leer permissions.json."))?;
-        serde_json::from_str(&raw)
-            .map_err(|_| HostError::backend("permissions.json está corrupto."))
+        let mut store: Self = serde_json::from_str(&raw)
+            .map_err(|_| HostError::backend("permissions.json está corrupto."))?;
+        for rec in store.modules.values_mut() {
+            rec.ensure_default_profile();
+        }
+        Ok(store)
     }
 
     pub fn save(&self, path: &Path) -> HostResult<()> {
         let mut to_save = self.clone();
-        to_save.schema_version = 1;
+        to_save.schema_version = 2;
         let bytes = serde_json::to_vec_pretty(&to_save)
             .map_err(|_| HostError::backend("No se pudo serializar permissions.json."))?;
         write_file_atomic(path, &bytes)
     }
+}
+
+pub fn create_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    label: &str,
+) -> HostResult<ProfileRecord> {
+    validate_profile_id(profile_id)?;
+    let clean_label = label.trim();
+    if clean_label.is_empty() || clean_label.len() > 64 {
+        return Err(HostError::invalid_params(
+            "El nombre del perfil debe tener entre 1 y 64 caracteres.",
+        ));
+    }
+
+    let mut store = PermissionsStore::load(&paths.permissions_path())?;
+    let rec = store.modules.get_mut(module_id).ok_or_else(|| {
+        HostError::not_found(format!("La aplicación '{module_id}' no está instalada."))
+    })?;
+    if !rec.supports_profiles {
+        return Err(HostError::permission_denied(
+            "Esta aplicación no declara soporte para múltiples perfiles.",
+        ));
+    }
+    if rec.profiles.contains_key(profile_id) {
+        return Err(HostError::invalid_params(format!(
+            "Ya existe un perfil con identificador '{profile_id}'."
+        )));
+    }
+
+    fs::create_dir_all(paths.profile_db_dir(module_id, profile_id))
+        .map_err(|_| HostError::backend("No se pudo crear el directorio del perfil."))?;
+
+    let profile = ProfileRecord {
+        profile_id: profile_id.to_string(),
+        label: clean_label.to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    rec.profiles.insert(profile_id.to_string(), profile.clone());
+    store.save(&paths.permissions_path())?;
+    Ok(profile)
+}
+
+pub fn rename_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    new_label: &str,
+) -> HostResult<ProfileRecord> {
+    let clean_label = new_label.trim();
+    if clean_label.is_empty() || clean_label.len() > 64 {
+        return Err(HostError::invalid_params(
+            "El nombre del perfil debe tener entre 1 y 64 caracteres.",
+        ));
+    }
+    let mut store = PermissionsStore::load(&paths.permissions_path())?;
+    let rec = store.modules.get_mut(module_id).ok_or_else(|| {
+        HostError::not_found(format!("La aplicación '{module_id}' no está instalada."))
+    })?;
+    let prof = rec
+        .profiles
+        .get_mut(profile_id)
+        .ok_or_else(|| HostError::not_found(format!("El perfil '{profile_id}' no existe.")))?;
+    prof.label = clean_label.to_string();
+    let updated = prof.clone();
+    store.save(&paths.permissions_path())?;
+    Ok(updated)
+}
+
+pub fn duplicate_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    src_profile_id: &str,
+    dst_profile_id: &str,
+    dst_label: &str,
+) -> HostResult<ProfileRecord> {
+    let profile = create_profile(paths, module_id, dst_profile_id, dst_label)?;
+
+    // Copy SQLite DBs via consistent online backup
+    let src_db_dir = paths.profile_db_dir(module_id, src_profile_id);
+    let dst_db_dir = paths.profile_db_dir(module_id, dst_profile_id);
+    if let Ok(entries) = fs::read_dir(&src_db_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("db") {
+                if let Some(fname) = p.file_name() {
+                    online_backup_file(&p, &dst_db_dir.join(fname))?;
+                }
+            }
+        }
+    }
+
+    // Copy settings, print_profile, files, assets
+    for rel in ["app_settings.json", "print_profile.json"] {
+        let src = paths.profile_dir(module_id, src_profile_id).join(rel);
+        let dst = paths.profile_dir(module_id, dst_profile_id).join(rel);
+        if src.is_file() {
+            if let Ok(bytes) = fs::read(&src) {
+                let _ = write_file_atomic(&dst, &bytes);
+            }
+        }
+    }
+    for sub in ["files", "assets"] {
+        let src_sub = paths.profile_dir(module_id, src_profile_id).join(sub);
+        let dst_sub = paths.profile_dir(module_id, dst_profile_id).join(sub);
+        if let Ok(entries) = fs::read_dir(&src_sub) {
+            let _ = fs::create_dir_all(&dst_sub);
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let (Some(name), Ok(bytes)) = (p.file_name(), fs::read(&p)) {
+                        let _ = write_file_atomic(&dst_sub.join(name), &bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(profile)
+}
+
+pub fn delete_profile(paths: &AppPaths, module_id: &str, profile_id: &str) -> HostResult<()> {
+    if profile_id == DEFAULT_PROFILE_ID {
+        return Err(HostError::permission_denied(
+            "No se puede eliminar el perfil 'default' (Principal).",
+        ));
+    }
+    let mut store = PermissionsStore::load(&paths.permissions_path())?;
+    let rec = store.modules.get_mut(module_id).ok_or_else(|| {
+        HostError::not_found(format!("La aplicación '{module_id}' no está instalada."))
+    })?;
+    rec.profiles.remove(profile_id);
+    store.save(&paths.permissions_path())?;
+
+    let dir = paths.profile_dir(module_id, profile_id);
+    if dir.exists() {
+        fs::remove_dir_all(&dir)
+            .map_err(|_| HostError::backend("No se pudo eliminar el directorio del perfil."))?;
+    }
+    Ok(())
 }
