@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "published_at": "2026-12-23T21:49:22Z",
+  "modules": [
+    {
+      "module_id": "org.ejemplo.estudio-facturacion",
+      "name": "Estudio & Comprobantes (Fase 2)",
+      "summary": "Ejemplo integral de Fase 2: perfiles, FTS5/JSON1, vista previa Typst (ticket/carta/PDF-A), write_handle, archivos privados, logo y net_cache.",
+      "version": "1.0.0",
+      "category": "Demostración Fase 2",
+      "min_host_version": "0.2.0",
+      "download_url": "packages/org.ejemplo.estudio-facturacion-1.0.0.palta",
+      "sha256": "ba74a724c42a88a08d18d1cf9c8f9131f31096540bac8524bd1666ee1efd375a",
+      "size_bytes": 8814
+    },
+    {
+      "module_id": "org.ejemplo.gestor-gastos",
+      "name": "Gestor de Gastos",
+      "summary": "Registra gastos, importa CSV, consulta cotizaciones y genera informes PDF.",
+      "version": "1.0.0",
+      "category": "Finanzas personales",
+      "min_host_version": "0.1.0",
+      "download_url": "packages/org.ejemplo.gestor-gastos-1.0.0.palta",
+      "sha256": "c49d0af6cf4ae27a67c0ea954ce51e098cbada292766db4eb6bb8289d9cf6399",
+      "size_bytes": 3231
+    },
+    {
+      "module_id": "org.ejemplo.kitchen-sink",
+      "name": "Kitchen Sink de Controles",
+      "summary": "Catálogo interactivo de visualización, carga de datos y redacción de texto.",
+      "version": "1.0.0",
+      "category": "Demostración",
+      "min_host_version": "0.1.0",
+      "download_url": "packages/org.ejemplo.kitchen-sink-1.0.0.palta",
+      "sha256": "08c122d6d564a4d5e85002d0f514f83f90b1977440650b3f102191459119b1a0",
+      "size_bytes": 6248
+    }
+  ]
+}

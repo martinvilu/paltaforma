@@ -9,6 +9,7 @@
     "test": "vitest run",
     "pack:examples": "python3 scripts/package-app.py --all",
     "pack:app": "python3 scripts/package-app.py",
+    "build:pages": "python3 scripts/build-pages-directory.py",
     "tauri": "tauri"
   },
   "dependencies": {

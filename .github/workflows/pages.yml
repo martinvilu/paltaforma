@@ -1,0 +1,76 @@
+name: Publicar GitHub Pages (Landing, Directorio de Paltapps y Manual)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "site/**"
+      - "examples/**"
+      - "catalog/**"
+      - "scripts/build-pages-directory.py"
+      - "scripts/paltaforma-cli.py"
+      - "icono.jpeg"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validar módulos con paltaforma-cli
+        run: |
+          for d in examples/*/; do
+            python3 scripts/paltaforma-cli.py check "$d"
+          done
+
+      - name: Configurar GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Generar paquetes .palta, registry.json y paltapps-metadata.json
+        run: |
+          python3 scripts/build-pages-directory.py --base-url "${{ steps.pages.outputs.base_url }}"
+
+      - name: Firmar registry.json con minisign (opcional si hay secreto configurado)
+        if: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y minisign
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > /tmp/minisign.key
+          printf '%s\n' "$MINISIGN_PASSWORD" | minisign -Sm site/registry.json -s /tmp/minisign.key
+          rm -f /tmp/minisign.key
+
+      - name: Subir artefacto de GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "site"
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Desplegar en GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

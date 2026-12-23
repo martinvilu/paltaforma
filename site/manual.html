@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="es-AR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Manual de paltaforma — Usuarios y Desarrolladores</title>
+    <meta
+      name="description"
+      content="Manual completo en español rioplatense para usar paltaforma y crear Paltapps en Python."
+    />
+    <link rel="icon" type="image/jpeg" href="assets/icono.jpeg" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container nav-bar">
+        <a class="brand" href="index.html">
+          <img src="assets/icono.jpeg" alt="Logo de paltaforma" />
+          <span>paltaforma</span>
+        </a>
+        <nav class="nav-links" aria-label="Navegación principal">
+          <a href="index.html">Inicio</a>
+          <a href="directorio.html">Directorio de Paltapps</a>
+          <a href="manual.html" aria-current="page">Manual</a>
+          <a href="registry.json">registry.json</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="container manual-layout">
+      <aside class="manual-toc" aria-label="Índice del manual">
+        <h2>Contenido</h2>
+        <ul>
+          <li><a href="#primeros-pasos">1. Primeros pasos</a></li>
+          <li><a href="#instalar">2. Instalar Paltapps (.palta)</a></li>
+          <li><a href="#perfiles-datos">3. Perfiles y Mis datos</a></li>
+          <li><a href="#impresion">4. Informes Typst e impresión</a></li>
+          <li><a href="#privacidad">5. Privacidad, red y modo offline</a></li>
+          <li><a href="#atajos">6. Atajos y barra de estado</a></li>
+          <li><a href="#crear-paltapp">7. Crear tu propia Paltapp</a></li>
+          <li><a href="#publicar">8. Publicar en el Directorio</a></li>
+        </ul>
+      </aside>
+
+      <article class="manual-article">
+        <section id="primeros-pasos">
+          <h1>Manual de paltaforma</h1>
+          <p class="muted">
+            Guía práctica para sacarle el máximo provecho a <strong>paltaforma</strong> (v0.3.0) sin depender de la nube
+            ni instalar entornos Python complejos.
+          </p>
+          <p>
+            Al abrir <strong>paltaforma</strong> por primera vez, el host descarga por única vez el entorno
+            <strong>Pyodide</strong> verificado por SHA-256 (~60–120 MB). Si la descarga se interrumpe, se reanuda desde
+            el último archivo pendiente sin volver a bajar lo ya verificado. Después podés trabajar 100% sin conexión.
+          </p>
+        </section>
+
+        <section id="instalar">
+          <h2>2. Instalar Paltapps (.palta)</h2>
+          <ul>
+            <li>Descargá cualquier paquete <code>.palta</code> desde el <a href="directorio.html">Directorio de Paltapps</a>.</li>
+            <li>Arrastralo directamente sobre el lanzador de <strong>paltaforma</strong> o pulsá <strong>Instalar (.palta)</strong>.</li>
+            <li>Revisá el resumen claro de permisos solicitados (SQLite, Typst, archivos, red) y confirmá la instalación.</li>
+            <li>También podés verificar un catálogo firmado (<code>registry.json</code> + <code>.minisig</code>) desde el botón <strong>Catálogo</strong>.</li>
+          </ul>
+        </section>
+
+        <section id="perfiles-datos">
+          <h2>3. Perfiles y pestaña «Mis datos»</h2>
+          <p>
+            Cada aplicación admite múltiples perfiles (por ejemplo <em>Personal</em> y <em>Estudio</em>) con color distintivo
+            propio. Cada perfil aísla su base SQLite, archivos privados, caché de red y membretes de impresión.
+          </p>
+          <p>
+            Dentro de <strong>Ajustes → Mis datos y respaldos</strong> podés:
+          </p>
+          <ul>
+            <li>Ver el uso de disco detallado (SQLite, <code>files/</code>, <code>net_cache/</code>, respaldos) y limpiar caché.</li>
+            <li>Compactar tus bases SQLite con <strong>Optimizar base de datos (VACUUM)</strong> (crea snapshot online previo).</li>
+            <li>Guardar copias <code>.appbackup</code> planas o cifradas con <strong>XChaCha20-Poly1305 + Argon2id</strong>.</li>
+            <li>Inspeccionar la integridad SHA-256 de un respaldo antes de restaurarlo, e incluso restaurarlo en un <strong>perfil separado</strong>.</li>
+            <li>Configurar respaldos automáticos rotativos y gestionar los archivos privados del perfil.</li>
+          </ul>
+        </section>
+
+        <section id="impresion">
+          <h2>4. Informes Typst, plantillas e impresión</h2>
+          <p>
+            Desde <strong>Impresión</strong> y <strong>Plantillas</strong> podés previsualizar documentos con zoom,
+            miniaturas laterales, marcas de agua (<em>BORRADOR</em>, <em>COPIA</em>, <em>CONFIDENCIAL</em>),
+            presets guardados por perfil, carga de logo y exportación en <strong>PDF 1.7</strong>,
+            <strong>PDF/A-2b</strong> o <strong>PDF/UA-1</strong>, o enviar directo a la cola de impresión del sistema.
+          </p>
+        </section>
+
+        <section id="privacidad">
+          <h2>5. Privacidad, red y modo sin conexión</h2>
+          <p>
+            En la barra de estado inferior siempre ves el indicador de privacidad de la app activa
+            (<strong>Solo local</strong>, <strong>Red LAN</strong> o <strong>Internet HTTPS</strong>) junto al interruptor
+            <strong>En línea / Sin conexión</strong> que bloquea toda petición saliente y fuerza el uso de caché local.
+          </p>
+          <p>
+            En <strong>Ajustes → Configuración y permisos</strong> podés revocar o re-otorgar capacidades, gestionar
+            carpetas <code>folder_id</code>, revocar dominios aprobados individualmente, guardar y probar credenciales en
+            el llavero seguro del SO y copiar la auditoría de red.
+          </p>
+        </section>
+
+        <section id="atajos">
+          <h2>6. Atajos de teclado y barra de estado</h2>
+          <table>
+            <thead>
+              <tr>
+                <th>Atajo</th>
+                <th>Acción</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>Ctrl+K</code> / <code>Cmd+K</code></td><td>Abrir paleta rápida (prefijos <code>&gt;</code> acciones, <code>@</code> perfiles, <code>#</code> vistas)</td></tr>
+              <tr><td><code>Alt+1..9</code></td><td>Cambiar entre pestañas de la aplicación activa</td></tr>
+              <tr><td><code>Ctrl+Enter</code></td><td>Enviar el formulario activo</td></tr>
+              <tr><td><code>Ctrl+B</code> / <code>Ctrl+I</code> / <code>Ctrl+K</code></td><td>Negrita, cursiva y enlace dentro del editor Markdown</td></tr>
+              <tr><td><code>Ctrl+R</code></td><td>Recargar carpeta local de módulo en modo desarrollo</td></tr>
+            </tbody>
+          </table>
+          <p class="muted" style="margin-top: 0.75rem">
+            La <strong>barra de estado inferior</strong> muestra el progreso en vivo con cancelación y unifica en un mismo
+            panel los <strong>Mensajes del host</strong> y la <strong>Consola Python</strong> (<code>stdout</code>/<code>stderr</code>).
+          </p>
+        </section>
+
+        <section id="crear-paltapp">
+          <h2>7. Crear y testear tu propia Paltapp</h2>
+          <pre><code># 1. Crear estructura base (module.toml, main.py, assets/icon.png, test_app.py)
+python3 scripts/paltaforma-cli.py new "Mi Paltapp"
+
+# 2. Validar manifiesto, ícono PNG y dependencias contra runtime-lock.json
+python3 scripts/paltaforma-cli.py check mi-paltapp
+
+# 3. Correr tests unitarios offline sin Tauri ni Pyodide
+python3 -m unittest mi-paltapp/test_app.py
+
+# 4. Generar ficha técnica Markdown automática
+python3 scripts/paltaforma-cli.py docs mi-paltapp --out FICHA.md</code></pre>
+          <p>
+            Para autocompletado completo en VS Code / Pyright, apuntá <code>python.analysis.extraPaths</code> a la carpeta
+            <code>sdk/</code> donde están los stubs <code>host.pyi</code> y el simulador <code>host_simulator.py</code>.
+          </p>
+        </section>
+
+        <section id="publicar">
+          <h2>8. Publicar en el Directorio de GitHub Pages</h2>
+          <pre><code># Empaquetar todos los módulos y generar site/registry.json + site/paltapps-metadata.json
+python3 scripts/build-pages-directory.py --base-url https://&lt;usuario&gt;.github.io/paltaforma</code></pre>
+          <p>
+            El workflow <code>.github/workflows/pages.yml</code> valida los módulos, genera los paquetes <code>.palta</code>,
+            firma opcionalmente <code>registry.json</code> con <code>minisign</code> y publica automáticamente la landing,
+            el directorio y este manual en GitHub Pages.
+          </p>
+        </section>
+      </article>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container">
+        <strong>paltaforma</strong> · Manual de usuario y desarrollador ·
+        <a href="index.html">Inicio</a> · <a href="directorio.html">Directorio de Paltapps</a>
+      </div>
+    </footer>
+  </body>
+</html>

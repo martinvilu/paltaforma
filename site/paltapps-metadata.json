@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "host_version": "0.3.0",
+  "published_at": "2026-12-23T21:49:22Z",
+  "registry_url": "registry.json",
+  "total": 3,
+  "paltapps": [
+    {
+      "module_id": "org.ejemplo.estudio-facturacion",
+      "name": "Estudio & Comprobantes (Fase 2)",
+      "summary": "Ejemplo integral de Fase 2: perfiles, FTS5/JSON1, vista previa Typst (ticket/carta/PDF-A), write_handle, archivos privados, logo y net_cache.",
+      "version": "1.0.0",
+      "category": "Demostración Fase 2",
+      "keywords": [
+        "fase2",
+        "perfiles",
+        "fts5",
+        "json1",
+        "typst",
+        "ticket",
+        "carta",
+        "pdf-a",
+        "cache",
+        "archivos"
+      ],
+      "min_host_version": "0.2.0",
+      "ui_mode": "declarative",
+      "supports_profiles": true,
+      "dependencies": [
+        "pydantic>=2.7,<3.0"
+      ],
+      "privacy_level": "https",
+      "permissions_summary": [
+        "SQLite 'principal' (read_write, 100 MB)",
+        "Informes PDF con Typst",
+        "Archivos locales (.csv, .txt, .md, .png)",
+        "Red HTTPS (*.dolarapi.com)"
+      ],
+      "icon_url": "assets/icons/org.ejemplo.estudio-facturacion.png",
+      "package_file": "packages/org.ejemplo.estudio-facturacion-1.0.0.palta",
+      "download_url": "packages/org.ejemplo.estudio-facturacion-1.0.0.palta",
+      "sha256": "ba74a724c42a88a08d18d1cf9c8f9131f31096540bac8524bd1666ee1efd375a",
+      "size_bytes": 8814
+    },
+    {
+      "module_id": "org.ejemplo.gestor-gastos",
+      "name": "Gestor de Gastos",
+      "summary": "Registra gastos, importa CSV, consulta cotizaciones y genera informes PDF.",
+      "version": "1.0.0",
+      "category": "Finanzas personales",
+      "keywords": [
+        "gastos",
+        "csv",
+        "pdf"
+      ],
+      "min_host_version": "0.1.0",
+      "ui_mode": "declarative",
+      "supports_profiles": true,
+      "dependencies": [
+        "pydantic>=2.7,<3.0",
+        "python-dateutil>=2.9"
+      ],
+      "privacy_level": "https",
+      "permissions_summary": [
+        "SQLite 'principal' (read_write, 200 MB)",
+        "Informes PDF con Typst",
+        "Archivos locales (.csv, .txt)",
+        "Red HTTPS (api.dolarapi.com)"
+      ],
+      "icon_url": "assets/icons/org.ejemplo.gestor-gastos.png",
+      "package_file": "packages/org.ejemplo.gestor-gastos-1.0.0.palta",
+      "download_url": "packages/org.ejemplo.gestor-gastos-1.0.0.palta",
+      "sha256": "c49d0af6cf4ae27a67c0ea954ce51e098cbada292766db4eb6bb8289d9cf6399",
+      "size_bytes": 3231
+    },
+    {
+      "module_id": "org.ejemplo.kitchen-sink",
+      "name": "Kitchen Sink de Controles",
+      "summary": "Catálogo interactivo de visualización, carga de datos y redacción de texto.",
+      "version": "1.0.0",
+      "category": "Demostración",
+      "keywords": [
+        "controles",
+        "graficos",
+        "markdown",
+        "formularios",
+        "demo"
+      ],
+      "min_host_version": "0.1.0",
+      "ui_mode": "declarative",
+      "supports_profiles": true,
+      "dependencies": [
+        "pydantic>=2.7,<3.0"
+      ],
+      "privacy_level": "solo_local",
+      "permissions_summary": [
+        "SQLite 'principal' (read_write, 100 MB)",
+        "Informes PDF con Typst",
+        "Archivos locales (.csv, .txt, .md)"
+      ],
+      "icon_url": "assets/icons/org.ejemplo.kitchen-sink.png",
+      "package_file": "packages/org.ejemplo.kitchen-sink-1.0.0.palta",
+      "download_url": "packages/org.ejemplo.kitchen-sink-1.0.0.palta",
+      "sha256": "08c122d6d564a4d5e85002d0f514f83f90b1977440650b3f102191459119b1a0",
+      "size_bytes": 6248
+    }
+  ]
+}

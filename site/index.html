@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="es-AR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>paltaforma — Apps de escritorio en Python, simples y privadas</title>
+    <meta
+      name="description"
+      content="Ejecutá aplicaciones de escritorio escritas en Python con SQLite local, informes PDF con Typst y privacidad por diseño — sin instalar Python ni usar la terminal."
+    />
+    <link rel="icon" type="image/jpeg" href="assets/icono.jpeg" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container nav-bar">
+        <a class="brand" href="index.html">
+          <img src="assets/icono.jpeg" alt="Logo de paltaforma" />
+          <span>paltaforma</span>
+        </a>
+        <nav class="nav-links" aria-label="Navegación principal">
+          <a href="index.html" aria-current="page">Inicio</a>
+          <a href="directorio.html">Directorio de Paltapps</a>
+          <a href="manual.html">Manual</a>
+          <a href="registry.json">registry.json</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="container">
+      <section class="hero">
+        <div>
+          <h1>Tus aplicaciones Python de escritorio, listas en un clic</h1>
+          <p>
+            <strong>paltaforma</strong> combina un host nativo en Rust (Tauri v2) con Python en WebAssembly (Pyodide)
+            para correr <strong>Paltapps</strong> (<code>.palta</code>) con base SQLite local, informes PDF con Typst y
+            respaldos cifrados — sin pedirle a nadie que instale Python ni abra una consola.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="directorio.html">Explorar Paltapps</a>
+            <a class="btn" href="manual.html">Leer el manual</a>
+            <a class="btn" href="registry.json">Metadata JSON</a>
+          </div>
+        </div>
+        <div class="hero-art">
+          <img src="assets/icono.jpeg" alt="Ícono oficial de paltaforma" />
+        </div>
+      </section>
+
+      <section class="section">
+        <h2>Por qué elegir paltaforma</h2>
+        <div class="grid">
+          <article class="card">
+            <h3>Privacidad local-first</h3>
+            <p class="muted">
+              Tus datos viven en tu equipo en SQLite (WAL, FTS5 y JSON1), aislados por aplicación y por perfil.
+              Sin nube obligatoria y con modo sin conexión en un clic.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Permisos explícitos y revocables</h3>
+            <p class="muted">
+              Cada <code>.palta</code> declara exactamente qué bases, extensiones de archivo o dominios HTTPS necesita.
+              Podés revocar o re-otorgar permisos en cualquier momento.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Informes PDF profesionales (Typst)</h3>
+            <p class="muted">
+              Generá recibos térmicos 80 mm, cartas, tablas e informes PDF/A-2b o PDF/UA-1 con membrete propio,
+              vista previa segura y marca de agua.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Respaldos cifrados .appbackup</h3>
+            <p class="muted">
+              Guardá o restaurá un perfil completo en un único archivo portable cifrado con XChaCha20-Poly1305 y Argon2id,
+              con verificación de integridad previa.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Catálogo verificado en GitHub Pages</h3>
+            <p class="muted">
+              Este mismo sitio publica <code>registry.json</code> y <code>paltapps-metadata.json</code> con hashes SHA-256
+              y soporte de firma criptográfica <code>minisign</code>.
+            </p>
+          </article>
+          <article class="card">
+            <h3>DX de primera para Python</h3>
+            <p class="muted">
+              Creá, validá, documentá y testeá tus módulos offline con <code>paltaforma-cli.py</code>, stubs
+              <code>host.pyi</code> y simulador puro en Python.
+            </p>
+          </article>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="toolbar" style="justify-content: space-between">
+          <h2 style="margin: 0">Paltapps destacadas</h2>
+          <a class="btn btn-sm" href="directorio.html">Ver directorio completo →</a>
+        </div>
+        <div id="featured-grid" class="grid">
+          <p class="muted">Cargando metadata de Paltapps…</p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container">
+        <strong>paltaforma</strong> · Sitio estático preparado para GitHub Pages ·
+        <a href="directorio.html">Directorio</a> ·
+        <a href="manual.html">Manual</a> ·
+        <a href="paltapps-metadata.json">paltapps-metadata.json</a>
+      </div>
+    </footer>
+
+    <script>
+      (async () => {
+        const grid = document.getElementById("featured-grid");
+        try {
+          const res = await fetch("paltapps-metadata.json");
+          const data = await res.json();
+          grid.replaceChildren();
+          for (const app of (data.paltapps || []).slice(0, 3)) {
+            const card = document.createElement("article");
+            card.className = "card";
+            card.innerHTML = `
+              <div class="app-head">
+                <img src="${app.icon_url}" alt="" />
+                <div>
+                  <h3></h3>
+                  <span class="muted"></span>
+                </div>
+              </div>
+              <p class="muted"></p>
+              <div class="hero-actions">
+                <a class="btn btn-sm btn-primary" download>Descargar .palta</a>
+              </div>
+            `;
+            card.querySelector("h3").textContent = app.name;
+            card.querySelector(".app-head .muted").textContent = `v${app.version} · ${app.category}`;
+            card.querySelector("p").textContent = app.summary;
+            card.querySelector("a").href = app.package_file;
+            grid.appendChild(card);
+          }
+        } catch {
+          grid.textContent = "Ejecutá scripts/build-pages-directory.py para generar la metadata local.";
+        }
+      })();
+    </script>
+  </body>
+</html>
