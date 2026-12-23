@@ -45,15 +45,23 @@ fn respond_error(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
         .unwrap()
 }
 
-/// Resolves `paltaforma-rt://` requests with session-isolated `/inst/<ephemeral_prefix>/` paths (SPEC.md §3.2).
-pub fn handle_runtime_request(
+/// Resolves and reads a runtime asset path with strict canonical containment.
+/// Used by both the `paltaforma-rt://` custom scheme and the `read_runtime_asset` IPC bridge.
+pub fn read_runtime_bytes(
     paths: &AppPaths,
     broker: &CapabilityBroker,
     uri_path: &str,
-) -> Response<Vec<u8>> {
+) -> Result<(Vec<u8>, &'static str), (StatusCode, &'static str)> {
     let trimmed = uri_path.trim_start_matches('/');
     let resolved: Option<(PathBuf, PathBuf)> = if let Some(rel) = trimmed.strip_prefix("pyodide/") {
-        safe_relative(rel).map(|r| (paths.pyodide_dir(), paths.pyodide_dir().join(r)))
+        safe_relative(rel).map(|r| {
+            let direct = paths.pyodide_dir().join(&r);
+            if !direct.exists() && r.extension().and_then(|e| e.to_str()) == Some("whl") {
+                (paths.wheels_cache_dir(), paths.wheels_cache_dir().join(r))
+            } else {
+                (paths.pyodide_dir(), direct)
+            }
+        })
     } else if let Some(rel) = trimmed.strip_prefix("wheels/") {
         safe_relative(rel).map(|r| (paths.wheels_cache_dir(), paths.wheels_cache_dir().join(r)))
     } else if let Some(rest) = trimmed.strip_prefix("inst/") {
@@ -64,39 +72,51 @@ pub fn handle_runtime_request(
             let base = paths.module_version_dir(&inst.module_id, &inst.version);
             Some((base.clone(), base.join(clean_rel)))
         } else {
-            return respond_error(StatusCode::FORBIDDEN, "Prefijo de instancia inválido.");
+            return Err((StatusCode::FORBIDDEN, "Prefijo de instancia inválido."));
         }
     } else {
         None
     };
 
     let Some((base_dir, file_path)) = resolved else {
-        return respond_error(StatusCode::NOT_FOUND, "Recurso no encontrado.");
+        return Err((StatusCode::NOT_FOUND, "Recurso no encontrado."));
     };
 
-    // Verify canonical containment to prevent symlink escape
     let Ok(canon_base) = fs::canonicalize(&base_dir) else {
-        return respond_error(StatusCode::NOT_FOUND, "Directorio base no encontrado.");
+        return Err((StatusCode::NOT_FOUND, "Directorio base no encontrado."));
     };
     let Ok(canon_file) = fs::canonicalize(&file_path) else {
-        return respond_error(StatusCode::NOT_FOUND, "Archivo no encontrado.");
+        return Err((StatusCode::NOT_FOUND, "Archivo no encontrado."));
     };
     if !canon_file.starts_with(&canon_base) || !canon_file.is_file() {
-        return respond_error(
+        return Err((
             StatusCode::FORBIDDEN,
             "Acceso fuera del directorio permitido.",
-        );
+        ));
     }
 
+    let mime = mime_for_path(&canon_file);
     match fs::read(&canon_file) {
-        Ok(bytes) => Response::builder()
+        Ok(bytes) => Ok((bytes, mime)),
+        Err(_) => Err((StatusCode::INTERNAL_SERVER_ERROR, "Error de lectura.")),
+    }
+}
+
+/// Resolves `paltaforma-rt://` requests with session-isolated `/inst/<ephemeral_prefix>/` paths (SPEC.md §3.2).
+pub fn handle_runtime_request(
+    paths: &AppPaths,
+    broker: &CapabilityBroker,
+    uri_path: &str,
+) -> Response<Vec<u8>> {
+    match read_runtime_bytes(paths, broker, uri_path) {
+        Ok((bytes, mime)) => Response::builder()
             .status(StatusCode::OK)
-            .header(CONTENT_TYPE, mime_for_path(&canon_file))
+            .header(CONTENT_TYPE, mime)
             .header(CONTENT_SECURITY_POLICY, WORKER_CSP_HEADER)
             .header("Access-Control-Allow-Origin", "*")
             .body(bytes)
             .unwrap(),
-        Err(_) => respond_error(StatusCode::INTERNAL_SERVER_ERROR, "Error de lectura."),
+        Err((status, msg)) => respond_error(status, msg),
     }
 }
 
@@ -147,6 +167,7 @@ mod tests {
                 version: "1.0.0".into(),
                 entry: "main.py".into(),
                 icon: None,
+                dependencies: vec![],
                 installed_at: "2026-12-23T00:00:00Z".into(),
                 granted_scopes: GrantedScopes::default(),
             },

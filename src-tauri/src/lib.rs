@@ -20,10 +20,18 @@ use crate::plugins::host::UiEventSink;
 use crate::plugins::DialogProvider;
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+
+fn file_path_to_pathbuf(fp: FilePath) -> Option<PathBuf> {
+    match fp {
+        FilePath::Path(p) => Some(p),
+        FilePath::Url(u) => u.to_file_path().ok(),
+    }
+}
 
 struct TauriDialogProvider {
     app: AppHandle,
@@ -48,21 +56,19 @@ impl DialogProvider for TauriDialogProvider {
             builder = builder.add_filter("Archivos permitidos", &clean);
         }
         if multiple {
-            let picked = builder.blocking_pick_files();
-            Ok(picked.map(|list| {
-                list.into_iter()
-                    .filter_map(|fp| match fp {
-                        FilePath::Path(p) => Some(p),
-                        FilePath::Url(u) => u.to_file_path().ok(),
-                    })
-                    .collect()
-            }))
+            let (tx, rx) = mpsc::sync_channel(1);
+            builder.pick_files(move |list| {
+                let _ = tx.send(list);
+            });
+            let picked = rx.recv().ok().flatten();
+            Ok(picked.map(|list| list.into_iter().filter_map(file_path_to_pathbuf).collect()))
         } else {
-            let picked = builder.blocking_pick_file();
-            Ok(picked.and_then(|fp| match fp {
-                FilePath::Path(p) => Some(vec![p]),
-                FilePath::Url(u) => u.to_file_path().ok().map(|p| vec![p]),
-            }))
+            let (tx, rx) = mpsc::sync_channel(1);
+            builder.pick_file(move |fp| {
+                let _ = tx.send(fp);
+            });
+            let picked = rx.recv().ok().flatten();
+            Ok(picked.and_then(file_path_to_pathbuf).map(|p| vec![p]))
         }
     }
 
@@ -83,11 +89,12 @@ impl DialogProvider for TauriDialogProvider {
                 .collect();
             builder = builder.add_filter("Archivo", &clean);
         }
-        let picked = builder.blocking_save_file();
-        Ok(picked.and_then(|fp| match fp {
-            FilePath::Path(p) => Some(p),
-            FilePath::Url(u) => u.to_file_path().ok(),
-        }))
+        let (tx, rx) = mpsc::sync_channel(1);
+        builder.save_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+        let picked = rx.recv().ok().flatten();
+        Ok(picked.and_then(file_path_to_pathbuf))
     }
 }
 
@@ -130,9 +137,38 @@ fn capability_cancel(state: State<'_, HostState>, request_id: String) -> bool {
     state.broker.cancel_request(&request_id)
 }
 
+/// Serves verified Pyodide runtime, wheels, and `/inst/<ephemeral_prefix>/...` module files
+/// as raw bytes over Tauri IPC so Dedicated Web Workers work identically across WebKitGTK,
+/// WKWebView, and WebView2 without cross-scheme Worker fetch bugs.
 #[tauri::command]
-fn bootstrap_status(state: State<'_, HostState>) -> BootstrapStatus {
-    check_bootstrap_status(&state.broker.paths, &state.runtime_lock)
+async fn read_runtime_asset(
+    state: State<'_, HostState>,
+    path: String,
+) -> Result<tauri::ipc::Response, HostError> {
+    let broker = state.broker.clone();
+    let (bytes, _mime) = tokio::task::spawn_blocking(move || {
+        protocol::read_runtime_bytes(&broker.paths, &broker, &path)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al leer recurso del runtime."))?
+    .map_err(|(status, msg)| {
+        if status == http::StatusCode::FORBIDDEN {
+            HostError::permission_denied(msg)
+        } else {
+            HostError::not_found(msg)
+        }
+    })?;
+
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+async fn bootstrap_status(state: State<'_, HostState>) -> Result<BootstrapStatus, HostError> {
+    let paths = state.broker.paths.clone();
+    let lock = state.runtime_lock.clone();
+    tokio::task::spawn_blocking(move || check_bootstrap_status(&paths, &lock))
+        .await
+        .map_err(|_| HostError::backend("Error al verificar bootstrap."))
 }
 
 #[tauri::command]
@@ -172,45 +208,61 @@ fn bootstrap_cancel(state: State<'_, HostState>) -> bool {
 }
 
 #[tauri::command]
-fn list_modules(state: State<'_, HostState>) -> Result<Vec<InstalledModuleRecord>, HostError> {
-    let store = PermissionsStore::load(&state.broker.paths.permissions_path())?;
-    Ok(store.modules.into_values().collect())
+async fn list_modules(
+    state: State<'_, HostState>,
+) -> Result<Vec<InstalledModuleRecord>, HostError> {
+    let path = state.broker.paths.permissions_path();
+    tokio::task::spawn_blocking(move || {
+        let store = PermissionsStore::load(&path)?;
+        Ok(store.modules.into_values().collect())
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al listar módulos."))?
 }
 
 #[tauri::command]
-fn pick_and_inspect_zip(
+async fn pick_and_inspect_zip(
     app: AppHandle,
     state: State<'_, HostState>,
 ) -> Result<Option<(String, InstallInspection)>, HostError> {
-    let picked = app
-        .dialog()
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
         .file()
         .set_title("Elegí un paquete de aplicación (.zip)")
         .add_filter("Paquete paltaforma", &["zip"])
-        .blocking_pick_file();
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+
+    let picked = rx.await.ok().flatten();
     let Some(fp) = picked else {
         return Ok(None);
     };
-    let path = match fp {
-        FilePath::Path(p) => p,
-        FilePath::Url(u) => u
-            .to_file_path()
-            .map_err(|_| HostError::invalid_params("Ruta de paquete inválida."))?,
-    };
-    let inspection = inspect_local_zip(&state.broker.paths, &path, &state.runtime_lock)?;
-    Ok(Some((path.to_string_lossy().to_string(), inspection)))
+    let path = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de paquete inválida."))?;
+
+    let paths = state.broker.paths.clone();
+    let lock = state.runtime_lock.clone();
+    let path_str = path.to_string_lossy().to_string();
+    let inspection = tokio::task::spawn_blocking(move || inspect_local_zip(&paths, &path, &lock))
+        .await
+        .map_err(|_| HostError::backend("Error al inspeccionar .zip."))??;
+
+    Ok(Some((path_str, inspection)))
 }
 
 #[tauri::command]
-fn confirm_install_zip(
+async fn confirm_install_zip(
     state: State<'_, HostState>,
     zip_path: String,
 ) -> Result<InstalledModuleRecord, HostError> {
-    confirm_install_local_zip(
-        &state.broker.paths,
-        &PathBuf::from(zip_path),
-        &state.runtime_lock,
-    )
+    let paths = state.broker.paths.clone();
+    let lock = state.runtime_lock.clone();
+    tokio::task::spawn_blocking(move || {
+        confirm_install_local_zip(&paths, &PathBuf::from(zip_path), &lock)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al instalar .zip."))?
 }
 
 #[tauri::command]
@@ -224,13 +276,16 @@ fn unload_module(state: State<'_, HostState>, instance_token: String) {
 }
 
 #[tauri::command]
-fn uninstall_app(
+async fn uninstall_app(
     state: State<'_, HostState>,
     module_id: String,
     delete_data: bool,
 ) -> Result<(), HostError> {
     state.broker.revoke_module_handles(&module_id);
-    uninstall_module(&state.broker.paths, &module_id, delete_data)
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || uninstall_module(&paths, &module_id, delete_data))
+        .await
+        .map_err(|_| HostError::backend("Error al desinstalar aplicación."))?
 }
 
 #[tauri::command]
@@ -263,55 +318,63 @@ fn revoke_module_permissions(
 }
 
 #[tauri::command]
-fn create_backup_dialog(
+async fn create_backup_dialog(
     app: AppHandle,
     state: State<'_, HostState>,
     module_id: String,
 ) -> Result<Option<BackupMetadata>, HostError> {
     let stamp = chrono::Utc::now().format("%Y-%m-%d");
     let suggested = format!("{module_id}-default-{stamp}.appbackup");
-    let picked = app
-        .dialog()
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
         .file()
         .set_title("Guardar copia de seguridad (.appbackup)")
         .set_file_name(&suggested)
         .add_filter("Respaldo paltaforma", &["appbackup"])
-        .blocking_save_file();
+        .save_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+
+    let picked = rx.await.ok().flatten();
     let Some(fp) = picked else {
         return Ok(None);
     };
-    let path = match fp {
-        FilePath::Path(p) => p,
-        FilePath::Url(u) => u
-            .to_file_path()
-            .map_err(|_| HostError::invalid_params("Ruta de destino inválida."))?,
-    };
-    let meta = create_appbackup(&state.broker.paths, &module_id, &path)?;
+    let path = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de destino inválida."))?;
+
+    let paths = state.broker.paths.clone();
+    let meta = tokio::task::spawn_blocking(move || create_appbackup(&paths, &module_id, &path))
+        .await
+        .map_err(|_| HostError::backend("Error al crear respaldo."))??;
     Ok(Some(meta))
 }
 
 #[tauri::command]
-fn restore_backup_dialog(
+async fn restore_backup_dialog(
     app: AppHandle,
     state: State<'_, HostState>,
     module_id: String,
 ) -> Result<Option<BackupMetadata>, HostError> {
-    let picked = app
-        .dialog()
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
         .file()
         .set_title("Elegí una copia de seguridad (.appbackup)")
         .add_filter("Respaldo paltaforma", &["appbackup"])
-        .blocking_pick_file();
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+
+    let picked = rx.await.ok().flatten();
     let Some(fp) = picked else {
         return Ok(None);
     };
-    let path = match fp {
-        FilePath::Path(p) => p,
-        FilePath::Url(u) => u
-            .to_file_path()
-            .map_err(|_| HostError::invalid_params("Ruta de respaldo inválida."))?,
-    };
-    let meta = restore_appbackup(&state.broker.paths, &module_id, &path)?;
+    let path = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de respaldo inválida."))?;
+
+    let paths = state.broker.paths.clone();
+    let meta = tokio::task::spawn_blocking(move || restore_appbackup(&paths, &module_id, &path))
+        .await
+        .map_err(|_| HostError::backend("Error al restaurar respaldo."))??;
     Ok(Some(meta))
 }
 
@@ -368,6 +431,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             capability_call,
             capability_cancel,
+            read_runtime_asset,
             bootstrap_status,
             bootstrap_start,
             bootstrap_cancel,

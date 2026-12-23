@@ -215,7 +215,7 @@ pub fn validate_extension(ext: &str) -> HostResult<()> {
     Ok(())
 }
 
-fn extract_package_name(dep: &str) -> String {
+pub fn extract_package_name(dep: &str) -> String {
     let trimmed = dep.trim();
     let end = trimmed
         .find(['>', '<', '=', '!', '~', ';', '[', ' '])

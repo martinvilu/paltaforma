@@ -314,6 +314,7 @@ mod tests {
                 version: "1.0.0".into(),
                 entry: "main.py".into(),
                 icon: None,
+                dependencies: vec![],
                 installed_at: "2026-12-23T00:00:00Z".into(),
                 granted_scopes: GrantedScopes {
                     sqlite,

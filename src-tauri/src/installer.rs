@@ -307,6 +307,13 @@ pub fn confirm_install_local_zip(
     fs::create_dir_all(paths.profile_db_dir(&manifest.module.id, DEFAULT_PROFILE_ID))
         .map_err(|_| HostError::backend("No se pudo crear directorio del perfil default."))?;
 
+    let dependencies: Vec<String> = manifest
+        .runtime
+        .dependencies
+        .iter()
+        .map(|d| crate::manifest::extract_package_name(d))
+        .collect();
+
     let record = InstalledModuleRecord {
         module_id: manifest.module.id.clone(),
         name: manifest.module.name,
@@ -316,6 +323,7 @@ pub fn confirm_install_local_zip(
         version: manifest.module.version,
         entry: manifest.module.entry,
         icon: manifest.module.icon,
+        dependencies,
         installed_at: chrono::Utc::now().to_rfc3339(),
         granted_scopes: scopes,
     };

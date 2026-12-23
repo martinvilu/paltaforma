@@ -327,6 +327,8 @@ pub struct InstalledModuleRecord {
     pub version: String,
     pub entry: String,
     pub icon: Option<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
     pub installed_at: String,
     pub granted_scopes: GrantedScopes,
 }

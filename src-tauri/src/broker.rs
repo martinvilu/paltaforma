@@ -47,6 +47,7 @@ pub struct ActiveInstance {
     pub profile_id: String,
     pub version: String,
     pub entry: String,
+    pub dependencies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +58,7 @@ pub struct LaunchInfo {
     pub profile_id: String,
     pub version: String,
     pub entry: String,
+    pub dependencies: Vec<String>,
 }
 
 struct InFlightRequest {
@@ -123,6 +125,7 @@ impl CapabilityBroker {
                 profile_id: existing.profile_id,
                 version: existing.version,
                 entry: existing.entry,
+                dependencies: existing.dependencies,
             });
         }
 
@@ -136,6 +139,7 @@ impl CapabilityBroker {
             profile_id: DEFAULT_PROFILE_ID.to_string(),
             version: record.version.clone(),
             entry: record.entry.clone(),
+            dependencies: record.dependencies.clone(),
         };
 
         self.instances
@@ -154,6 +158,7 @@ impl CapabilityBroker {
             profile_id: inst.profile_id,
             version: inst.version,
             entry: inst.entry,
+            dependencies: inst.dependencies,
         })
     }
 
@@ -359,6 +364,7 @@ mod tests {
                 version: "1.0.0".into(),
                 entry: "main.py".into(),
                 icon: None,
+                dependencies: vec![],
                 installed_at: "2026-12-23T00:00:00Z".into(),
                 granted_scopes: GrantedScopes {
                     sqlite,
