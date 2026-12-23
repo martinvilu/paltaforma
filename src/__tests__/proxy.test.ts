@@ -162,4 +162,51 @@ describe("Worker IPC Proxy (TCB)", () => {
     await manager.closeModule("app.two");
     await manager.closeModule("app.three");
   });
+
+  it("fires onUnresponsive after missed heartbeat and auto-recovers via onResponsive on pong", async () => {
+    const workers: FakeWorker[] = [];
+    const onUnresponsive = vi.fn();
+    const onResponsive = vi.fn();
+
+    const bridge: HostBridge = {
+      invokeCapability: vi.fn(async (r) => ({ request_id: r.request_id, ok: true, data: {} })),
+      readRuntimeAsset: vi.fn(async () => new ArrayBuffer(0)),
+      cancelRequest: vi.fn(async () => true),
+      launchModule: vi.fn(async (moduleId) => ({
+        instance_token: `tok_${moduleId}`,
+        ephemeral_prefix: `p_${moduleId}`,
+        module_id: moduleId,
+        profile_id: "default",
+        version: "1.0.0",
+        entry: "main.py",
+        dependencies: [],
+      })),
+      unloadModule: vi.fn(async () => {}),
+    };
+
+    const manager = createWorkerProxyManager({
+      bridge,
+      createWorker: () => {
+        const w = new FakeWorker();
+        workers.push(w);
+        return w;
+      },
+      runtimeBaseUrl: "paltaforma-rt://localhost",
+      heartbeatIntervalMs: 15,
+      heartbeatTimeoutMs: 25,
+      onUnresponsive,
+      onResponsive,
+    });
+
+    await manager.openModule("app.hb");
+    await new Promise((r) => setTimeout(r, 60));
+    expect(onUnresponsive).toHaveBeenCalledWith("app.hb");
+    expect(onResponsive).not.toHaveBeenCalled();
+
+    // Worker responds with pong -> auto-dismisses unresponsive state
+    workers[0].emit("message", { data: { type: "pong" } });
+    expect(onResponsive).toHaveBeenCalledWith("app.hb");
+
+    await manager.closeModule("app.hb");
+  });
 });

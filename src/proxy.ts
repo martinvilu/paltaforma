@@ -56,6 +56,7 @@ export interface WorkerProxyOptions {
   createWorker: () => WorkerLike;
   runtimeBaseUrl: string;
   onUnresponsive?: (moduleId: string) => void;
+  onResponsive?: (moduleId: string) => void;
   onWorkerCrash?: (moduleId: string, reason: string) => void;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
@@ -68,6 +69,7 @@ interface ManagedWorker {
   worker: WorkerLike;
   lastUsedAt: number;
   lastPongAt: number;
+  unresponsive: boolean;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
   pendingRpc: Map<string, { resolve: (val: any) => void; reject: (err: Error) => void }>;
   activeCapabilityIds: Set<string>;
@@ -149,6 +151,7 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       worker,
       lastUsedAt: Date.now(),
       lastPongAt: Date.now(),
+      unresponsive: false,
       heartbeatTimer: null,
       pendingRpc: new Map(),
       activeCapabilityIds: new Set(),
@@ -158,12 +161,22 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     managedByModule.set(moduleId, entry);
     foregroundModuleId = moduleId;
 
+    const markAlive = () => {
+      entry.lastPongAt = Date.now();
+      if (entry.unresponsive) {
+        entry.unresponsive = false;
+        options.onResponsive?.(moduleId);
+      }
+    };
+
     worker.addEventListener("message", (event: { data: any }) => {
       const msg = event.data;
       if (!msg || typeof msg !== "object") return;
 
+      // Any message from the Worker proves its event loop is alive
+      markAlive();
+
       if (msg.type === "pong") {
-        entry.lastPongAt = Date.now();
         return;
       }
 
@@ -259,20 +272,23 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       options.onWorkerCrash?.(moduleId, reason);
     });
 
-    // Heartbeat timer (5 s ping, 15 s unresponsive threshold per SPEC.md §9.1)
-    entry.heartbeatTimer = setInterval(() => {
-      if (Date.now() - entry.lastPongAt > heartbeatTimeout) {
-        options.onUnresponsive?.(moduleId);
-      }
-      worker.postMessage({ type: "ping" });
-    }, heartbeatInterval);
-
     await callWorkerRpc(entry, "boot", {
       runtimeBaseUrl: options.runtimeBaseUrl,
       ephemeralPrefix: launch.ephemeral_prefix,
       entryFile: launch.entry,
       dependencies: launch.dependencies ?? [],
     });
+
+    // Start heartbeat only AFTER Pyodide boot completes so initial WASM/wheel loading
+    // does not trigger false unresponsive alerts (SPEC.md §9.1).
+    entry.lastPongAt = Date.now();
+    entry.heartbeatTimer = setInterval(() => {
+      if (Date.now() - entry.lastPongAt > heartbeatTimeout && !entry.unresponsive) {
+        entry.unresponsive = true;
+        options.onUnresponsive?.(moduleId);
+      }
+      worker.postMessage({ type: "ping" });
+    }, heartbeatInterval);
   }
 
   async function getUiSchema(moduleId: string): Promise<any> {
@@ -364,7 +380,10 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
 
   function resetHeartbeat(moduleId: string): void {
     const entry = managedByModule.get(moduleId);
-    if (entry) entry.lastPongAt = Date.now();
+    if (entry) {
+      entry.lastPongAt = Date.now();
+      entry.unresponsive = false;
+    }
   }
 
   function getActiveModuleIds(): string[] {
