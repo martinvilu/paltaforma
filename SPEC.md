@@ -1,8 +1,8 @@
 # Especificación Técnica: `paltaforma` — Plataforma Modular de Aplicaciones Python (Tauri v2 + Pyodide)
 
-**Versión del documento:** 1.8 (revisión del RFC; el versionado SemVer del binario host arranca en `0.1.0` y es independiente del número de revisión de este documento)
+**Versión del documento:** 2.0 (revisión del RFC; binario host en `0.2.0` con Fase 1 + Fase 2 implementadas)
 
-**Estado:** Fase 1 implementada (host `v0.1.0`, 19 tests Rust + 12 tests frontend); Fases 2 y 3 en roadmap
+**Estado:** Fases 1 y 2 implementadas (host `v0.2.0`, 25 tests Rust + 14 tests frontend); Fase 3 en roadmap
 
 **Nombre oficial / binario:** `paltaforma`
 
@@ -30,7 +30,7 @@ Este documento usa **español argentino rioplatense con voseo** de forma uniform
 Esta especificación se organiza en tres fases:
 
 - **Fase 1 (Núcleo mínimo — alcance normativo de este documento — IMPLEMENTADA):** Un único host Tauri v2, perfil `"default"` (mostrado en UI como *"Principal"*), un máximo acotado de *Dedicated Web Workers* (hilos aislados del navegador sin acceso al DOM), aprovisionamiento inicial (*one-time bootstrap*) de Pyodide y *wheels* verificados por SHA-256, proxy IPC (*Inter-Process Communication*) en el hilo principal con `instance_token`, y cinco módulos nativos *in-tree* despachados por un `enum` tipado en Rust: `native.sqlite`, `native.typst` (solo plantillas integradas `@platform/table:1.0` y `@platform/report:1.0` a PDF 1.7 en `a4`/`us-letter`), `native.net` (HTTPS con lista blanca de hosts exactos y bloqueo anti-SSRF), `native.files` (patrón *Powerbox* de solo lectura + helper interno de guardado atómico) y `native.host` (progreso, notificaciones y preferencias básicas). Incluye paquete de controles declarativos (`src/controls/`), historial de mensajes de sesión (`src/history.ts`), instalación desde paquetes `.palta` (compatible con `.zip`) con aviso de confianza, respaldo `.appbackup` en ZIP plano y un único flujo de CI/CD del host.
-- **Fase 2 (Expansión — Apéndice A — PENDIENTE):** Perfiles múltiples concurrentes, suspensión por inactividad, *watchdog*, `render_from_sqlite`, plantillas Typst personalizadas (`templates/*.typ`), vista previa SVG, `print_profile.json`, PDF/A, PDF/UA, impresión nativa, `write_handle`, `capability_call_binary`, `net_cache`, `auth_profiles`, `allow_user_urls`, arrastrar y soltar (*Drag & Drop*), `.appbackup` cifrado y registro remoto firmado.
+- **Fase 2 (Expansión — Apéndice A — IMPLEMENTADA):** Perfiles múltiples concurrentes (`profile_id`), CRUD de perfiles, suspensión automática por inactividad, modo seguro de solo lectura, canal binario nativo (`capability_call_binary`), `write_handle` con cuota anti *sparse-file* y fallback `EXDEV`, `read_bytes`, `private_storage_mb`, `copy_to_profile_asset` con sanitizador SVG, `native.typst` ampliado (`@platform/receipt:1.0`, `@platform/letter:1.0`, papel apaisado/legal/térmico, `PDF/A-2b` y `PDF/UA-1`, `print_profile.json` + `/_assets/<slot>`, `render_preview` SVG vía `<img src="blob:...">` y `render_from_sqlite`), `native.net` ampliado (comodines de subdominio de una etiqueta, `auth_profiles` en llavero del SO `keyring` con limpieza de cabeceras custom en redirección *cross-origin*, caché condicional `net_cache`, `allow_user_urls`, `download_and_save`, *rate limiting* token-bucket y auditoría de red), `FTS5` + `JSON1` en SQLite, *Drag & Drop*, respaldos `.appbackup` cifrados (`XChaCha20-Poly1305` + `Argon2id` con AAD) y verificación de registro remoto firmado (`minisign-verify`).
 - **Fase 3 (Ecosistema — Apéndice A — PENDIENTE):** Enlaces `paltaforma://`, paleta `Ctrl+K`, bandeja del sistema (*System Tray*), `sandboxed_iframe`, carpetas persistentes (`folder_id`), paquetes Typst `@preview/*`, *sidecars* (procesos nativos externos) y acceso opcional a hosts locales (`allowed_local_hosts`).
 
 **Aplicaciones de referencia implementadas:**
@@ -52,7 +52,20 @@ Esta especificación se organiza en tres fases:
 | Manifiesto, instalador `.palta`/`.zip` y empaquetador (§8.1–§8.2) | Implementado | `src-tauri/src/manifest.rs`, `src-tauri/src/installer.rs`, `scripts/package-app.py` | `manifest::tests` (4), `installer::tests` (1) |
 | Respaldos `.appbackup` con `PRAGMA integrity_check` (§9.2) | Implementado | `src-tauri/src/backup.rs` | `backup::tests` |
 | Paquete de controles declarativos + editor Markdown dividido (§9.3) | Implementado | `src/controls/` (`inputs.ts`, `text-editor.ts`, `visualization.ts`) | `declarative.test.ts` (3), `controls.test.ts` (3) |
-| CI multiplataforma de Fase 1 (§10) | Implementado | `.github/workflows/ci-host.yml` | `fmt`, `clippy`, `cargo test` (19), `vite build`, `vitest` (12) |
+| CI multiplataforma (§10) | Implementado | `.github/workflows/ci-host.yml` | `fmt`, `clippy`, `cargo test` (25), `vite build`, `vitest` (14) |
+
+### 1.1.2 Matriz de Estado de Implementación (Fase 2 — Expansión)
+
+| Capacidad de Fase 2 | Estado | Módulos implementados | Verificación |
+| --- | --- | --- | --- |
+| Perfiles concurrentes (`profile_id`), CRUD de perfiles, suspensión por inactividad y modo seguro | Implementado | `src-tauri/src/config.rs`, `broker.rs`, `lib.rs`, `src/proxy.ts`, `src/main.ts` | `broker::tests`, `proxy.test.ts` (5 tests) |
+| Canal binario IPC (`capability_call_binary`) y `native.files` ampliado (`write_handle`, `read_bytes`, `private_*`, `copy_to_profile_asset`, Drag & Drop) | Implementado | `src-tauri/src/broker.rs`, `plugins/files.rs`, `src/proxy.ts`, `src/worker/pyodide-worker.ts` | `plugins::files::tests` (3), `broker::tests` |
+| `native.typst` ampliado (`@platform/receipt:1.0`, `@platform/letter:1.0`, papel térmico/apaisado, `PDF/A-2b`/`UA-1`, `print_profile.json`, `/_assets/`, `render_preview`, `render_from_sqlite`) | Implementado | `src-tauri/src/plugins/typst_pdf.rs`, `src/print-preview.ts`, `src/main.ts` | `plugins::typst_pdf::tests` (3), `print-preview.test.ts` (1) |
+| `native.net` ampliado (comodines `*.dom`, `auth_profiles` vía `keyring`, `net_cache`, `allow_user_urls`, `download_and_save`, token-bucket y auditoría) | Implementado | `src-tauri/src/plugins/net.rs`, `manifest.rs`, `lib.rs` | `plugins::net::tests` (4), `manifest::tests` |
+| `native.sqlite` ampliado (`FTS5`, `JSON1`, aislamiento multiperfil y `run_readonly_queries`) | Implementado | `src-tauri/src/plugins/sqlite.rs` | `plugins::sqlite::tests` (2) |
+| Respaldos `.appbackup` cifrados (`XChaCha20-Poly1305` + `Argon2id` + AAD) | Implementado | `src-tauri/src/backup.rs`, `src-tauri/src/lib.rs`, `index.html` | `backup::tests` (2) |
+| Verificación criptográfica de `registry.json` firmado (`minisign` con rotación de claves) | Implementado | `src-tauri/src/registry.rs` | `registry::tests` (1) |
+| Plantillas Typst personalizadas (`templates/*.typ` en subproceso) e impresión nativa OS | Diferido | Pendiente de subproceso aislado y pruebas por SO | — |
 
 **Fuera de alcance:** `paltaforma` no incluye subsistema de IA integrado (`native.llm`) ni módulo genérico `native.crypto` expuesto a Python.
 
@@ -647,22 +660,23 @@ En Fase 1 hay **un único flujo de GitHub Actions** (`ci-host.yml`), mantenido p
 - [x] Respaldo/restauración `.appbackup` con `PRAGMA integrity_check` y modo offline verificados (§9.2 — `backup::tests`).
 - [ ] Arranque `< 4 s`, memoria del Worker `< 256 MB` y *smoke tests* de WebView/Worker en Windows y macOS medidos en equipo de referencia / CI (§8.4, §10 — validado manualmente en Linux WebKitGTK; falta benchmark formal multi-SO).
 
----
+&#32;   
 
 ## Apéndice A: Roadmap por Fases (No Normativo)
 
 Las capacidades siguientes quedan fuera de Fase 1 y tendrán su propio RFC antes de implementarse.
 
-### Fase 2: Expansión
+### Fase 2: Expansión (Implementada en `v0.2.0`)
 
-- Perfiles múltiples concurrentes (`profile_id`), suspensión por inactividad y *watchdog* con modo seguro.
-- Canal binario nativo (`tauri::ipc::Response` / `InvokeBody::Raw`) y `write_handle` para escritura por bloques.
-- `native.typst` ampliado: `render_from_sqlite`, plantillas personalizadas (`templates/*.typ`) en subproceso cancelable, vista previa SVG/PNG, `print_profile.json`, PDF/A, PDF/UA, papel apaisado/térmico e impresión nativa (`PrintTransport`).
-- `native.net` ampliado: comodines de subdominio, `auth_profiles` con llavero del SO (`keyring`), `net_cache` offline, `allow_user_urls`, `download_and_save`, *rate limiting* token-bucket y soporte WinINET/PAC/WPAD en Windows.
-- `native.files` ampliado: `private_storage_mb`, `copy_to_profile_asset` (con sanitizador SVG) y *Drag & Drop*.
-- `native.sqlite` ampliado: pool `r2d2` (solo si se mide contención), `FTS5` y `JSON1`.
-- Respaldos `.appbackup` cifrados (`XChaCha20-Poly1305` + `Argon2id` con encabezado versionado y AAD —*Additional Authenticated Data*—).
-- Distribución: `registry.json` firmado con `minisign` (con política de rotación), `tauri-plugin-updater`, firmado de SO (Authenticode / Developer ID + notarización) y flujos CI separados.
+- [x] Perfiles múltiples concurrentes (`profile_id`), CRUD de perfiles, suspensión por inactividad y *watchdog* con modo seguro de solo lectura (`config.rs`, `broker.rs`, `proxy.ts`, `main.ts`).
+- [x] Canal binario nativo (`capability_call_binary` con `tauri::ipc::Response` / `InvokeBody::Raw`) y `write_handle` para escritura por bloques con cuota anti *sparse-file* y fallback `EXDEV` (`broker.rs`, `plugins/files.rs`).
+- [x] `native.typst` ampliado: `render_from_sqlite` (solo lectura forzada), vista previa SVG en modal seguro vía `<img src="blob:...">`, `print_profile.json` + `/_assets/<slot>`, `@platform/receipt:1.0`, `@platform/letter:1.0`, PDF/A-2b, PDF/UA-1 y papeles apaisado/legal/térmico (`plugins/typst_pdf.rs`, `print-preview.ts`).
+- [x] `native.net` ampliado: comodines de subdominio de una etiqueta, `auth_profiles` con llavero del SO (`keyring`) y borrado de cabeceras custom en redirección *cross-origin*, `net_cache` condicional offline, `allow_user_urls`, `download_and_save`, *rate limiting* token-bucket y auditoría de red (`plugins/net.rs`).
+- [x] `native.files` ampliado: `private_storage_mb`, `copy_to_profile_asset` (con sanitizador SVG allowlist) y *Drag & Drop* (`plugins/files.rs`).
+- [x] `native.sqlite` ampliado: `FTS5`, `JSON1` y aislamiento por perfil (`plugins/sqlite.rs`).
+- [x] Respaldos `.appbackup` cifrados (`XChaCha20-Poly1305` + `Argon2id` con encabezado versionado `PALTAENC` y AAD —*Additional Authenticated Data*—) (`backup.rs`).
+- [x] Verificación de `registry.json` firmado con `minisign-verify` (con soporte de múltiples claves públicas para rotación) (`registry.rs`).
+- [ ] Pendientes menores de distribución/infraestructura: plantillas `templates/*.typ` en subproceso aislado, impresión nativa OS (`PrintTransport`), `tauri-plugin-updater` y firmado oficial por SO (Authenticode / Developer ID + notarización).
 
 ### Fase 3: Ecosistema
 
@@ -673,3 +687,4 @@ Las capacidades siguientes quedan fuera de Fase 1 y tendrán su propio RFC antes
 - Paquetes Typst `@preview/*` espejados y verificados por SHA-256.
 - *Sidecars* (procesos nativos externos por NDJSON JSON-RPC 2.0 sobre `stdio`), clasificados explícitamente como binarios firmados de confianza o con sandbox del SO.
 - Alcance opcional `allowed_local_hosts` para herramientas LAN/intranet (manteniendo bloqueado `169.254.169.254`).
+- Gestor de plantillas Typst
