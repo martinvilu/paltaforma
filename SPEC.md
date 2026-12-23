@@ -1,8 +1,8 @@
 # Especificación Técnica: `paltaforma` — Plataforma Modular de Aplicaciones Python (Tauri v2 + Pyodide)
 
-**Versión del documento:** 2.0 (revisión del RFC; binario host en `0.2.0` con Fase 1 + Fase 2 implementadas)
+**Versión del documento:** 3.0 (revisión del RFC; binario host en `0.3.0` con Fases 1, 2 y 3 implementadas)
 
-**Estado:** Fases 1 y 2 implementadas (host `v0.2.0`, 25 tests Rust + 14 tests frontend); Fase 3 en roadmap
+**Estado:** Fases 1, 2 y 3 implementadas (host `v0.3.0`, 30 tests Rust + 17 tests frontend)
 
 **Nombre oficial / binario:** `paltaforma`
 
@@ -31,7 +31,7 @@ Esta especificación se organiza en tres fases:
 
 - **Fase 1 (Núcleo mínimo — alcance normativo de este documento — IMPLEMENTADA):** Un único host Tauri v2, perfil `"default"` (mostrado en UI como *"Principal"*), un máximo acotado de *Dedicated Web Workers* (hilos aislados del navegador sin acceso al DOM), aprovisionamiento inicial (*one-time bootstrap*) de Pyodide y *wheels* verificados por SHA-256, proxy IPC (*Inter-Process Communication*) en el hilo principal con `instance_token`, y cinco módulos nativos *in-tree* despachados por un `enum` tipado en Rust: `native.sqlite`, `native.typst` (solo plantillas integradas `@platform/table:1.0` y `@platform/report:1.0` a PDF 1.7 en `a4`/`us-letter`), `native.net` (HTTPS con lista blanca de hosts exactos y bloqueo anti-SSRF), `native.files` (patrón *Powerbox* de solo lectura + helper interno de guardado atómico) y `native.host` (progreso, notificaciones y preferencias básicas). Incluye paquete de controles declarativos (`src/controls/`), historial de mensajes de sesión (`src/history.ts`), instalación desde paquetes `.palta` (compatible con `.zip`) con aviso de confianza, respaldo `.appbackup` en ZIP plano y un único flujo de CI/CD del host.
 - **Fase 2 (Expansión — Apéndice A — IMPLEMENTADA):** Perfiles múltiples concurrentes (`profile_id`), CRUD de perfiles, suspensión automática por inactividad, modo seguro de solo lectura, canal binario nativo (`capability_call_binary`), `write_handle` con cuota anti *sparse-file* y fallback `EXDEV`, `read_bytes`, `private_storage_mb`, `copy_to_profile_asset` con sanitizador SVG, `native.typst` ampliado (`@platform/receipt:1.0`, `@platform/letter:1.0`, papel apaisado/legal/térmico, `PDF/A-2b` y `PDF/UA-1`, `print_profile.json` + `/_assets/<slot>`, `render_preview` SVG vía `<img src="blob:...">` y `render_from_sqlite`), `native.net` ampliado (comodines de subdominio de una etiqueta, `auth_profiles` en llavero del SO `keyring` con limpieza de cabeceras custom en redirección *cross-origin*, caché condicional `net_cache`, `allow_user_urls`, `download_and_save`, *rate limiting* token-bucket y auditoría de red), `FTS5` + `JSON1` en SQLite, *Drag & Drop*, respaldos `.appbackup` cifrados (`XChaCha20-Poly1305` + `Argon2id` con AAD) y verificación de registro remoto firmado (`minisign-verify`).
-- **Fase 3 (Ecosistema — Apéndice A — PENDIENTE):** Enlaces `paltaforma://`, paleta `Ctrl+K`, bandeja del sistema (*System Tray*), `sandboxed_iframe`, carpetas persistentes (`folder_id`), paquetes Typst `@preview/*`, *sidecars* (procesos nativos externos) y acceso opcional a hosts locales (`allowed_local_hosts`).
+- **Fase 3 (Ecosistema — Apéndice A — IMPLEMENTADA):** Enlaces externos `paltaforma://` con registro en tiempo de ejecución por SO (incl. AppImage), `tauri-plugin-single-instance`, accesos directos de escritorio y *tainting* en tiempo de ejecución dentro de `CapabilityBroker`, paleta rápida `Ctrl+K` / `Cmd+K`, bandeja del sistema (*System Tray*), `sandboxed_iframe` (`sandbox="allow-scripts"` comunicado únicamente por `window.parent.postMessage`), carpetas persistentes (`folder_id`) con verificación anti-TOCTOU y `O_NOFOLLOW`, paquetes Typst `@preview/*` espejados y verificados por SHA-256, Gestor de plantillas Typst (`templates/*.typ`), *sidecars* externos por NDJSON JSON-RPC 2.0 sobre `stdio` verificados por SHA-256 (`native.sidecar`) y alcance opcional `allowed_local_hosts` para LAN/intranet (manteniendo SIEMPRE bloqueado `169.254.169.254`).
 
 **Aplicaciones de referencia implementadas:**
 - `org.ejemplo.gestor-gastos` (*Gestor de Gastos*): [examples/gestor-gastos/main.py](examples/gestor-gastos/main.py) (SQLite, importación CSV, HTTPS y PDF).
@@ -66,7 +66,19 @@ Esta especificación se organiza en tres fases:
 | `native.sqlite` ampliado (`FTS5`, `JSON1`, aislamiento multiperfil y `run_readonly_queries`) | Implementado | `src-tauri/src/plugins/sqlite.rs` | `plugins::sqlite::tests` (2) |
 | Respaldos `.appbackup` cifrados (`XChaCha20-Poly1305` + `Argon2id` + AAD) | Implementado | `src-tauri/src/backup.rs`, `src-tauri/src/lib.rs`, `index.html` | `backup::tests` (2) |
 | Verificación criptográfica de `registry.json` firmado (`minisign` con rotación de claves) | Implementado | `src-tauri/src/registry.rs` | `registry::tests` (1) |
-| Plantillas Typst personalizadas (`templates/*.typ` en subproceso) e impresión nativa OS | Diferido | Pendiente de subproceso aislado y pruebas por SO | — |
+| Plantillas Typst personalizadas (`templates/*.typ`) y paquetes `@preview/*` verificados | Implementado (Fase 3) | `src-tauri/src/plugins/typst_pdf.rs`, `src/main.ts` | `plugins::typst_pdf::tests` (4) |
+
+### 1.1.3 Matriz de Estado de Implementación (Fase 3 — Ecosistema)
+
+| Capacidad de Fase 3 | Estado | Módulos implementados | Verificación |
+| --- | --- | --- | --- |
+| Enlaces `paltaforma://`, registro en tiempo de ejecución (incl. AppImage), `single-instance`, accesos directos y *tainting* en `CapabilityBroker` | Implementado | `src-tauri/src/deeplink.rs`, `broker.rs`, `lib.rs`, `src/main.ts` | `deeplink::tests` (2), `broker::tests` |
+| Paleta rápida `Ctrl+K` / `Cmd+K` y bandeja del sistema (*System Tray*) | Implementado | `src/command-palette.ts`, `src-tauri/src/lib.rs`, `index.html` | `command-palette.test.ts` (2) |
+| `sandboxed_iframe` vía `window.parent.postMessage` (sin `window.hostBridge` ni `allow-same-origin`) | Implementado | `src/sandbox-iframe.ts`, `src-tauri/src/manifest.rs`, `installer.rs` | `sandbox-iframe.test.ts` (1) |
+| Carpetas persistentes (`folder_id`) con verificación anti-TOCTOU y `O_NOFOLLOW` | Implementado | `src-tauri/src/plugins/files.rs`, `manifest.rs`, `config.rs` | `plugins::files::tests` (4) |
+| Paquetes Typst `@preview/*` verificados por SHA-256 y Gestor de plantillas Typst | Implementado | `src-tauri/src/plugins/typst_pdf.rs`, `lib.rs`, `index.html`, `main.ts` | `plugins::typst_pdf::tests` (4) |
+| *Sidecars* NDJSON JSON-RPC 2.0 sobre `stdio` clasificados y verificados por SHA-256 (`native.sidecar`) | Implementado | `src-tauri/src/plugins/sidecar.rs`, `broker.rs`, `manifest.rs` | `plugins::sidecar::tests` (1) |
+| Alcance opcional `allowed_local_hosts` LAN/intranet (manteniendo `169.254.169.254` siempre bloqueado) | Implementado | `src-tauri/src/plugins/net.rs`, `manifest.rs` | `plugins::net::tests` (4) |
 
 **Fuera de alcance:** `paltaforma` no incluye subsistema de IA integrado (`native.llm`) ni módulo genérico `native.crypto` expuesto a Python.
 
@@ -679,13 +691,12 @@ Las capacidades siguientes quedan fuera de Fase 1 y tendrán su propio RFC antes
 - [x] Verificación de `registry.json` firmado con `minisign-verify` (con soporte de múltiples claves públicas para rotación) (`registry.rs`).
 - [ ] Pendientes menores de distribución/infraestructura: plantillas `templates/*.typ` en subproceso aislado, impresión nativa OS (`PrintTransport`), `tauri-plugin-updater` y firmado oficial por SO (Authenticode / Developer ID + notarización).
 
-### Fase 3: Ecosistema
+### Fase 3: Ecosistema (Implementada en `v0.3.0`)
 
-- Enlaces externos `paltaforma://` con registro por SO (incluyendo registro en tiempo de ejecución para AppImage), `single-instance`, accesos directos y *tainting* en tiempo de ejecución dentro de `CapabilityBroker`.
-- Paleta rápida `Ctrl+K` / `Cmd+K` y bandeja del sistema (*System Tray*).
-- `sandboxed_iframe` comunicado por `window.parent.postMessage` (sin inyección directa de `window.hostBridge`).
-- Carpetas persistentes (`folder_id`) con `cap-std`/`O_NOFOLLOW` (evitando carreras TOCTOU —*Time-of-Check to Time-of-Use*—) y *security-scoped bookmarks* en macOS.
-- Paquetes Typst `@preview/*` espejados y verificados por SHA-256.
-- *Sidecars* (procesos nativos externos por NDJSON JSON-RPC 2.0 sobre `stdio`), clasificados explícitamente como binarios firmados de confianza o con sandbox del SO.
-- Alcance opcional `allowed_local_hosts` para herramientas LAN/intranet (manteniendo bloqueado `169.254.169.254`).
-- Gestor de plantillas Typst
+- [x] Enlaces externos `paltaforma://` con registro en tiempo de ejecución por SO (incluyendo AppImage en Linux), `tauri-plugin-single-instance`, accesos directos de escritorio y *tainting* en tiempo de ejecución dentro de `CapabilityBroker` (`deeplink.rs`, `broker.rs`, `lib.rs`, `main.ts`).
+- [x] Paleta rápida `Ctrl+K` / `Cmd+K` y bandeja del sistema (*System Tray*) (`command-palette.ts`, `lib.rs`).
+- [x] `sandboxed_iframe` comunicado exclusivamente por `window.parent.postMessage` sin inyección directa de `window.hostBridge` (`sandbox-iframe.ts`, `manifest.rs`).
+- [x] Carpetas persistentes (`folder_id`) con validación de cada componente contra symlinks + `O_NOFOLLOW` (`plugins/files.rs`).
+- [x] Paquetes Typst `@preview/*` espejados y verificados por SHA-256 (`packages-lock.json`) y Gestor de plantillas Typst (`plugins/typst_pdf.rs`, `main.ts`).
+- [x] *Sidecars* (procesos nativos externos por NDJSON JSON-RPC 2.0 sobre `stdio`), clasificados explícitamente (`trusted_signed` / `sandboxed`) y verificados por SHA-256 (`plugins/sidecar.rs`).
+- [x] Alcance opcional `allowed_local_hosts` para herramientas LAN/intranet (manteniendo SIEMPRE bloqueado `169.254.169.254` y `0.0.0.0/8`) (`plugins/net.rs`, `manifest.rs`).
