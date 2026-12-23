@@ -2,8 +2,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { createSafeSvgPreviewHost } from "../print-preview";
 
-describe("Safe Print Preview Host (SPEC.md §5.1)", () => {
-  it("renders Typst SVGs strictly as <img src='blob:...'> with zero inline <svg> and revokes URLs", () => {
+describe("Safe Print Preview Host (SPEC.md §5.1 + QoL #51 Zoom & #52 Thumbnails)", () => {
+  it("renders Typst SVGs strictly as <img src='blob:...'> with zoom, thumbnails, zero inline <svg>, and URL revocation", () => {
     const container = document.createElement("div");
     let seq = 0;
     const created: string[] = [];
@@ -34,11 +34,20 @@ describe("Safe Print Preview Host (SPEC.md §5.1)", () => {
     expect(container.querySelectorAll("svg")).toHaveLength(0);
     expect(container.querySelectorAll("script")).toHaveLength(0);
 
-    const imgs = container.querySelectorAll("img");
-    expect(imgs).toHaveLength(2);
-    expect(imgs[0].src).toBe("blob:paltaforma/page-1");
-    expect(imgs[1].src).toBe("blob:paltaforma/page-2");
+    // #52 Multi-page thumbnails reuse the same 2 blob URLs
+    const pageImgs = container.querySelectorAll<HTMLImageElement>(".preview-page-img");
+    const thumbImgs = container.querySelectorAll<HTMLImageElement>(".preview-thumb-img");
+    expect(pageImgs).toHaveLength(2);
+    expect(thumbImgs).toHaveLength(2);
+    expect(pageImgs[0].src).toBe("blob:paltaforma/page-1");
+    expect(thumbImgs[0].src).toBe("blob:paltaforma/page-1");
     expect(created).toEqual(["blob:paltaforma/page-1", "blob:paltaforma/page-2"]);
+
+    // #51 Zoom adjusts page image width
+    host.setZoom("150");
+    expect(pageImgs[0].style.width).toBe("150%");
+    host.setZoom("fit");
+    expect(pageImgs[0].style.maxWidth).toBe("100%");
 
     // Clearing revokes all Object URLs
     host.clear();

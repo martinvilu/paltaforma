@@ -1,10 +1,10 @@
 /**
- * Safe Print Preview renderer (SPEC.md §5.1).
+ * Safe Print Preview renderer (SPEC.md §5.1 + QoL #51 Zoom & #52 Page Thumbnails).
  *
  * Security invariant:
  * Typst-generated SVGs are NEVER injected inline into the shell DOM (preventing SVG XSS/SMIL/script vectors).
- * Every page is rendered strictly as `<img src="blob:...">` using `image/svg+xml;charset=utf-8` Blob URLs,
- * and every Object URL is revoked on re-render or cleanup.
+ * Every page and every thumbnail is rendered strictly as `<img src="blob:...">` using
+ * `image/svg+xml;charset=utf-8` Blob URLs, and every Object URL is revoked on re-render or cleanup.
  */
 
 export interface PreviewPage {
@@ -12,8 +12,11 @@ export interface PreviewPage {
   svg: string;
 }
 
+export type PreviewZoom = "fit" | "75" | "100" | "150";
+
 export interface PreviewRendererHandle {
   renderPages(pages: PreviewPage[], totalCount: number): void;
+  setZoom(zoom: PreviewZoom): void;
   clear(): void;
 }
 
@@ -23,12 +26,32 @@ export function createSafeSvgPreviewHost(
   urlApi: Pick<typeof URL, "createObjectURL" | "revokeObjectURL"> = URL
 ): PreviewRendererHandle {
   let activeUrls: string[] = [];
+  let currentZoom: PreviewZoom = "fit";
 
   function revokeAll() {
     for (const u of activeUrls) {
       urlApi.revokeObjectURL(u);
     }
     activeUrls = [];
+  }
+
+  function applyZoomToImages() {
+    const imgs = container.querySelectorAll<HTMLImageElement>(".preview-page-img");
+    for (const img of imgs) {
+      img.dataset.zoom = currentZoom;
+      if (currentZoom === "fit") {
+        img.style.width = "";
+        img.style.maxWidth = "100%";
+      } else {
+        img.style.maxWidth = "none";
+        img.style.width = `${currentZoom}%`;
+      }
+    }
+  }
+
+  function setZoom(zoom: PreviewZoom) {
+    currentZoom = zoom;
+    applyZoomToImages();
   }
 
   function clear() {
@@ -46,13 +69,24 @@ export function createSafeSvgPreviewHost(
       return;
     }
 
-    for (const item of pages) {
-      const figure = doc.createElement("figure");
-      figure.className = "preview-page-card";
+    const layout = doc.createElement("div");
+    layout.className = pages.length > 1 ? "preview-layout has-thumbs" : "preview-layout";
 
+    const thumbsNav = doc.createElement("nav");
+    thumbsNav.className = "preview-thumbs";
+    thumbsNav.setAttribute("aria-label", "Miniaturas de páginas");
+
+    const pagesCol = doc.createElement("div");
+    pagesCol.className = "preview-pages-col";
+
+    for (const item of pages) {
       const blob = new Blob([item.svg], { type: "image/svg+xml;charset=utf-8" });
       const blobUrl = urlApi.createObjectURL(blob);
       activeUrls.push(blobUrl);
+
+      const figure = doc.createElement("figure");
+      figure.className = "preview-page-card";
+      figure.dataset.page = String(item.page);
 
       const img = doc.createElement("img");
       img.className = "preview-page-img";
@@ -64,9 +98,40 @@ export function createSafeSvgPreviewHost(
       cap.textContent = `Página ${item.page} de ${totalCount}`;
 
       figure.append(img, cap);
-      container.appendChild(figure);
+      pagesCol.appendChild(figure);
+
+      // #52 Side thumbnail reusing the exact same blob URL (zero inline SVG)
+      if (pages.length > 1) {
+        const thumbBtn = doc.createElement("button");
+        thumbBtn.type = "button";
+        thumbBtn.className = "preview-thumb-btn";
+        thumbBtn.setAttribute("aria-label", `Ir a página ${item.page}`);
+
+        const thumbImg = doc.createElement("img");
+        thumbImg.className = "preview-thumb-img";
+        thumbImg.src = blobUrl;
+        thumbImg.alt = "";
+
+        const thumbNum = doc.createElement("span");
+        thumbNum.className = "muted";
+        thumbNum.textContent = String(item.page);
+
+        thumbBtn.append(thumbImg, thumbNum);
+        thumbBtn.addEventListener("click", () => {
+          figure.scrollIntoView?.({ behavior: "smooth", block: "start" });
+        });
+        thumbsNav.appendChild(thumbBtn);
+      }
     }
+
+    if (pages.length > 1) {
+      layout.append(thumbsNav, pagesCol);
+    } else {
+      layout.append(pagesCol);
+    }
+    container.appendChild(layout);
+    applyZoomToImages();
   }
 
-  return { renderPages, clear };
+  return { renderPages, setZoom, clear };
 }

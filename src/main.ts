@@ -8,14 +8,15 @@ import {
   type LaunchInfo,
 } from "./proxy";
 import {
+  formatBytes,
   renderDeclarativeForm,
-  renderSafeMarkdown,
+  renderSearchableMarkdown,
   renderSortableTable,
   renderVisualizationBlock,
   type PickedFilePayload,
 } from "./declarative";
 import { createMessageHistory, renderHistoryList } from "./history";
-import { createSafeSvgPreviewHost, type PreviewPage } from "./print-preview";
+import { createSafeSvgPreviewHost, type PreviewPage, type PreviewZoom } from "./print-preview";
 import { bindCommandPalette, type PaletteCommand } from "./command-palette";
 import { mountSandboxedIframe } from "./sandbox-iframe";
 
@@ -101,6 +102,14 @@ interface TypstTemplateInfo {
   size_bytes: number;
 }
 
+interface PrintPreset {
+  name: string;
+  paper: string;
+  pdf_standard: string;
+  include_branding: boolean;
+  watermark: string | null;
+}
+
 interface PrintProfile {
   organization: string;
   subtitle: string;
@@ -108,6 +117,14 @@ interface PrintProfile {
   paper: string;
   logo_slot: string | null;
   include_branding: boolean;
+  watermark?: string | null;
+  presets?: PrintPreset[];
+}
+
+interface VerifiedTypstPackageStatus {
+  spec: string;
+  file_count: number;
+  verified: boolean;
 }
 
 interface NetAuditEntry {
@@ -199,9 +216,15 @@ const elPaletteInput = document.getElementById("palette-input") as HTMLInputElem
 const elPaletteList = document.getElementById("palette-list") as HTMLElement;
 const elHistoryContainer = document.getElementById("history-container") as HTMLElement;
 const elPreviewPagesContainer = document.getElementById("preview-pages-container") as HTMLElement;
+const elTplLivePreview = document.getElementById("tpl-live-preview") as HTMLElement;
+const elTplLiveError = document.getElementById("tpl-live-error") as HTMLElement;
+const elPreviewMetaBadge = document.getElementById("preview-meta-badge") as HTMLElement;
 
 const previewRenderer = createSafeSvgPreviewHost(document, elPreviewPagesContainer);
+const tplDraftPreviewRenderer = createSafeSvgPreviewHost(document, elTplLivePreview);
 const messageHistory = createMessageHistory();
+let activePrintProfile: PrintProfile | null = null;
+let tplDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 let modules: InstalledModule[] = [];
 let hostSettings: GlobalSettings = {
@@ -859,7 +882,7 @@ async function renderView(view: any, tablePage: number = 1) {
     const content = view.data_action
       ? (await executeAction(modId, view.data_action, {}))?.content ?? ""
       : view.content ?? "";
-    elAppContent.appendChild(renderSafeMarkdown(document, String(content)));
+    elAppContent.appendChild(renderSearchableMarkdown(document, String(content)));
   }
 }
 
@@ -884,6 +907,21 @@ function docActionBar(modId: string, headerActions: any[]): HTMLElement {
   return bar;
 }
 
+function renderPrintPresetsSelect(presets: PrintPreset[]) {
+  const sel = document.getElementById("preview-preset-select") as HTMLSelectElement;
+  sel.replaceChildren();
+  const def = document.createElement("option");
+  def.value = "";
+  def.textContent = "Personalizado";
+  sel.appendChild(def);
+  presets.forEach((pr, idx) => {
+    const opt = document.createElement("option");
+    opt.value = String(idx);
+    opt.textContent = `${pr.name} (${pr.paper})`;
+    sel.appendChild(opt);
+  });
+}
+
 async function openPrintPreviewModal(job: ActivePrintJob | null) {
   if (!activeModuleId) return;
   activePrintJob = job;
@@ -892,19 +930,27 @@ async function openPrintPreviewModal(job: ActivePrintJob | null) {
     moduleId: activeModuleId,
     profileId: activeProfileId,
   });
+  activePrintProfile = pp;
 
   (document.getElementById("brand-org") as HTMLInputElement).value = pp.organization ?? "";
   (document.getElementById("brand-sub") as HTMLInputElement).value = pp.subtitle ?? "";
   (document.getElementById("brand-footer") as HTMLInputElement).value = pp.footer ?? "";
   (document.getElementById("brand-logo") as HTMLInputElement).value = pp.logo_slot ?? "";
   (document.getElementById("preview-paper") as HTMLSelectElement).value = pp.paper || "a4";
+  (document.getElementById("preview-watermark") as HTMLSelectElement).value = pp.watermark ?? "";
+  (document.getElementById("preview-zoom") as HTMLSelectElement).value = "fit";
+  previewRenderer.setZoom("fit");
   (document.getElementById("preview-branding") as HTMLInputElement).checked =
     pp.include_branding !== false;
+  renderPrintPresetsSelect(pp.presets ?? []);
 
   const btnExport = document.getElementById("btn-preview-export") as HTMLButtonElement;
   const btnRefresh = document.getElementById("btn-preview-refresh") as HTMLButtonElement;
+  const btnPrint = document.getElementById("btn-preview-print") as HTMLButtonElement;
   btnExport.hidden = !job;
   btnRefresh.hidden = !job;
+  btnPrint.hidden = !job;
+  elPreviewMetaBadge.hidden = true;
 
   previewRenderer.clear();
   if (!dlgPrintPreview.open) {
@@ -916,7 +962,7 @@ async function openPrintPreviewModal(job: ActivePrintJob | null) {
     const p = document.createElement("p");
     p.className = "muted";
     p.textContent =
-      "Configurá el membrete y formato de papel predeterminado para este perfil. Cuando la aplicación genere una vista previa, aparecerá acá.";
+      "Configurá el membrete, presets y formato de papel predeterminado para este perfil. Cuando la aplicación genere una vista previa, aparecerá acá.";
     elPreviewPagesContainer.appendChild(p);
   }
 }
@@ -924,6 +970,8 @@ async function openPrintPreviewModal(job: ActivePrintJob | null) {
 async function refreshPrintPreview() {
   if (!activeModuleId || !activePrintJob) return;
   const paper = (document.getElementById("preview-paper") as HTMLSelectElement).value;
+  const pdfStandard = (document.getElementById("preview-standard") as HTMLSelectElement).value;
+  const watermark = (document.getElementById("preview-watermark") as HTMLSelectElement).value || null;
   const includeBranding = (document.getElementById("preview-branding") as HTMLInputElement).checked;
   const start = activePrintJob.startPage;
   const end = start + 9;
@@ -939,7 +987,9 @@ async function refreshPrintPreview() {
       options: {
         title: activePrintJob.title,
         paper,
+        pdf_standard: pdfStandard,
         include_branding: includeBranding,
+        watermark,
       },
     },
     activeProfileId
@@ -950,9 +1000,30 @@ async function refreshPrintPreview() {
     return;
   }
 
-  const data = resp.data as { page_count: number; pages: PreviewPage[] };
+  const data = resp.data as {
+    page_count: number;
+    pages: PreviewPage[];
+    estimated_pdf_bytes?: number | null;
+    pdf_standard?: string;
+    standard_compliant?: boolean;
+  };
   activePrintJob.totalPages = data.page_count;
   previewRenderer.renderPages(data.pages, data.page_count);
+
+  // #58 Estimated PDF size + standard compliance badge
+  const stdLabel =
+    data.pdf_standard === "a-2b"
+      ? "PDF/A-2b"
+      : data.pdf_standard === "ua-1"
+        ? "PDF/UA-1"
+        : "PDF 1.7";
+  const compMark = data.standard_compliant === false ? "⚠" : "✓";
+  const sizeTxt =
+    typeof data.estimated_pdf_bytes === "number"
+      ? ` · ~${formatBytes(data.estimated_pdf_bytes)}`
+      : "";
+  elPreviewMetaBadge.textContent = `${stdLabel} ${compMark} · ${data.page_count} pág.${sizeTxt}`;
+  elPreviewMetaBadge.hidden = false;
 
   const btnPrev = document.getElementById("btn-preview-prev") as HTMLButtonElement;
   const btnNext = document.getElementById("btn-preview-next") as HTMLButtonElement;
@@ -1216,10 +1287,81 @@ document.getElementById("btn-preview-next")?.addEventListener("click", () => {
   void refreshPrintPreview();
 });
 
+document.getElementById("preview-zoom")?.addEventListener("change", (e) => {
+  const val = (e.target as HTMLSelectElement).value as PreviewZoom;
+  previewRenderer.setZoom(val);
+});
+
+document.getElementById("preview-preset-select")?.addEventListener("change", (e) => {
+  const idxStr = (e.target as HTMLSelectElement).value;
+  const presets = activePrintProfile?.presets ?? [];
+  const pr = idxStr !== "" ? presets[Number(idxStr)] : null;
+  if (!pr) return;
+  (document.getElementById("preview-paper") as HTMLSelectElement).value = pr.paper;
+  (document.getElementById("preview-standard") as HTMLSelectElement).value = pr.pdf_standard;
+  (document.getElementById("preview-branding") as HTMLInputElement).checked = pr.include_branding;
+  (document.getElementById("preview-watermark") as HTMLSelectElement).value = pr.watermark ?? "";
+  if (activePrintJob) void refreshPrintPreview();
+});
+
+document.getElementById("btn-save-preset")?.addEventListener("click", async () => {
+  if (!activeModuleId || !activePrintProfile) return;
+  const name = window.prompt("Nombre para este preset de impresión (ej.: Ticket mostrador):");
+  if (!name?.trim()) return;
+  const nextPreset: PrintPreset = {
+    name: name.trim(),
+    paper: (document.getElementById("preview-paper") as HTMLSelectElement).value,
+    pdf_standard: (document.getElementById("preview-standard") as HTMLSelectElement).value,
+    include_branding: (document.getElementById("preview-branding") as HTMLInputElement).checked,
+    watermark: (document.getElementById("preview-watermark") as HTMLSelectElement).value || null,
+  };
+  const presets = [...(activePrintProfile.presets ?? []).filter((p) => p.name !== nextPreset.name), nextPreset];
+  activePrintProfile = { ...activePrintProfile, presets };
+  await invoke("save_print_profile", {
+    moduleId: activeModuleId,
+    profileId: activeProfileId,
+    profile: activePrintProfile,
+  });
+  renderPrintPresetsSelect(presets);
+  showToast("success", `Preset '${nextPreset.name}' guardado.`);
+});
+
+document.getElementById("btn-preview-print")?.addEventListener("click", async () => {
+  if (!activeModuleId || !activePrintJob) return;
+  const paper = (document.getElementById("preview-paper") as HTMLSelectElement).value;
+  const pdfStandard = (document.getElementById("preview-standard") as HTMLSelectElement).value;
+  const watermark = (document.getElementById("preview-watermark") as HTMLSelectElement).value || null;
+  const includeBranding = (document.getElementById("preview-branding") as HTMLInputElement).checked;
+  try {
+    const res = await invoke<{ mode: string }>("print_typst_pdf", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+      template: activePrintJob.template,
+      data: activePrintJob.data,
+      options: {
+        title: activePrintJob.title,
+        paper,
+        pdf_standard: pdfStandard,
+        include_branding: includeBranding,
+        watermark,
+      },
+    });
+    showToast(
+      "success",
+      res.mode === "os_spooler"
+        ? "Documento enviado a la cola de impresión del sistema."
+        : "PDF abierto en el visor del sistema listo para imprimir."
+    );
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
 document.getElementById("btn-preview-export")?.addEventListener("click", async () => {
   if (!activeModuleId || !activePrintJob) return;
   const paper = (document.getElementById("preview-paper") as HTMLSelectElement).value;
   const pdfStandard = (document.getElementById("preview-standard") as HTMLSelectElement).value;
+  const watermark = (document.getElementById("preview-watermark") as HTMLSelectElement).value || null;
   const includeBranding = (document.getElementById("preview-branding") as HTMLInputElement).checked;
 
   const resp = await proxy.invokeHostCapability(
@@ -1235,6 +1377,7 @@ document.getElementById("btn-preview-export")?.addEventListener("click", async (
         paper,
         pdf_standard: pdfStandard,
         include_branding: includeBranding,
+        watermark,
       },
     },
     activeProfileId
@@ -1243,6 +1386,24 @@ document.getElementById("btn-preview-export")?.addEventListener("click", async (
     showToast("error", resp.error?.message ?? "No se pudo exportar el PDF.");
   } else if ((resp.data as any)?.exported) {
     showToast("success", "PDF guardado correctamente.");
+  }
+});
+
+document.getElementById("btn-pick-logo")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const updated = await invoke<PrintProfile | null>("pick_and_set_profile_logo", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    });
+    if (!updated) return;
+    activePrintProfile = updated;
+    (document.getElementById("brand-logo") as HTMLInputElement).value = updated.logo_slot ?? "logo";
+    (document.getElementById("preview-branding") as HTMLInputElement).checked = true;
+    showToast("success", "Logo cargado en el perfil.");
+    if (activePrintJob) await refreshPrintPreview();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
   }
 });
 
@@ -1256,6 +1417,8 @@ document.getElementById("btn-save-branding")?.addEventListener("click", async ()
     logo_slot:
       (document.getElementById("brand-logo") as HTMLInputElement).value.trim() || null,
     include_branding: (document.getElementById("preview-branding") as HTMLInputElement).checked,
+    watermark: (document.getElementById("preview-watermark") as HTMLSelectElement).value || null,
+    presets: activePrintProfile?.presets ?? [],
   };
   try {
     await invoke("save_print_profile", {
@@ -1263,6 +1426,7 @@ document.getElementById("btn-save-branding")?.addEventListener("click", async ()
       profileId: activeProfileId,
       profile,
     });
+    activePrintProfile = profile;
     showToast("success", "Membrete guardado en print_profile.json.");
     if (activePrintJob) {
       await refreshPrintPreview();
@@ -1731,6 +1895,40 @@ document.getElementById("btn-save-host-prefs")?.addEventListener("click", async 
   }
 });
 
+async function renderLiveTemplateDraftPreview() {
+  if (!activeModuleId) return;
+  const src = (document.getElementById("tpl-source-input") as HTMLTextAreaElement).value;
+  if (!src.trim()) {
+    tplDraftPreviewRenderer.clear();
+    elTplLiveError.hidden = true;
+    return;
+  }
+  try {
+    const res = await invoke<{ page_count: number; pages: PreviewPage[] }>("preview_typst_draft", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+      source: src,
+    });
+    elTplLiveError.hidden = true;
+    tplDraftPreviewRenderer.renderPages(res.pages, res.page_count);
+  } catch (e: any) {
+    elTplLiveError.textContent = e?.message ?? String(e);
+    elTplLiveError.hidden = false;
+  }
+}
+
+document.getElementById("tpl-source-input")?.addEventListener("input", () => {
+  if (tplDebounceTimer) clearTimeout(tplDebounceTimer);
+  tplDebounceTimer = setTimeout(() => {
+    void renderLiveTemplateDraftPreview();
+  }, 400);
+});
+
+dlgTemplates.addEventListener("close", () => {
+  tplDraftPreviewRenderer.clear();
+  elTplLiveError.hidden = true;
+});
+
 async function openTemplatesModal() {
   if (!activeModuleId) return;
   const listEl = document.getElementById("templates-list") as HTMLElement;
@@ -1743,7 +1941,7 @@ async function openTemplatesModal() {
       moduleId: activeModuleId,
       profileId: activeProfileId,
     }),
-    invoke<string[]>("list_typst_packages"),
+    invoke<VerifiedTypstPackageStatus[]>("list_typst_packages_detailed"),
   ]);
 
   listEl.replaceChildren();
@@ -1754,7 +1952,25 @@ async function openTemplatesModal() {
     lbl.textContent = tpl.builtin ? `${tpl.id} (integrada)` : `${tpl.id} (${tpl.size_bytes} B)`;
     const acts = document.createElement("div");
     acts.className = "inline-actions";
-    if (!tpl.builtin) {
+    if (tpl.builtin) {
+      // #55 Clone built-in template source into editor
+      const btnClone = document.createElement("button");
+      btnClone.type = "button";
+      btnClone.className = "btn btn-sm";
+      btnClone.textContent = "Duplicar";
+      btnClone.addEventListener("click", async () => {
+        try {
+          const src = await invoke<string>("get_builtin_typst_template", { templateId: tpl.id });
+          const base = tpl.id.replace(/^@platform\//, "").replace(/:.*$/, "");
+          nameIn.value = `mi-${base}`;
+          srcIn.value = src;
+          await renderLiveTemplateDraftPreview();
+        } catch (e: any) {
+          showToast("error", e?.message ?? String(e));
+        }
+      });
+      acts.appendChild(btnClone);
+    } else {
       const btnEdit = document.createElement("button");
       btnEdit.type = "button";
       btnEdit.className = "btn btn-sm";
@@ -1768,6 +1984,7 @@ async function openTemplatesModal() {
         });
         nameIn.value = tpl.name;
         srcIn.value = src;
+        await renderLiveTemplateDraftPreview();
       });
       const btnDel = document.createElement("button");
       btnDel.type = "button";
@@ -1789,13 +2006,35 @@ async function openTemplatesModal() {
     listEl.appendChild(li);
   }
 
-  pkgsEl.textContent =
-    pkgs.length > 0
-      ? pkgs.join(", ")
-      : "No hay paquetes @preview/* espejados en runtime/typst_packages/packages-lock.json.";
+  // #60 Detailed SHA-256 verification status for @preview/* packages
+  pkgsEl.replaceChildren();
+  if (pkgs.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "Sin paquetes @preview/* importados. Usá 'Importar paquete (.zip)'.";
+    pkgsEl.appendChild(li);
+  } else {
+    for (const pk of pkgs) {
+      const li = document.createElement("li");
+      li.className = "profile-row";
+      li.textContent = `${pk.spec} · ${pk.file_count} archivo(s) · ${pk.verified ? "SHA-256 OK ✓" : "Hash alterado ⚠"}`;
+      pkgsEl.appendChild(li);
+    }
+  }
 
   if (!dlgTemplates.open) dlgTemplates.showModal();
 }
+
+document.getElementById("btn-import-typst-pkg")?.addEventListener("click", async () => {
+  try {
+    const imported = await invoke<VerifiedTypstPackageStatus | null>("import_typst_package_dialog");
+    if (!imported) return;
+    showToast("success", `Paquete ${imported.spec} importado y verificado por SHA-256.`);
+    await openTemplatesModal();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
 
 elBtnTemplates.addEventListener("click", () => {
   void openTemplatesModal();

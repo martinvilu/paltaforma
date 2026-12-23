@@ -29,8 +29,10 @@ use crate::plugins::host::UiEventSink;
 use crate::plugins::net::{delete_auth_secret, store_auth_secret, NetAuditEntry};
 use crate::plugins::sidecar::{SidecarRegistry, SidecarRegistryEntry};
 use crate::plugins::typst_pdf::{
-    delete_profile_template, list_profile_templates, list_verified_typst_packages,
-    read_profile_template, save_profile_template, TypstTemplateInfo,
+    compile_to_temp_pdf, delete_profile_template, get_builtin_template_source,
+    import_typst_package_from_zip, list_profile_templates, list_verified_typst_packages,
+    list_verified_typst_packages_detailed, preview_template_draft, read_profile_template,
+    save_profile_template, ExportPdfOptions, TypstTemplateInfo, VerifiedTypstPackageStatus,
 };
 use crate::plugins::DialogProvider;
 use serde_json::{json, Value};
@@ -524,6 +526,195 @@ fn list_typst_packages(state: State<'_, HostState>) -> Vec<String> {
 }
 
 #[tauri::command]
+fn list_typst_packages_detailed(state: State<'_, HostState>) -> Vec<VerifiedTypstPackageStatus> {
+    list_verified_typst_packages_detailed(&state.broker.paths)
+}
+
+#[tauri::command]
+fn get_builtin_typst_template(template_id: String) -> Result<String, HostError> {
+    get_builtin_template_source(&template_id)
+}
+
+#[tauri::command]
+async fn preview_typst_draft(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    source: String,
+    sample_data: Option<Value>,
+) -> Result<Value, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = PermissionsStore::load(&paths.permissions_path())?;
+        let allowed_pkgs = store
+            .modules
+            .get(&module_id)
+            .and_then(|m| m.granted_scopes.typst.as_ref())
+            .map(|t| t.allowed_packages.clone())
+            .unwrap_or_default();
+        preview_template_draft(&paths, &module_id, &pid, &source, sample_data, allowed_pkgs)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al compilar vista previa de borrador Typst."))?
+}
+
+#[tauri::command]
+async fn pick_and_set_profile_logo(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Option<PrintProfile>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí una imagen de logo (PNG, JPG o SVG)")
+        .add_filter("Imagen de logo", &["png", "jpg", "jpeg", "svg"])
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let picked = rx.await.ok().flatten();
+    let Some(fp) = picked else {
+        return Ok(None);
+    };
+    let src_path = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de logo inválida."))?;
+    let paths = state.broker.paths.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        let ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), ".png" | ".jpg" | ".jpeg" | ".svg") {
+            return Err(HostError::invalid_params(
+                "El logo debe ser .png, .jpg, .jpeg o .svg.",
+            ));
+        }
+        crate::plugins::files::validate_file_signature(&src_path, &ext)?;
+        let raw = std::fs::read(&src_path)
+            .map_err(|_| HostError::backend("No se pudo leer la imagen de logo."))?;
+        if (raw.len() as u64) > crate::plugins::files::MAX_ASSET_BYTES {
+            return Err(HostError::quota_exceeded(
+                "El logo supera el límite de 2 MB.",
+            ));
+        }
+        let out_bytes = if ext == ".svg" {
+            let s = String::from_utf8(raw)
+                .map_err(|_| HostError::invalid_params("El SVG no es UTF-8 válido."))?;
+            crate::plugins::files::sanitize_svg_allowlist(&s)?.into_bytes()
+        } else {
+            raw
+        };
+        let assets_dir = paths.profile_assets_dir(&module_id, &pid);
+        std::fs::create_dir_all(&assets_dir)
+            .map_err(|_| HostError::backend("No se pudo crear directorio de assets."))?;
+        for old_ext in [".png", ".jpg", ".jpeg", ".svg"] {
+            let old = assets_dir.join(format!("logo{old_ext}"));
+            if old.is_file() {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        crate::plugins::write_file_atomic(&assets_dir.join(format!("logo{ext}")), &out_bytes)?;
+
+        let pp_path = paths.profile_print_profile_path(&module_id, &pid);
+        let mut pp = PrintProfile::load_or_default(&pp_path);
+        pp.logo_slot = Some("logo".to_string());
+        pp.include_branding = true;
+        pp.save(&pp_path)?;
+        Ok::<PrintProfile, HostError>(pp)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al guardar logo del perfil."))??;
+    Ok(Some(updated))
+}
+
+#[tauri::command]
+async fn print_typst_pdf(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    template: String,
+    data: Value,
+    options: ExportPdfOptions,
+) -> Result<Value, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = PermissionsStore::load(&paths.permissions_path())?;
+        let rec = store
+            .modules
+            .get(&module_id)
+            .ok_or_else(|| HostError::not_found("Aplicación no instalada."))?;
+        let scope = rec
+            .granted_scopes
+            .typst
+            .as_ref()
+            .filter(|t| t.enabled)
+            .ok_or_else(|| HostError::permission_denied("La app no tiene permiso native.typst."))?;
+        let pdf_path = compile_to_temp_pdf(&paths, &module_id, &pid, scope, &template, &data, &options)?;
+
+        // Attempt native print queue on Unix (`lp` / `lpr`) or fallback to OS PDF viewer for printing
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(st) = std::process::Command::new("lp").arg(&pdf_path).status() {
+                if st.success() {
+                    return Ok(json!({ "printed": true, "mode": "os_spooler", "path": pdf_path.to_string_lossy() }));
+                }
+            }
+            let _ = std::process::Command::new("xdg-open").arg(&pdf_path).spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(st) = std::process::Command::new("lpr").arg(&pdf_path).status() {
+                if st.success() {
+                    return Ok(json!({ "printed": true, "mode": "os_spooler", "path": pdf_path.to_string_lossy() }));
+                }
+            }
+            let _ = std::process::Command::new("open").arg(&pdf_path).spawn();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &pdf_path.to_string_lossy()])
+                .spawn();
+        }
+        Ok(json!({ "printed": true, "mode": "system_viewer", "path": pdf_path.to_string_lossy() }))
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al enviar PDF a impresión."))?
+}
+
+#[tauri::command]
+async fn import_typst_package_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+) -> Result<Option<VerifiedTypstPackageStatus>, HostError> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí un paquete Typst @preview (.zip)")
+        .add_filter("Paquete Typst", &["zip"])
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let picked = rx.await.ok().flatten();
+    let Some(fp) = picked else {
+        return Ok(None);
+    };
+    let zip_path = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de paquete inválida."))?;
+    let paths = state.broker.paths.clone();
+    let imported =
+        tokio::task::spawn_blocking(move || import_typst_package_from_zip(&paths, &zip_path))
+            .await
+            .map_err(|_| HostError::backend("Error al importar paquete Typst."))??;
+    Ok(Some(imported))
+}
+
+#[tauri::command]
 fn list_sidecars(state: State<'_, HostState>) -> Vec<SidecarRegistryEntry> {
     SidecarRegistry::load(&state.broker.paths.sidecars_registry_path())
         .sidecars
@@ -986,6 +1177,12 @@ pub fn run() {
             save_typst_template,
             delete_typst_template,
             list_typst_packages,
+            list_typst_packages_detailed,
+            get_builtin_typst_template,
+            preview_typst_draft,
+            pick_and_set_profile_logo,
+            print_typst_pdf,
+            import_typst_package_dialog,
             list_sidecars,
             take_pending_deeplink,
             parse_deeplink,

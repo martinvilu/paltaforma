@@ -171,6 +171,303 @@ pub fn list_verified_typst_packages(paths: &AppPaths) -> Vec<String> {
     lock.packages.keys().cloned().collect()
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifiedTypstPackageStatus {
+    pub spec: String,
+    pub file_count: usize,
+    pub verified: bool,
+}
+
+/// Checks every mirrored `@preview/*` package in `packages-lock.json` against actual SHA-256 on disk (QoL #60).
+pub fn list_verified_typst_packages_detailed(paths: &AppPaths) -> Vec<VerifiedTypstPackageStatus> {
+    let pkgs_dir = paths.typst_packages_dir();
+    let lock = TypstPackagesLock::load(&pkgs_dir);
+    let mut out = Vec::new();
+    for (spec, entry) in &lock.packages {
+        let mut all_ok = !entry.files.is_empty();
+        if let Ok((name, ver)) = crate::manifest::validate_preview_package_spec(spec) {
+            let root = pkgs_dir.join("preview").join(name).join(ver);
+            for (rel, expected) in &entry.files {
+                let Some(clean) = safe_asset_filename(rel) else {
+                    all_ok = false;
+                    break;
+                };
+                match fs::read(root.join(clean)) {
+                    Ok(bytes) => {
+                        let actual = hex::encode(Sha256::digest(&bytes));
+                        if !actual.eq_ignore_ascii_case(expected.trim()) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+        } else {
+            all_ok = false;
+        }
+        out.push(VerifiedTypstPackageStatus {
+            spec: spec.clone(),
+            file_count: entry.files.len(),
+            verified: all_ok,
+        });
+    }
+    out
+}
+
+/// Returns the editable Typst source of any built-in `@platform/*:1.0` template so users can clone it (QoL #55).
+pub fn get_builtin_template_source(template_id: &str) -> HostResult<String> {
+    let body = match template_id {
+        "@platform/table:1.0" => TEMPLATE_TABLE_1_0,
+        "@platform/report:1.0" => TEMPLATE_REPORT_1_0,
+        "@platform/receipt:1.0" => TEMPLATE_RECEIPT_1_0,
+        "@platform/letter:1.0" => TEMPLATE_LETTER_1_0,
+        _ => {
+            return Err(HostError::not_found(format!(
+                "Plantilla integrada desconocida: '{template_id}'."
+            )))
+        }
+    };
+    Ok(format!("{PAGE_PREAMBLE}\n{body}"))
+}
+
+/// Compiles an in-memory custom Typst template draft for live preview inside the Template Manager (QoL #54).
+pub fn preview_template_draft(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    source: &str,
+    sample_data: Option<Value>,
+    allowed_packages: Vec<String>,
+) -> HostResult<Value> {
+    if source.len() > MAX_CUSTOM_TEMPLATE_BYTES {
+        return Err(HostError::quota_exceeded(
+            "La plantilla supera el límite de 256 KB.",
+        ));
+    }
+    let pp =
+        PrintProfile::load_or_default(&paths.profile_print_profile_path(module_id, profile_id));
+    let assets_dir = Some(paths.profile_assets_dir(module_id, profile_id));
+    let packages_dir = Some(paths.typst_packages_dir());
+    let data = sample_data.unwrap_or_else(|| {
+        json!({
+            "title": "Vista previa de plantilla",
+            "subtitle": "Datos de muestra",
+            "columns": ["Concepto", "Cantidad", "Importe"],
+            "rows": [["Servicio A", 1, "$ 12.500"], ["Servicio B", 2, "$ 8.400"]],
+            "total": "$ 20.900"
+        })
+    });
+    let data_bytes = serde_json::to_vec(&data)
+        .map_err(|_| HostError::invalid_params("sample_data inválido."))?;
+    let logo_file = if pp.include_branding {
+        resolve_logo_filename(assets_dir.as_deref(), pp.logo_slot.as_deref())
+    } else {
+        None
+    };
+    let meta_bytes = serde_json::to_vec(&json!({
+        "title": "Vista previa",
+        "paper": pp.paper,
+        "locale": "es-AR",
+        "profile": profile_id,
+        "watermark": pp.watermark,
+        "branding": {
+            "include_branding": pp.include_branding,
+            "organization": pp.organization,
+            "subtitle": pp.subtitle,
+            "footer": pp.footer,
+            "logo_file": logo_file,
+        }
+    }))
+    .map_err(|_| HostError::backend("No se pudo serializar meta JSON."))?;
+
+    let world = PlatformWorld::new(
+        source,
+        false,
+        data_bytes,
+        meta_bytes,
+        assets_dir,
+        packages_dir,
+        allowed_packages,
+        None,
+        true,
+    );
+    let warned = typst::compile::<PagedDocument>(&world);
+    let document = warned.output.map_err(|errs| {
+        let diag = errs
+            .first()
+            .map(|e| {
+                let loc = world
+                    .main_source
+                    .range(e.span)
+                    .map(|r| {
+                        let prefix = &world.main_source.text()
+                            [..r.start.min(world.main_source.text().len())];
+                        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                        let col = prefix
+                            .rsplit('\n')
+                            .next()
+                            .map(|s| s.chars().count() + 1)
+                            .unwrap_or(1);
+                        format!("Línea {line}, col {col}: ")
+                    })
+                    .unwrap_or_default();
+                format!("{loc}{}", e.message)
+            })
+            .unwrap_or_else(|| "Error de compilación Typst.".to_string());
+        HostError::new(E_RENDER_ERROR, diag, false)
+    })?;
+    render_svg_preview_pages(&document, Some([1, 3]), None)
+}
+
+/// Compiles a template into a temporary PDF file for direct native OS printing (QoL #56).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_to_temp_pdf(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    scope: &TypstScope,
+    template: &str,
+    data: &Value,
+    options: &ExportPdfOptions,
+) -> HostResult<PathBuf> {
+    let is_allowed = scope.allowed_templates.contains(&template.to_string())
+        || (scope.allow_custom_templates
+            && template.starts_with("templates/")
+            && template.ends_with(".typ")
+            && !template.contains(".."));
+    if !is_allowed {
+        return Err(HostError::permission_denied(format!(
+            "La plantilla '{template}' no está autorizada."
+        )));
+    }
+    if !scope.allowed_standards.contains(&options.pdf_standard) {
+        return Err(HostError::permission_denied(format!(
+            "El estándar PDF '{}' no está autorizado.",
+            options.pdf_standard
+        )));
+    }
+    let pp =
+        PrintProfile::load_or_default(&paths.profile_print_profile_path(module_id, profile_id));
+    let doc = compile_document(
+        template,
+        data,
+        options,
+        profile_id,
+        Some(&pp),
+        Some(paths.profile_assets_dir(module_id, profile_id)),
+        Some(paths.profile_templates_dir(module_id, profile_id)),
+        Some(paths.typst_packages_dir()),
+        scope.allowed_packages.clone(),
+        scope.allow_custom_templates,
+        MAX_TYPST_JSON_BYTES,
+    )?;
+    let pdf_bytes = export_pdf_bytes(&doc, &options.pdf_standard)?;
+    let out_path = paths.temp_files_dir().join(format!(
+        "print_{}_{}.pdf",
+        module_id.replace('.', "_"),
+        chrono::Utc::now().timestamp_millis()
+    ));
+    write_file_atomic(&out_path, &pdf_bytes)?;
+    Ok(out_path)
+}
+
+/// Imports an offline `@preview/<name>:<version>` package ZIP into `runtime/typst_packages/`
+/// and records SHA-256 hashes of every file inside `packages-lock.json` (QoL #60).
+pub fn import_typst_package_from_zip(
+    paths: &AppPaths,
+    zip_path: &Path,
+) -> HostResult<VerifiedTypstPackageStatus> {
+    let file = fs::File::open(zip_path)
+        .map_err(|_| HostError::not_found("El paquete .zip seleccionado no existe."))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|_| HostError::invalid_params("El archivo no es un ZIP válido."))?;
+    if archive.len() > 200 {
+        return Err(HostError::quota_exceeded(
+            "El paquete Typst supera el máximo de 200 archivos.",
+        ));
+    }
+
+    let mut extracted: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut typst_toml_raw: Option<String> = None;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|_| HostError::backend("Error al leer entrada del ZIP."))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let clean = crate::installer::sanitize_zip_entry_path(entry.name())?;
+        let rel_str = clean.to_string_lossy().replace('\\', "/");
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut buf)
+            .map_err(|_| HostError::backend("Error al descomprimir archivo del paquete."))?;
+        total_bytes = total_bytes.saturating_add(buf.len() as u64);
+        if total_bytes > 10 * 1024 * 1024 {
+            return Err(HostError::quota_exceeded(
+                "El paquete Typst supera el límite de 10 MB descomprimidos.",
+            ));
+        }
+        if rel_str == "typst.toml" {
+            typst_toml_raw = Some(
+                String::from_utf8(buf.clone())
+                    .map_err(|_| HostError::invalid_params("typst.toml no es UTF-8 válido."))?,
+            );
+        }
+        extracted.push((rel_str, buf));
+    }
+
+    let toml_str = typst_toml_raw.ok_or_else(|| {
+        HostError::invalid_params("El ZIP no contiene typst.toml en la raíz del paquete.")
+    })?;
+    let parsed: toml::Value =
+        toml::from_str(&toml_str).map_err(|_| HostError::invalid_params("typst.toml inválido."))?;
+    let pkg_tbl = parsed
+        .get("package")
+        .and_then(|v| v.as_table())
+        .ok_or_else(|| HostError::invalid_params("Falta sección [package] en typst.toml."))?;
+    let name = pkg_tbl
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| HostError::invalid_params("Falta package.name en typst.toml."))?;
+    let version = pkg_tbl
+        .get("version")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| HostError::invalid_params("Falta package.version en typst.toml."))?;
+
+    let spec = format!("@preview/{name}:{version}");
+    let (clean_name, clean_ver) = crate::manifest::validate_preview_package_spec(&spec)?;
+
+    let pkgs_dir = paths.typst_packages_dir();
+    let dest_root = pkgs_dir.join("preview").join(clean_name).join(clean_ver);
+    fs::create_dir_all(&dest_root)
+        .map_err(|_| HostError::backend("No se pudo crear directorio de paquete Typst."))?;
+
+    let mut hashes = BTreeMap::new();
+    for (rel, bytes) in &extracted {
+        write_file_atomic(&dest_root.join(rel), bytes)?;
+        hashes.insert(rel.clone(), hex::encode(Sha256::digest(bytes)));
+    }
+
+    let mut lock = TypstPackagesLock::load(&pkgs_dir);
+    lock.packages
+        .insert(spec.clone(), TypstPackageLockEntry { files: hashes });
+    let lock_bytes = serde_json::to_vec_pretty(&lock)
+        .map_err(|_| HostError::backend("No se pudo serializar packages-lock.json."))?;
+    write_file_atomic(&pkgs_dir.join("packages-lock.json"), &lock_bytes)?;
+
+    Ok(VerifiedTypstPackageStatus {
+        spec,
+        file_count: extracted.len(),
+        verified: true,
+    })
+}
+
 const PAGE_PREAMBLE: &str = r#"
 #let data = json("/_ctx/data.json")
 #let meta = json("/_ctx/meta.json")
@@ -181,12 +478,19 @@ const PAGE_PREAMBLE: &str = r#"
 #let brand_sub = branding.at("subtitle", default: "")
 #let brand_footer = branding.at("footer", default: "")
 #let brand_logo = branding.at("logo_file", default: none)
+#let wm_text = meta.at("watermark", default: none)
 
 #let paper_cfg = meta.at("paper", default: "a4")
 #let is_ticket_80 = paper_cfg == "ticket-80mm"
 #let is_ticket_58 = paper_cfg == "ticket-58mm"
 #let is_landscape = paper_cfg == "a4-landscape" or paper_cfg == "us-letter-landscape"
 #let base_paper = if paper_cfg == "a4-landscape" { "a4" } else if paper_cfg == "us-letter-landscape" { "us-letter" } else if paper_cfg == "legal" { "us-legal" } else { paper_cfg }
+
+#set page(
+  background: if wm_text != none and wm_text != "" {
+    place(center + horizon, rotate(-35deg, text(size: 52pt, weight: "bold", fill: luma(222))[#wm_text]))
+  } else { none }
+)
 
 #let fmt_cell(val) = {
   if val == none { "-" }
@@ -707,6 +1011,8 @@ pub struct ExportPdfOptions {
     pub pdf_standard: String,
     #[serde(default)]
     pub include_branding: Option<bool>,
+    #[serde(default)]
+    pub watermark: Option<String>,
 }
 
 fn default_title() -> String {
@@ -735,6 +1041,7 @@ impl Default for ExportPdfOptions {
             locale: default_locale(),
             pdf_standard: default_pdf_standard(),
             include_branding: None,
+            watermark: None,
         }
     }
 }
@@ -871,6 +1178,12 @@ fn compile_document(
 
     let pp = print_profile.cloned().unwrap_or_default();
     let include_branding = options.include_branding.unwrap_or(pp.include_branding);
+    let watermark = options
+        .watermark
+        .clone()
+        .or_else(|| pp.watermark.clone())
+        .map(|w| w.trim().chars().take(32).collect::<String>())
+        .filter(|w| !w.is_empty());
     let logo_file = if include_branding {
         resolve_logo_filename(assets_dir.as_deref(), pp.logo_slot.as_deref())
     } else {
@@ -882,6 +1195,7 @@ fn compile_document(
         "paper": options.paper,
         "locale": options.locale,
         "profile": profile_id,
+        "watermark": watermark,
         "branding": {
             "include_branding": include_branding,
             "organization": pp.organization,
@@ -954,6 +1268,7 @@ fn export_pdf_bytes(document: &PagedDocument, pdf_standard: &str) -> HostResult<
 fn render_svg_preview_pages(
     document: &PagedDocument,
     page_range: Option<[usize; 2]>,
+    pdf_standard_for_estimate: Option<&str>,
 ) -> HostResult<Value> {
     let total = document.pages.len();
     if total == 0 {
@@ -961,6 +1276,9 @@ fn render_svg_preview_pages(
             "page_count": 0,
             "rendered_range": [0, 0],
             "pages": [],
+            "estimated_pdf_bytes": 0,
+            "pdf_standard": pdf_standard_for_estimate.unwrap_or("1.7"),
+            "standard_compliant": true,
         }));
     }
 
@@ -995,10 +1313,19 @@ fn render_svg_preview_pages(
         }));
     }
 
+    let std_str = pdf_standard_for_estimate.unwrap_or("1.7");
+    let (estimated_pdf_bytes, standard_compliant) = match export_pdf_bytes(document, std_str) {
+        Ok(bytes) => (Some(bytes.len()), true),
+        Err(_) => (None, false),
+    };
+
     Ok(json!({
         "page_count": total,
         "rendered_range": [start_1, end_1],
         "pages": pages_out,
+        "estimated_pdf_bytes": estimated_pdf_bytes,
+        "pdf_standard": std_str,
+        "standard_compliant": standard_compliant,
     }))
 }
 
@@ -1135,7 +1462,7 @@ pub async fn dispatch(
                     scope.allow_custom_templates,
                     MAX_TYPST_JSON_BYTES,
                 )?;
-                render_svg_preview_pages(&doc, p.page_range)
+                render_svg_preview_pages(&doc, p.page_range, Some(&p.options.pdf_standard))
             }
             "render_from_sqlite" => {
                 let p: RenderFromSqliteParams = serde_json::from_value(params).map_err(|_| {
@@ -1200,7 +1527,9 @@ pub async fn dispatch(
                 )?;
 
                 match p.output.as_str() {
-                    "preview" => render_svg_preview_pages(&doc, p.page_range),
+                    "preview" => {
+                        render_svg_preview_pages(&doc, p.page_range, Some(&p.options.pdf_standard))
+                    }
                     "export_pdf" => {
                         if !scope.allowed_standards.contains(&p.options.pdf_standard) {
                             return Err(HostError::permission_denied(format!(
@@ -1279,6 +1608,7 @@ mod tests {
             locale: "es-AR".into(),
             pdf_standard: "1.7".into(),
             include_branding: Some(false),
+            watermark: None,
         };
         let table_data = json!({
             "title": "Historial",
@@ -1498,6 +1828,79 @@ mod tests {
         .is_err());
 
         assert!(delete_profile_template(&paths, "org.test.app", "default", "mi-ficha").unwrap());
+    }
+
+    #[test]
+    fn supports_watermark_builtin_clone_live_draft_preview_and_package_zip_import() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+
+        // #59 Watermark compiles cleanly
+        let wm_opts = ExportPdfOptions {
+            watermark: Some("BORRADOR".into()),
+            pdf_standard: "a-2b".into(),
+            ..Default::default()
+        };
+        let (wm_pdf, pages) = compile_platform_pdf(
+            "@platform/report:1.0",
+            &json!({"title": "Con marca"}),
+            &wm_opts,
+        )
+        .unwrap();
+        assert_eq!(pages, 1);
+        assert!(wm_pdf.starts_with(b"%PDF-1.7"));
+
+        // #55 Builtin template source clone
+        let src = get_builtin_template_source("@platform/receipt:1.0").unwrap();
+        assert!(src.contains("Comprobante:"));
+
+        // #54 Live draft preview succeeds and reports line/col on syntax error
+        let ok_prev = preview_template_draft(
+            &paths,
+            "org.test.app",
+            "default",
+            "= Hola borrador",
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(ok_prev["page_count"], 1);
+        assert!(ok_prev["estimated_pdf_bytes"].as_u64().unwrap() > 100);
+
+        let err_prev = preview_template_draft(
+            &paths,
+            "org.test.app",
+            "default",
+            "= Titulo\n#unknown_fn()",
+            None,
+            vec![],
+        )
+        .unwrap_err();
+        assert!(err_prev.message.contains("Línea 2"));
+
+        // #60 Import @preview package from ZIP + verify detailed status
+        let zip_path = dir.path().join("pill-0.1.0.zip");
+        {
+            use std::io::Write;
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("typst.toml", opts).unwrap();
+            zw.write_all(
+                b"[package]\nname = \"pill\"\nversion = \"0.1.0\"\nentrypoint = \"lib.typ\"\n",
+            )
+            .unwrap();
+            zw.start_file("lib.typ", opts).unwrap();
+            zw.write_all(b"#let tag(s) = box[#s]\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let imported = import_typst_package_from_zip(&paths, &zip_path).unwrap();
+        assert_eq!(imported.spec, "@preview/pill:0.1.0");
+        assert!(imported.verified);
+        let detailed = list_verified_typst_packages_detailed(&paths);
+        assert_eq!(detailed.len(), 1);
+        assert!(detailed[0].verified);
     }
 
     #[test]

@@ -278,7 +278,24 @@ impl GlobalSettings {
     }
 }
 
-/// Per-profile print branding & paper settings stored in `print_profile.json` (Phase 2).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrintPreset {
+    pub name: String,
+    #[serde(default = "default_paper_a4")]
+    pub paper: String,
+    #[serde(default = "default_pdf_standard_17")]
+    pub pdf_standard: String,
+    #[serde(default = "default_true")]
+    pub include_branding: bool,
+    #[serde(default)]
+    pub watermark: Option<String>,
+}
+
+fn default_pdf_standard_17() -> String {
+    "1.7".to_string()
+}
+
+/// Per-profile print branding & paper settings stored in `print_profile.json` (Phase 2 & QoL #57, #59).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PrintProfile {
     #[serde(default)]
@@ -293,6 +310,10 @@ pub struct PrintProfile {
     pub logo_slot: Option<String>,
     #[serde(default = "default_true")]
     pub include_branding: bool,
+    #[serde(default)]
+    pub watermark: Option<String>,
+    #[serde(default)]
+    pub presets: Vec<PrintPreset>,
 }
 
 fn default_paper_a4() -> String {
@@ -312,6 +333,8 @@ impl Default for PrintProfile {
             paper: default_paper_a4(),
             logo_slot: None,
             include_branding: true,
+            watermark: None,
+            presets: Vec::new(),
         }
     }
 }

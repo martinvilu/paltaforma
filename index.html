@@ -160,10 +160,19 @@
       </form>
     </dialog>
 
-    <!-- Print Preview & Branding modal (Phase 2) -->
+    <!-- Print Preview & Branding modal (Phase 2 + QoL #51–#59) -->
     <dialog id="print-preview-dialog" class="dialog-wide" aria-labelledby="print-preview-title">
-      <h1 id="print-preview-title">Vista previa e impresión</h1>
+      <div class="preview-dialog-head">
+        <h1 id="print-preview-title">Vista previa e impresión</h1>
+        <span id="preview-meta-badge" class="badge" hidden></span>
+      </div>
       <div class="print-toolbar">
+        <label class="inline-option">
+          <span>Preset</span>
+          <select id="preview-preset-select">
+            <option value="">Personalizado</option>
+          </select>
+        </label>
         <label class="inline-option">
           <span>Papel</span>
           <select id="preview-paper">
@@ -185,10 +194,30 @@
           </select>
         </label>
         <label class="inline-option">
-          <input id="preview-branding" type="checkbox" checked />
-          <span>Incluir membrete</span>
+          <span>Marca de agua</span>
+          <select id="preview-watermark">
+            <option value="">Ninguna</option>
+            <option value="BORRADOR">BORRADOR</option>
+            <option value="COPIA">COPIA</option>
+            <option value="CONFIDENCIAL">CONFIDENCIAL</option>
+          </select>
         </label>
-        <button id="btn-preview-refresh" type="button" class="btn btn-sm">Actualizar vista</button>
+        <label class="inline-option">
+          <span>Zoom</span>
+          <select id="preview-zoom">
+            <option value="fit">Ajustar al ancho</option>
+            <option value="75">75%</option>
+            <option value="100">100%</option>
+            <option value="150">150%</option>
+          </select>
+        </label>
+        <label class="inline-option">
+          <input id="preview-branding" type="checkbox" checked />
+          <span>Membrete</span>
+        </label>
+        <button id="btn-save-preset" type="button" class="btn btn-sm">Guardar preset</button>
+        <button id="btn-preview-refresh" type="button" class="btn btn-sm">Actualizar</button>
+        <button id="btn-preview-print" type="button" class="btn btn-sm">Imprimir</button>
         <button id="btn-preview-export" type="button" class="btn btn-primary btn-sm">Guardar PDF</button>
       </div>
 
@@ -207,10 +236,15 @@
             <span>Pie de página</span>
             <input id="brand-footer" type="text" placeholder="Ej.: Documento interno" />
           </label>
-          <label class="form-field">
-            <span>Slot de logo en assets del perfil (opcional)</span>
-            <input id="brand-logo" type="text" placeholder="Ej.: logo" />
-          </label>
+          <div class="form-field">
+            <label for="brand-logo">Logo del membrete (assets del perfil)</label>
+            <div class="inline-actions">
+              <input id="brand-logo" type="text" placeholder="Ej.: logo" />
+              <button id="btn-pick-logo" type="button" class="btn btn-sm">
+                Elegir imagen de logo (PNG/JPG/SVG)
+              </button>
+            </div>
+          </div>
           <button id="btn-save-branding" type="button" class="btn btn-sm">Guardar membrete</button>
         </div>
       </details>
@@ -297,21 +331,26 @@
       <ul id="palette-list" class="palette-list" role="listbox" aria-label="Comandos"></ul>
     </dialog>
 
-    <!-- Typst Template Manager modal (Phase 3) -->
+    <!-- Typst Template Manager modal (Phase 3 + QoL #54, #55, #60) -->
     <dialog id="templates-dialog" class="dialog-wide" aria-labelledby="templates-title">
       <h1 id="templates-title">Gestor de plantillas Typst</h1>
       <p class="muted">
-        Administrá las plantillas personalizadas del perfil (<code>templates/*.typ</code>) y revisá los paquetes <code>@preview/*</code> verificados por SHA-256.
+        Administrá plantillas del perfil (<code>templates/*.typ</code>), cloná plantillas base, previsualizá en vivo e importá paquetes <code>@preview/*</code> verificados por SHA-256.
       </p>
       <div class="templates-grid">
         <div class="stack">
           <h2>Plantillas del perfil</h2>
           <ul id="templates-list" class="profiles-list"></ul>
-          <h2>Paquetes @preview verificados</h2>
-          <div id="typst-packages-list" class="muted"></div>
+          <div class="inline-actions">
+            <h2>Paquetes @preview</h2>
+            <button id="btn-import-typst-pkg" type="button" class="btn btn-sm">
+              Importar paquete (.zip)
+            </button>
+          </div>
+          <ul id="typst-packages-list" class="profiles-list"></ul>
         </div>
         <div class="stack">
-          <h2>Editor de plantilla</h2>
+          <h2>Editor y vista previa en vivo</h2>
           <label class="form-field">
             <span>Nombre de plantilla (a-z, 0-9, -, _)</span>
             <input id="tpl-name-input" type="text" placeholder="Ej.: recibo-personalizado" />
@@ -321,13 +360,15 @@
             <textarea
               id="tpl-source-input"
               class="code-textarea"
-              rows="12"
+              rows="10"
               placeholder='#let data = json("/_ctx/data.json")&#10;= #data.at("title", default: "Informe")'
             ></textarea>
           </label>
+          <p id="tpl-live-error" class="field-error" role="alert" hidden></p>
+          <div id="tpl-live-preview" class="tpl-live-preview"></div>
           <div class="inline-actions">
             <button id="btn-tpl-save" type="button" class="btn btn-primary">Guardar plantilla</button>
-            <button id="btn-tpl-preview" type="button" class="btn">Previsualizar</button>
+            <button id="btn-tpl-preview" type="button" class="btn">Abrir en visor completo</button>
           </div>
         </div>
       </div>
