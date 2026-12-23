@@ -284,6 +284,21 @@ impl GlobalSettings {
         }
     }
 
+    pub fn reorder_favorites(&mut self, ordered_ids: Vec<String>) {
+        let mut next = Vec::new();
+        for id in ordered_ids {
+            if self.favorite_modules.contains(&id) && !next.contains(&id) {
+                next.push(id);
+            }
+        }
+        for id in &self.favorite_modules {
+            if !next.contains(id) {
+                next.push(id.clone());
+            }
+        }
+        self.favorite_modules = next;
+    }
+
     pub fn record_recent(&mut self, module_id: &str, profile_id: &str) {
         self.recent_sessions
             .retain(|r| !(r.module_id == module_id && r.profile_id == profile_id));
@@ -341,6 +356,10 @@ pub struct PrintProfile {
     pub include_branding: bool,
     #[serde(default)]
     pub watermark: Option<String>,
+    #[serde(default = "default_pdf_standard_17")]
+    pub pdf_standard: String,
+    #[serde(default)]
+    pub last_preset: Option<String>,
     #[serde(default)]
     pub presets: Vec<PrintPreset>,
 }
@@ -363,6 +382,8 @@ impl Default for PrintProfile {
             logo_slot: None,
             include_branding: true,
             watermark: None,
+            pdf_standard: default_pdf_standard_17(),
+            last_preset: None,
             presets: Vec::new(),
         }
     }
@@ -909,7 +930,52 @@ pub struct ProfileStorageStats {
     pub backups_bytes: u64,
     pub assets_bytes: u64,
     pub total_bytes: u64,
+    pub db_tables: usize,
+    pub db_rows: u64,
+    pub sqlite_quota_mb: u32,
     pub last_backup_at: Option<String>,
+}
+
+fn count_sqlite_tables_and_rows(db_dir: &Path) -> (usize, u64) {
+    let Ok(entries) = fs::read_dir(db_dir) else {
+        return (0, 0);
+    };
+    let mut tables = 0usize;
+    let mut rows = 0u64;
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("db") || !p.is_file() {
+            continue;
+        }
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &p,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            continue;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        ) else {
+            continue;
+        };
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        for name in names {
+            tables += 1;
+            let escaped = format!("\"{}\"", name.replace('"', "\"\""));
+            if let Ok(cnt) = conn.query_row(&format!("SELECT COUNT(*) FROM {escaped}"), [], |r| {
+                r.get::<_, i64>(0)
+            }) {
+                rows = rows.saturating_add(cnt.max(0) as u64);
+            }
+        }
+    }
+    (tables, rows)
 }
 
 fn dir_tree_bytes(dir: &Path) -> u64 {
@@ -935,19 +1001,31 @@ pub fn compute_profile_storage_stats(
     module_id: &str,
     profile_id: &str,
 ) -> ProfileStorageStats {
-    let db_bytes = dir_tree_bytes(&paths.profile_db_dir(module_id, profile_id));
+    let db_dir = paths.profile_db_dir(module_id, profile_id);
+    let db_bytes = dir_tree_bytes(&db_dir);
     let files_bytes = dir_tree_bytes(&paths.profile_files_dir(module_id, profile_id));
     let net_cache_bytes = dir_tree_bytes(&paths.profile_net_cache_dir(module_id, profile_id));
     let backups_bytes = dir_tree_bytes(&paths.profile_backups_dir(module_id, profile_id));
     let assets_bytes = dir_tree_bytes(&paths.profile_assets_dir(module_id, profile_id));
-    let last_backup_at = PermissionsStore::load(&paths.permissions_path())
+    let (db_tables, db_rows) = count_sqlite_tables_and_rows(&db_dir);
+    let mod_rec = PermissionsStore::load(&paths.permissions_path())
         .ok()
-        .and_then(|s| s.modules.get(module_id).cloned())
-        .and_then(|m| {
-            m.profiles
-                .get(profile_id)
-                .and_then(|p| p.last_backup_at.clone())
-        });
+        .and_then(|s| s.modules.get(module_id).cloned());
+    let last_backup_at = mod_rec.as_ref().and_then(|m| {
+        m.profiles
+            .get(profile_id)
+            .and_then(|p| p.last_backup_at.clone())
+    });
+    let sqlite_quota_mb: u32 = mod_rec
+        .as_ref()
+        .map(|m| {
+            m.granted_scopes
+                .sqlite
+                .values()
+                .map(|s| s.max_size_mb)
+                .sum::<u32>()
+        })
+        .unwrap_or(0);
 
     ProfileStorageStats {
         db_bytes,
@@ -956,6 +1034,9 @@ pub fn compute_profile_storage_stats(
         backups_bytes,
         assets_bytes,
         total_bytes: db_bytes + files_bytes + net_cache_bytes + backups_bytes + assets_bytes,
+        db_tables,
+        db_rows,
+        sqlite_quota_mb,
         last_backup_at,
     }
 }

@@ -169,6 +169,14 @@ impl NetLimiter {
             .cloned()
             .collect()
     }
+
+    pub fn clear_audit(&self, module_id: Option<&str>) {
+        let mut log = self.audit_log.lock().unwrap();
+        match module_id {
+            Some(m) => log.retain(|e| e.module_id != m),
+            None => log.clear(),
+        }
+    }
 }
 
 /// Checks whether an IPv4 address belongs to any RFC 6890 non-global / reserved range (SPEC.md §6.1).

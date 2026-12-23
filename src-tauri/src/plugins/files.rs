@@ -696,13 +696,36 @@ pub fn parse_csv_preview(text: &str) -> (char, Vec<String>, Vec<Vec<String>>) {
     (delimiter, headers, rows)
 }
 
-/// Lists persistent folders granted to `(module_id, profile_id)` for host Settings UI (QoL #62).
+#[derive(Debug, Clone, Serialize)]
+pub struct PersistentFolderStatus {
+    pub folder_id: String,
+    pub display_name: String,
+    pub read_only: bool,
+    pub granted_at: String,
+    pub exists: bool,
+}
+
+/// Lists persistent folders granted to `(module_id, profile_id)` for host Settings UI,
+/// revalidating whether each OS directory still exists (#35).
 pub fn list_granted_folders_for_profile(
     paths: &AppPaths,
     module_id: &str,
     profile_id: &str,
-) -> Vec<PersistentFolderRecord> {
-    FoldersStoreFile::load(&paths.profile_folders_path(module_id, profile_id)).folders
+) -> Vec<PersistentFolderStatus> {
+    FoldersStoreFile::load(&paths.profile_folders_path(module_id, profile_id))
+        .folders
+        .into_iter()
+        .map(|f| {
+            let exists = Path::new(&f.root_path).is_dir();
+            PersistentFolderStatus {
+                folder_id: f.folder_id,
+                display_name: f.display_name,
+                read_only: f.read_only,
+                granted_at: f.granted_at,
+                exists,
+            }
+        })
+        .collect()
 }
 
 /// Revokes a persistent folder by `folder_id` for host Settings UI (QoL #62).

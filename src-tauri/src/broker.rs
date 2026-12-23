@@ -164,6 +164,10 @@ impl CapabilityBroker {
         items
     }
 
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.lock().unwrap().len()
+    }
+
     /// Launches an installed module instance for `(module_id, profile_id)`, issuing a CSPRNG
     /// 256-bit `instance_token` and a 128-bit `ephemeral_prefix` for `paltaforma-rt` isolation.
     /// Supports concurrent instances across different profiles of the same module (Phase 2).

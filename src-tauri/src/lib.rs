@@ -36,7 +36,7 @@ use crate::manifest::ModuleManifest;
 use crate::plugins::files::{
     delete_private_file_for_profile, list_granted_folders_for_profile,
     list_private_files_for_profile, read_private_file_for_profile,
-    revoke_granted_folder_for_profile, PersistentFolderRecord, PrivateFileInfo,
+    revoke_granted_folder_for_profile, PersistentFolderStatus, PrivateFileInfo,
 };
 use crate::plugins::host::UiEventSink;
 use crate::plugins::net::{
@@ -181,12 +181,18 @@ impl UiEventSink for TauriUiSink {
     }
 
     fn emit_file_exported(&self, module_id: &str, label: &str, path: &std::path::Path) {
+        let folder_name = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
         let _ = self.app.emit(
             "paltaforma://file-exported",
             json!({
                 "module_id": module_id,
                 "label": label,
                 "path": path.to_string_lossy(),
+                "folder_name": folder_name,
             }),
         );
     }
@@ -924,6 +930,78 @@ fn get_network_audit(state: State<'_, HostState>, module_id: Option<String>) -> 
 }
 
 #[tauri::command]
+fn clear_network_audit(state: State<'_, HostState>, module_id: Option<String>) {
+    state.broker.net_limiter.clear_audit(module_id.as_deref());
+}
+
+#[tauri::command]
+fn read_profile_logo(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Value, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    let pp = PrintProfile::load_or_default(
+        &state
+            .broker
+            .paths
+            .profile_print_profile_path(&module_id, pid),
+    );
+    let slot = pp
+        .logo_slot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("logo");
+    if slot.contains("..") || slot.contains('/') || slot.contains('\\') {
+        return Err(HostError::invalid_params("Slot de logo inválido."));
+    }
+    let assets_dir = state.broker.paths.profile_assets_dir(&module_id, pid);
+    for (ext, mime) in [
+        (".png", "image/png"),
+        (".jpg", "image/jpeg"),
+        (".jpeg", "image/jpeg"),
+        (".svg", "image/svg+xml"),
+    ] {
+        let candidate = assets_dir.join(format!("{slot}{ext}"));
+        if candidate.is_file() {
+            let bytes = std::fs::read(&candidate)
+                .map_err(|_| HostError::backend("No se pudo leer el logo del perfil."))?;
+            let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+            return Ok(json!({ "present": true, "mime": mime, "data_base64": b64 }));
+        }
+    }
+    Ok(json!({ "present": false }))
+}
+
+#[tauri::command]
+fn remove_profile_logo(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<PrintProfile, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    let pp_path = state
+        .broker
+        .paths
+        .profile_print_profile_path(&module_id, pid);
+    let mut pp = PrintProfile::load_or_default(&pp_path);
+    let slot = pp.logo_slot.clone().unwrap_or_else(|| "logo".to_string());
+    if !slot.contains("..") && !slot.contains('/') && !slot.contains('\\') {
+        let assets_dir = state.broker.paths.profile_assets_dir(&module_id, pid);
+        for ext in [".png", ".jpg", ".jpeg", ".svg"] {
+            let old = assets_dir.join(format!("{slot}{ext}"));
+            if old.is_file() {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+    pp.logo_slot = None;
+    pp.save(&pp_path)?;
+    Ok(pp)
+}
+
+#[tauri::command]
 async fn handle_file_drop(
     state: State<'_, HostState>,
     instance_token: String,
@@ -936,6 +1014,21 @@ async fn handle_file_drop(
         .map_err(|_| HostError::backend("Error al procesar archivos arrastrados."))?
 }
 
+fn slugify_filename(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
 #[tauri::command]
 async fn create_backup_dialog(
     app: AppHandle,
@@ -946,7 +1039,24 @@ async fn create_backup_dialog(
 ) -> Result<Option<BackupMetadata>, HostError> {
     let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
     let stamp = chrono::Utc::now().format("%Y-%m-%d");
-    let suggested = format!("{module_id}-{pid}-{stamp}.appbackup");
+    // Fase 1 #22: Suggest human-readable .appbackup filename from app name & profile label
+    let (app_slug, prof_slug) = PermissionsStore::load(&state.broker.paths.permissions_path())
+        .ok()
+        .and_then(|s| s.modules.get(&module_id).cloned())
+        .map(|rec| {
+            let a = slugify_filename(&rec.name);
+            let p = rec
+                .profiles
+                .get(&pid)
+                .map(|pr| slugify_filename(&pr.label))
+                .unwrap_or_else(|| slugify_filename(&pid));
+            (
+                if a.is_empty() { module_id.clone() } else { a },
+                if p.is_empty() { pid.clone() } else { p },
+            )
+        })
+        .unwrap_or_else(|| (module_id.clone(), pid.clone()));
+    let suggested = format!("{app_slug}-{prof_slug}-{stamp}.appbackup");
     let (tx, rx) = oneshot::channel();
     app.dialog()
         .file()
@@ -1084,6 +1194,23 @@ fn toggle_favorite_module(
     s.toggle_favorite(&module_id);
     s.save(&path)?;
     Ok(s)
+}
+
+#[tauri::command]
+fn reorder_favorite_modules(
+    state: State<'_, HostState>,
+    ordered_ids: Vec<String>,
+) -> Result<GlobalSettings, HostError> {
+    let path = state.broker.paths.settings_path();
+    let mut s = GlobalSettings::load_or_default(&path);
+    s.reorder_favorites(ordered_ids);
+    s.save(&path)?;
+    Ok(s)
+}
+
+#[tauri::command]
+fn force_exit_app(app: AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -1355,7 +1482,7 @@ fn list_granted_folders(
     state: State<'_, HostState>,
     module_id: String,
     profile_id: Option<String>,
-) -> Vec<PersistentFolderRecord> {
+) -> Vec<PersistentFolderStatus> {
     let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
     list_granted_folders_for_profile(&state.broker.paths, &module_id, pid)
 }
@@ -1822,6 +1949,12 @@ fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
                     builder = builder.item(&mi);
                 }
             }
+            if let Ok(close_all) =
+                MenuItemBuilder::with_id("close_all", "Cerrar todas las instancias tibias")
+                    .build(app)
+            {
+                builder = builder.item(&close_all);
+            }
         }
     }
 
@@ -1854,6 +1987,9 @@ fn setup_system_tray(app: &AppHandle) {
                 "palette" => {
                     focus_main_window(app);
                     let _ = app.emit("paltaforma://open-palette", json!({}));
+                }
+                "close_all" => {
+                    let _ = app.emit("paltaforma://tray-close-all", json!({}));
                 }
                 "quit" => app.exit(0),
                 other if other.starts_with("open::") => {
@@ -1991,6 +2127,17 @@ pub fn run() {
                 if s.minimize_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
+                    return;
+                }
+                // Fase 1 #10: Confirm before exiting if background tasks or bootstrap are active
+                let busy_count = state.broker.in_flight_count()
+                    + usize::from(state.bootstrap_cancel.lock().unwrap().is_some());
+                if busy_count > 0 {
+                    api.prevent_close();
+                    let _ = window.emit(
+                        "paltaforma://confirm-exit",
+                        json!({ "active_tasks": busy_count }),
+                    );
                 }
             }
         })
@@ -2048,6 +2195,9 @@ pub fn run() {
             revoke_approved_net_host,
             set_offline_mode,
             get_network_audit,
+            clear_network_audit,
+            read_profile_logo,
+            remove_profile_logo,
             get_network_diagnostics,
             list_granted_folders,
             revoke_granted_folder,
@@ -2074,6 +2224,8 @@ pub fn run() {
             get_global_settings,
             save_global_settings,
             toggle_favorite_module,
+            reorder_favorite_modules,
+            force_exit_app,
             record_recent_session,
         ])
         .run(tauri::generate_context!())
