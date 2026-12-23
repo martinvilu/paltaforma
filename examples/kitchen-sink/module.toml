@@ -1,0 +1,40 @@
+[module]
+id = "org.ejemplo.kitchen-sink"
+name = "Kitchen Sink de Controles"
+summary = "Catálogo interactivo de visualización, carga de datos y redacción de texto."
+category = "Demostración"
+keywords = ["controles", "graficos", "markdown", "formularios", "demo"]
+version = "1.0.0"
+author = "Equipo paltaforma"
+license = "MIT"
+min_host_version = "0.1.0"
+entry = "main.py"
+icon = "assets/icon.png"
+
+[runtime]
+python_api = "3.12"
+dependencies = [
+    "pydantic>=2.7,<3.0",
+]
+
+[typst]
+default_paper = "a4"
+
+[ui]
+mode = "declarative"
+
+[permissions.sqlite.principal]
+mode = "read_write"
+max_size_mb = 100
+description = "Guarda registros de prueba y notas Markdown en tu equipo."
+
+[permissions.typst]
+enabled = true
+allowed_templates = ["@platform/table:1.0", "@platform/report:1.0"]
+description = "Exporta informes y tablas de demostración en PDF."
+
+[permissions.files]
+read_extensions = [".csv", ".txt", ".md"]
+write_extensions = [".csv", ".pdf"]
+max_file_size_mb = 10
+description = "Permite probar el selector de archivos Powerbox con CSV, TXT o MD."

@@ -467,4 +467,20 @@ max_file_size_mb = 25
         let svg = valid.replace("icon.png", "icon.svg");
         assert!(ModuleManifest::parse_and_validate(&svg, &default_pkgs()).is_err());
     }
+
+    #[test]
+    fn validates_repo_example_manifests() {
+        let lock = crate::bootstrap::RuntimeLock::embedded().unwrap();
+        let pkgs = lock.allowed_packages_set();
+        for rel in [
+            "../examples/gestor-gastos/module.toml",
+            "../examples/kitchen-sink/module.toml",
+        ] {
+            let raw = std::fs::read_to_string(rel).expect(rel);
+            assert!(
+                ModuleManifest::parse_and_validate(&raw, &pkgs).is_ok(),
+                "Example manifest failed validation: {rel}"
+            );
+        }
+    }
 }
