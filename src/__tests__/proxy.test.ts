@@ -67,6 +67,7 @@ describe("Worker IPC Proxy (TCB)", () => {
         invoked.push(req);
         return { request_id: req.request_id, ok: true, data: { label: "Principal" } };
       }),
+      readRuntimeAsset: vi.fn(async () => new ArrayBuffer(0)),
       cancelRequest: vi.fn(async () => true),
       launchModule: vi.fn(async (moduleId) => ({
         instance_token: `tok_real_${moduleId}`,
@@ -75,6 +76,7 @@ describe("Worker IPC Proxy (TCB)", () => {
         profile_id: "default",
         version: "1.0.0",
         entry: "main.py",
+        dependencies: [],
       })),
       unloadModule: vi.fn(async () => {}),
     };
@@ -119,6 +121,7 @@ describe("Worker IPC Proxy (TCB)", () => {
 
     const bridge: HostBridge = {
       invokeCapability: vi.fn(async (r) => ({ request_id: r.request_id, ok: true, data: {} })),
+      readRuntimeAsset: vi.fn(async () => new ArrayBuffer(0)),
       cancelRequest: vi.fn(async () => true),
       launchModule: vi.fn(async (moduleId) => ({
         instance_token: `tok_${moduleId}`,
@@ -127,6 +130,7 @@ describe("Worker IPC Proxy (TCB)", () => {
         profile_id: "default",
         version: "1.0.0",
         entry: "main.py",
+        dependencies: [],
       })),
       unloadModule: vi.fn(async (tok) => {
         unloaded.push(tok);

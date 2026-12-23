@@ -2,10 +2,12 @@
 /**
  * Dedicated Web Worker running Pyodide (CPython WASM) and injected `host_sdk`.
  *
- * Security notes:
+ * Security & cross-WebView notes:
  * - Never calls Tauri `invoke` directly (only `postMessage` to main-thread proxy).
  * - Never knows or transmits `instance_token` / `module_id` / `profile_id`.
- * - Loads Pyodide and module entry strictly from the host `paltaforma-rt` local scheme.
+ * - Fetches Pyodide, verified wheels, and `/inst/<ephemeral_prefix>/...` via the host
+ *   `read_runtime_asset` IPC bridge (same containment rules as `paltaforma-rt://`), avoiding
+ *   WebKitGTK cross-scheme Worker fetch limitations and `importScripts` DOMException.
  */
 
 const HOST_SDK_PY = `
@@ -129,7 +131,12 @@ app = _App()
 
 let pyodide: any = null;
 let reqCounter = 0;
+let assetCounter = 0;
 const pendingCapabilities = new Map<string, (respJson: string) => void>();
+const pendingAssets = new Map<
+  string,
+  { resolve: (bytes: ArrayBuffer) => void; reject: (err: Error) => void }
+>();
 
 (self as any).__paltaforma_call = (capability: string, method: string, paramsJson: string) => {
   return new Promise<string>((resolve) => {
@@ -146,31 +153,137 @@ const pendingCapabilities = new Map<string, (respJson: string) => void>();
   });
 };
 
+function requestRuntimeAsset(assetPath: string): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    assetCounter += 1;
+    const assetId = `asset_${Date.now()}_${assetCounter}`;
+    pendingAssets.set(assetId, { resolve, reject });
+    self.postMessage({
+      type: "runtime_asset_request",
+      asset_id: assetId,
+      path: assetPath,
+    });
+  });
+}
+
+function guessContentType(path: string): string {
+  if (path.endsWith(".wasm")) return "application/wasm";
+  if (path.endsWith(".js") || path.endsWith(".mjs")) return "application/javascript; charset=utf-8";
+  if (path.endsWith(".json")) return "application/json; charset=utf-8";
+  if (path.endsWith(".zip") || path.endsWith(".whl")) return "application/zip";
+  if (path.endsWith(".py")) return "text/x-python; charset=utf-8";
+  return "application/octet-stream";
+}
+
+function installRuntimeFetchShim(runtimeBaseUrl: string) {
+  const basePrefix = runtimeBaseUrl.replace(/\/+$/, "");
+  const originalFetch = globalThis.fetch.bind(globalThis);
+
+  // WebKitGTK can reject WebAssembly.instantiateStreaming on synthetic Response objects,
+  // and pyodide.mjs swallows the rejection without falling back (causing a permanent hang).
+  const origInstantiateStreaming = WebAssembly.instantiateStreaming?.bind(WebAssembly);
+  if (origInstantiateStreaming) {
+    WebAssembly.instantiateStreaming = async (source, importObject) => {
+      const resp = await source;
+      const fallbackClone = resp.clone();
+      try {
+        return await origInstantiateStreaming(Promise.resolve(resp), importObject);
+      } catch {
+        const buf = await fallbackClone.arrayBuffer();
+        return await WebAssembly.instantiate(buf, importObject);
+      }
+    };
+  }
+
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const urlStr =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+
+    // Intercept local runtimeBaseUrl OR Pyodide's default CDN URL if it resolves wheels there
+    let relPath: string | null = null;
+    if (urlStr.startsWith(basePrefix + "/")) {
+      relPath = urlStr.slice(basePrefix.length); // starts with '/'
+    } else {
+      const cdnMatch = urlStr.match(/^https:\/\/cdn\.jsdelivr\.net\/pyodide\/v[^/]+\/full\/(.+)$/);
+      if (cdnMatch) {
+        relPath = `/pyodide/${cdnMatch[1]}`;
+      }
+    }
+
+    if (relPath !== null) {
+      try {
+        const bytes = await requestRuntimeAsset(relPath);
+        return new Response(bytes, {
+          status: 200,
+          headers: { "Content-Type": guessContentType(relPath) },
+        });
+      } catch (err: any) {
+        return new Response(err?.message ?? "Not Found", { status: 404 });
+      }
+    }
+
+    // Block all external network fetches from the Worker (SPEC.md §3.2)
+    if (/^https?:\/\//i.test(urlStr) && !urlStr.startsWith(self.location.origin)) {
+      throw new TypeError("Red directa bloqueada en Worker: usá host.net.");
+    }
+    return originalFetch(input, init);
+  };
+}
+
+async function importRuntimeModuleFromBytes(assetPath: string): Promise<any> {
+  const bytes = await requestRuntimeAsset(assetPath);
+  const blob = new Blob([bytes], { type: "application/javascript" });
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    return await import(/* @vite-ignore */ blobUrl);
+  } finally {
+    URL.revokeObjectURL(blobUrl);
+  }
+}
+
 async function bootModule(payload: {
   runtimeBaseUrl: string;
   ephemeralPrefix: string;
   entryFile: string;
+  dependencies?: string[];
 }) {
-  const pyodideModuleUrl = `${payload.runtimeBaseUrl}/pyodide/pyodide.mjs`;
-  const mod = await import(/* @vite-ignore */ pyodideModuleUrl);
+  installRuntimeFetchShim(payload.runtimeBaseUrl);
+
+  // Pre-load pyodide.asm.js first so `globalThis._createPyodideModule` is defined
+  // before `loadPyodide()`, bypassing `importScripts` inside ES Module Workers on WebKitGTK.
+  if (typeof (globalThis as any)._createPyodideModule !== "function") {
+    await importRuntimeModuleFromBytes("/pyodide/pyodide.asm.js");
+  }
+  const mod = await importRuntimeModuleFromBytes("/pyodide/pyodide.mjs");
+
+  const indexURL = `${payload.runtimeBaseUrl.replace(/\/+$/, "")}/pyodide/`;
   pyodide = await mod.loadPyodide({
-    indexURL: `${payload.runtimeBaseUrl}/pyodide/`,
+    indexURL,
+    lockFileURL: `${indexURL}pyodide-lock.json`,
   });
+
+  // Load declared module dependencies from local wheels_cache (offline)
+  const deps = payload.dependencies ?? [];
+  if (deps.length > 0) {
+    await pyodide.loadPackage(deps);
+  }
 
   // Register injected `host` module
   pyodide.FS.writeFile("/host.py", HOST_SDK_PY);
 
   // Fetch module entry code from session-isolated prefix
-  const entryUrl = `${payload.runtimeBaseUrl}/inst/${payload.ephemeralPrefix}/${payload.entryFile}`;
-  const resp = await fetch(entryUrl);
-  if (!resp.ok) {
-    throw new Error(`No se pudo cargar ${payload.entryFile} (HTTP ${resp.status}).`);
-  }
-  const source = await resp.text();
+  const entryBytes = await requestRuntimeAsset(
+    `/inst/${payload.ephemeralPrefix}/${payload.entryFile}`
+  );
+  const source = new TextDecoder("utf-8").decode(entryBytes);
   pyodide.FS.writeFile("/app_main.py", source);
 
   await pyodide.runPythonAsync(`
-import sys, importlib
+import sys
 if "/" not in sys.path:
     sys.path.insert(0, "/")
 import app_main
@@ -186,6 +299,16 @@ self.addEventListener("message", async (event: MessageEvent) => {
 
   if (msg.type === "ping") {
     self.postMessage({ type: "pong" });
+    return;
+  }
+
+  if (msg.type === "runtime_asset_response") {
+    const waiter = pendingAssets.get(msg.asset_id);
+    if (waiter) {
+      pendingAssets.delete(msg.asset_id);
+      if (msg.ok) waiter.resolve(msg.bytes);
+      else waiter.reject(new Error(msg.error ?? "No se pudo leer recurso del runtime."));
+    }
     return;
   }
 

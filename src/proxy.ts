@@ -15,6 +15,7 @@ export interface LaunchInfo {
   profile_id: string;
   version: string;
   entry: string;
+  dependencies: string[];
 }
 
 export interface CapabilityResponse {
@@ -30,7 +31,7 @@ export interface CapabilityResponse {
 }
 
 export interface WorkerLike {
-  postMessage(message: unknown): void;
+  postMessage(message: unknown, transfer?: Transferable[]): void;
   terminate(): void;
   addEventListener(type: "message" | "error", listener: (event: any) => void): void;
   removeEventListener(type: "message" | "error", listener: (event: any) => void): void;
@@ -44,6 +45,7 @@ export interface HostBridge {
     method: string;
     params: unknown;
   }): Promise<CapabilityResponse>;
+  readRuntimeAsset(path: string): Promise<ArrayBuffer>;
   cancelRequest(requestId: string): Promise<boolean>;
   launchModule(moduleId: string): Promise<LaunchInfo>;
   unloadModule(instanceToken: string): Promise<void>;
@@ -175,6 +177,28 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
         return;
       }
 
+      if (msg.type === "runtime_asset_request") {
+        const assetId = String(msg.asset_id ?? "");
+        const assetPath = String(msg.path ?? "");
+        options.bridge
+          .readRuntimeAsset(assetPath)
+          .then((bytes) => {
+            worker.postMessage(
+              { type: "runtime_asset_response", asset_id: assetId, ok: true, bytes },
+              [bytes]
+            );
+          })
+          .catch((err) => {
+            worker.postMessage({
+              type: "runtime_asset_response",
+              asset_id: assetId,
+              ok: false,
+              error: err?.message ?? String(err),
+            });
+          });
+        return;
+      }
+
       if (msg.type === "capability_call") {
         // CRITICAL SECURITY INVARIANT (SPEC.md §2.1):
         // Lookup the authoritative token from the private closure Map;
@@ -247,6 +271,7 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       runtimeBaseUrl: options.runtimeBaseUrl,
       ephemeralPrefix: launch.ephemeral_prefix,
       entryFile: launch.entry,
+      dependencies: launch.dependencies ?? [],
     });
   }
 

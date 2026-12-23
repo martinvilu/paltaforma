@@ -92,6 +92,8 @@ const proxy = createWorkerProxyManager({
   bridge: {
     invokeCapability: (request) =>
       invoke<CapabilityResponse>("capability_call", { request }),
+    readRuntimeAsset: (path) =>
+      invoke<ArrayBuffer>("read_runtime_asset", { path }),
     cancelRequest: (requestId) =>
       invoke<boolean>("capability_cancel", { requestId }),
     launchModule: (moduleId) =>
@@ -271,8 +273,12 @@ async function renderView(view: any) {
         },
       },
       async (payload) => {
-        const res = await proxy.runAction(modId, view.action, payload);
-        handleActionResponse(res);
+        try {
+          const res = await proxy.runAction(modId, view.action, payload);
+          handleActionResponse(res);
+        } catch (err: any) {
+          showToast("error", err?.message ?? String(err));
+        }
       }
     );
     currentViewCleanup = cleanup;
@@ -289,8 +295,12 @@ async function renderView(view: any) {
       btn.className = "btn";
       btn.textContent = String(act.label);
       btn.addEventListener("click", async () => {
-        const res = await proxy.runAction(modId, act.action, {});
-        handleActionResponse(res);
+        try {
+          const res = await proxy.runAction(modId, act.action, {});
+          handleActionResponse(res);
+        } catch (err: any) {
+          showToast("error", err?.message ?? String(err));
+        }
       });
       bar.appendChild(btn);
     }
