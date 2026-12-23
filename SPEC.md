@@ -14,13 +14,13 @@
 
 ### 1.1 Propósito
 
-**`paltaforma`** es una única aplicación de escritorio multiplataforma (Windows, macOS y Linux) que funciona como entorno de ejecución para aplicaciones simples escritas en Python —orientadas a productividad, automatización, procesamiento de documentos, generación de informes/impresos en PDF, consumo controlado de APIs HTTPS y orquestación de APIs de IA— dentro de un entorno aislado, con persistencia local confiable en SQLite y sin exigir al usuario final instalar Python, gestionar entornos virtuales ni usar la terminal.
+**`paltaforma`** es una única aplicación de escritorio multiplataforma (Windows, macOS y Linux) que funciona como entorno de ejecución para aplicaciones simples escritas en Python —orientadas a productividad, automatización, procesamiento de documentos, generación de informes/impresos en PDF y consumo controlado de APIs HTTPS— dentro de un entorno aislado, con persistencia local confiable en SQLite y sin exigir al usuario final instalar Python, gestionar entornos virtuales ni usar la terminal.
 
 `paltaforma` se instala una sola vez y ofrece un **menú lanzador** unificado —más soporte de apertura directa desde enlaces web (`paltaforma://`)— para descubrir, instalar, abrir y administrar múltiples **aplicaciones individuales** que corren aisladas dentro del mismo host compartido.
 
 ### 1.2 Decisiones Arquitectónicas No Negociables
 
-1. **Sin ejecución de modelos LLM locales pesados:** El consumo de IA se realiza mediante proveedores remotos (OpenAI, Anthropic, Gemini u otros endpoints compatibles) gestionados por el host en Rust.
+1. **Sin ejecución de modelos LLM locales pesados ni subsistema de IA integrado:** `paltaforma` no incluye motor de inferencia ni subsistema `native.llm` en su núcleo. Si una aplicación requiere consumir APIs externas (incluida IA remota), deberá esperar a los perfiles de credenciales en `native.net` (ver Apéndice A) o gestionar datos localmente.
 
 2. **Aislamiento por defecto:** El código Python corre en WebAssembly (Pyodide) dentro de *Dedicated Web Workers*, sin acceso directo al sistema de archivos, red del navegador, variables de entorno ni credenciales.
 
@@ -52,7 +52,7 @@
 |  |  - Biblioteca / catálogo e instalador de aplicaciones             |  |
 |  |  - Marco (chrome) de cada aplicación activa (pestaña o ventana)   |  |
 |  |  - Renderizador UI Declarativa (incl. selector de archivos)       |  |
-|  |  - Gestor de permisos, API Keys, dominios HTTPS y carpetas        |  |
+|  |  - Gestor de permisos, dominios HTTPS y carpetas                  |  |
 |  |  - Visor / Modal de impresión PDF (Typst SVG) - Perfiles/backups  |  |
 |  +-------------------------------+-----------------------------------+  |
 |                                  | postMessage (Worker API)             |
@@ -77,7 +77,6 @@
 |  |  - `native.typst` (Typst + PDF)   |  |  - JSON-RPC 2.0 via stdio  |  |
 |  |  - `native.net` (HTTPS/Anti-SSRF) |  |  - Verificados con minisign|  |
 |  |  - `native.files` (Selector SO)   |  |                            |  |
-|  |  - `native.llm` (IA + Keychain)   |  |                            |  |
 |  +-----------------------------------+  +----------------------------+  |
 +-------------------------------------------------------------------------+
 
@@ -90,7 +89,7 @@ El host organiza todos los datos bajo `app_data_dir` del sistema operativo (resu
 ```
 <app_data_dir>/
 ├── config/
-│   ├── settings.json               # Preferencias globales (tema, API Keys, papel, deep links, red, tray)
+│   ├── settings.json               # Preferencias globales (tema, papel, deep links, red, tray)
 │   └── permissions.db              # Base interna del host (permisos, hosts/carpetas aprobadas, perfiles, favoritos, slugs y auditoría)
 ├── runtime/
 │   ├── pyodide/                    # Runtime core de Pyodide (empaquetado o cacheado)
@@ -216,7 +215,7 @@ Toda petición originada en un módulo Python hacia el `CapabilityBroker` usa un
 
 1. **Handles Opacos (cero rutas reales):** Ningún módulo Python ni plantilla Typst recibe rutas absolutas del sistema operativo (ni para SQLite, ni para imágenes, ni para archivos elegidos en el selector ni para descargas). Solo se refieren alias declarados (ej. `"principal"`, `"logo_perfil"`), identificadores persistentes de carpeta aprobada (`folder_id`) o tokens efímeros (`file_handle` / `write_handle`).
 
-2. **Aislamiento Total de Red del Worker:** La política CSP del shell y del Worker impide peticiones salientes directas arbitrarias desde código de módulo (`fetch`, `XMLHttpRequest`, `pyfetch` y `WebSocket` bloqueados o redirigidos únicamente al puente autorizado del host). Toda salida a Internet atraviesa **`native.net`** (o `native.llm`) en Rust, eliminando problemas de CORS y permitiendo aplicar lista blanca, TLS estricto, anti-SSRF y límites de tamaño antes de entregar datos a Python.
+2. **Aislamiento Total de Red del Worker:** La política CSP del shell y del Worker impide peticiones salientes directas arbitrarias desde código de módulo (`fetch`, `XMLHttpRequest`, `pyfetch` y `WebSocket` bloqueados o redirigidos únicamente al puente autorizado del host). Toda salida a Internet atraviesa **`native.net`** en Rust, eliminando problemas de CORS y permitiendo aplicar lista blanca, TLS estricto, anti-SSRF y límites de tamaño antes de entregar datos a Python.
 
 3. **Consentimiento en Lenguaje Humano:** Al instalar o actualizar un módulo que solicite nuevos permisos, la UI del host traduce el manifiesto técnico a afirmaciones comprensibles:
 
@@ -228,11 +227,9 @@ Toda petición originada en un módulo Python hacia el `CapabilityBroker` usa un
 
    * `[permissions.files]` -> *"Abrir únicamente los archivos CSV, TXT o PDF que elijas con el selector (hasta 25 MB) y guardar archivos cuando vos lo indiques."* (si solicita `allow_persistent_folders`, aclara: *"y recordar una carpeta específica elegida por vos"*).
 
-   * `[permissions.llm]` -> *"Enviar texto a tu proveedor de IA configurado (OpenAI/Gemini)."*
-
    * `[deep_links]` -> *"Permitir que enlaces web `paltaforma://` abran pantallas específicas de esta app (siempre revisando antes si modifican datos)."*
 
-4. **Secretos fuera del WebView:** Las API Keys de IA y los tokens de servicios HTTPS opcionales se almacenan en el llavero nativo del SO (Windows Credential Manager, macOS Keychain, Linux Secret Service vía crate `keyring`). `native.llm` y `native.net` inyectan las cabeceras de autorización en Rust; ni JavaScript, ni Pyodide, ni Typst tienen acceso al secreto.
+4. **Secretos fuera del WebView:** Los tokens de servicios HTTPS opcionales se almacenan en el llavero nativo del SO (Windows Credential Manager, macOS Keychain, Linux Secret Service vía crate `keyring`). `native.net` inyecta las cabeceras de autorización en Rust; ni JavaScript, ni Pyodide, ni Typst tienen acceso al secreto.
 
 5. **Revocación Inmediata:** El usuario puede revocar permisos por aplicación (y perfil) en cualquier momento desde Ajustes —incluyendo dominios HTTPS recordados, carpetas persistentes autorizadas y la opción de bloquear enlaces `paltaforma://`—. El `CapabilityBroker` y el enrutador de enlaces consultan la política vigente en cada llamada e invalidan inmediatamente *handles* o concesiones revocadas.
 
@@ -504,8 +501,6 @@ Los módulos declaran sus necesidades externas en `[permissions.net]`:
 
 * **Inyección segura de credenciales (`auth_profiles`, opcional):** Si un módulo consume una API REST que requiere un token o clave privada del usuario, el módulo no solicita ni lee la clave. Declara un `auth_profile` vinculado a un **host exacto** (sin comodines); el usuario carga su clave una sola vez en Ajustes (guardada en `keyring`) y `native.net` la inyecta en Rust (`Authorization: Bearer ...` o cabecera personalizada) únicamente en peticiones hacia ese host exacto.
 
-* **Relación con `native.llm`:** `native.llm` reutiliza internamente la misma infraestructura `reqwest` + `rustls` + anti-SSRF, manteniendo además el catálogo de proveedores de IA y el soporte de streaming SSE.
-
 #### 6.2.3 Límites Operativos, Descargas por Streaming, Caché y Auditoría
 
 * **Límites por defecto (configurables por el host):**
@@ -659,7 +654,7 @@ Un **Módulo Nativo** expone capacidades del sistema operativo o cómputo de alt
 
 ### 7.1 Modalidad A: Módulos Nativos *In-Tree* (Crates de Primera Parte)
 
-Son capacidades centrales compiladas directamente dentro del binario de `paltaforma` (`native.sqlite`, `native.typst`, `native.net`, `native.files`, `native.llm`, `native.crypto`).
+Son capacidades centrales compiladas directamente dentro del binario de `paltaforma` (`native.sqlite`, `native.typst`, `native.net`, `native.files`).
 
 #### Interfaz Rust Obligatoria
 
@@ -907,10 +902,6 @@ allow_persistent_folders = false          # true si necesita recordar una carpet
 private_storage_mb = 50                   # Opcional: adjuntos internos persistentes en profiles/<id>/files/
 description = "Permite elegir recibos/extractos para importar, cargar un logo y guardar reportes."
 
-[permissions.llm]
-enabled = true
-purpose = "Extraer fecha, monto y categoría de recibos de texto."
-
 [permissions.native_plugins]
 # Declaración explícita si requiere un sidecar opcional
 "ext.pdf_extractor" = { version = "^1.0", methods = ["extract_text"] }
@@ -953,7 +944,7 @@ purpose = "Extraer fecha, monto y categoría de recibos de texto."
 
 7. **Independencia de Secretos:**
 
-   * Ningún módulo puede solicitar al usuario contraseñas o API Keys en sus formularios propios ni almacenar secretos en texto plano en SQLite. Debe usar las capacidades provistas por el host (`host.llm` o `[permissions.net.auth_profiles]`).
+   * Ningún módulo puede solicitar al usuario contraseñas o API Keys en sus formularios propios ni almacenar secretos en texto plano en SQLite. Debe usar las capacidades provistas por el host (`[permissions.net.auth_profiles]`).
 
 8. **Internacionalización y Mensajes Claros:**
 
@@ -1174,8 +1165,6 @@ async def on_unload() -> None:
 
 * `host.files`: `.pick_open(extensions=None, multiple=False)`, `.pick_save(suggested_name, extensions=None)`, `.pick_directory(alias=None, mode="read_only", persist=False)`, `.list_directory(folder_id, relative_path="")`, `.open_from_folder(folder_id, relative_path, mode="read")`, `.stat(handle)`, `.read_text(handle, encoding="utf-8", max_bytes=None)`, `.read_bytes(handle, offset=0, length=None)`, `.write_text(write_handle, text)`, `.write_bytes(write_handle, data)`, `.commit_save(write_handle)`, `.copy_to_profile_asset(handle, asset_slot)`, `.private_put(...)`, `.private_get(...)`, `.private_delete(...)`, `.release(handle)`.
 
-* `host.llm`: `.is_configured()`, `.complete(messages, model_tier="fast"|"smart", json_schema=None)`, `.stream(...)`.
-
 * `host.plugins.call(plugin_id, method, params)`: Invocación a sidecars declarados en `[permissions.native_plugins]` (permite delegar `file_handle` opacos sin leerlos en Python).
 
 * `host.ui`: `.progress(fraction, message)`, `.notify(level, message)`.
@@ -1259,11 +1248,11 @@ El shell de `paltaforma` envuelve cada aplicación abierta con un marco uniforme
 
 3. **Ubicación de Ventana (`Pestaña` / `Separar en ventana`):** Según `preferred_surface` (y preferencia del usuario), la app puede abrirse como pestaña dentro de la ventana principal o desacoplarse en una ventana secundaria del mismo proceso Tauri.
 
-4. **Indicador de Estado y Privacidad:** Muestra con íconos simples si la app trabaja solo local, a cuántos dominios HTTPS tiene acceso (con enlace rápido a auditoría de red y revocación), qué carpetas persistentes tiene autorizadas, si tiene proveedor de IA configurado, si está sin conexión o si alguna cuota de almacenamiento se acerca al límite.
+4. **Indicador de Estado y Privacidad:** Muestra con íconos simples si la app trabaja solo local, a cuántos dominios HTTPS tiene acceso (con enlace rápido a auditoría de red y revocación), qué carpetas persistentes tiene autorizadas, si está sin conexión o si alguna cuota de almacenamiento se acerca al límite.
 
 5. **Menú "Mis datos":** Acceso directo garantizado por el host a respaldos (`.appbackup`), restauración, gestión de carpetas autorizadas y exportación abierta (incluyendo informes/listados rápidos vía `@platform/table`), aunque el código Python de la app no incluya esas pantallas.
 
-6. **Ajustes de la App vs. Impresión vs. Globales:** Acceso directo a las preferencias propias del perfil (`app_settings.json`), **preferencias de impresión y membrete (`print_profile.json`, incluyendo selector nativo para cargar logo)**, permisos concedidos (`native.net`, `native.files`, `paltaforma://`) y enlace a la configuración global de `paltaforma` (ej. API Keys).
+6. **Ajustes de la App vs. Impresión vs. Globales:** Acceso directo a las preferencias propias del perfil (`app_settings.json`), **preferencias de impresión y membrete (`print_profile.json`, incluyendo selector nativo para cargar logo)**, permisos concedidos (`native.net`, `native.files`, `paltaforma://`) y enlace a la configuración global de `paltaforma`.
 
 7. **Progreso y Cancelación:** Barra persistente enlazada a `host.ui.progress()` y al `CancellationToken` del host durante acciones prolongadas (incluyendo descargas HTTPS, lectura de archivos grandes y compilación de informes extensos).
 
@@ -1305,7 +1294,7 @@ Como un usuario puede tener varias aplicaciones abiertas dentro de `paltaforma` 
 
 * **Reactivación transparente:** Al volver a hacer clic en la aplicación suspendida (o al recibir un `paltaforma://`), el host recrea el Worker, re-ejecuta `init()` y restaura `ui_state.json` para que el usuario retome exactamente donde quedó (los *handles* efímeros de archivos no sobreviven a la suspensión; si un campo tenía un archivo sin procesar, la UI indica con claridad que debe seleccionarse de nuevo).
 
-* **Protección de tareas en curso:** Una aplicación con una acción activa (ej. importando un CSV, descargando un archivo por HTTPS, esperando respuesta de `host.llm` o generando un informe Typst) **nunca se suspende** automáticamente hasta que la acción termine o el usuario la cancele.
+* **Protección de tareas en curso:** Una aplicación con una acción activa (ej. importando un CSV, descargando un archivo por HTTPS o generando un informe Typst) **nunca se suspende** automáticamente hasta que la acción termine o el usuario la cancele.
 
 * **Cierre del entorno:** Al cerrar `paltaforma`, si alguna aplicación tiene una tarea en curso, el host muestra un diálogo simple (*"Hay 1 tarea en curso en Gestor de Gastos. ¿Esperar o cerrar ahora?"*) y notifica cancelación ordenada antes de salir, limpiando `temp/handles/`.
 
@@ -1313,7 +1302,7 @@ Como un usuario puede tener varias aplicaciones abiertas dentro de `paltaforma` 
 
 1. **Separación de Configuraciones:**
 
-   * *Configuración global (propiedad de `paltaforma`):* tema visual, idioma, API Keys de IA, tamaño de papel predeterminado, límites de RAM/Workers, comportamiento de la bandeja del sistema, política global de enlaces `paltaforma://`, preferencias de proxy del sistema y carpeta de respaldos por defecto.
+   * *Configuración global (propiedad de `paltaforma`):* tema visual, idioma, tamaño de papel predeterminado, límites de RAM/Workers, comportamiento de la bandeja del sistema, política global de enlaces `paltaforma://`, preferencias de proxy del sistema y carpeta de respaldos por defecto.
 
    * *Configuración de la aplicación (propiedad del perfil):* opciones funcionales concretas (ej. moneda predeterminada, límite mensual, categorías iniciales) expuestas vía `get_settings_schema()` y guardadas en `app_settings.json` mediante `host.app.settings_get/set()`.
 
@@ -1321,11 +1310,11 @@ Como un usuario puede tener varias aplicaciones abiertas dentro de `paltaforma` 
 
 2. **Estado Inicial Útil (*Empty State / Onboarding*):** Al abrir una aplicación por primera vez (base vacía), esta no debe mostrar pantallas en blanco ni errores. Debe explicar brevemente qué hace y ofrecer una acción evidente (ej. *"Agregar tu primer registro"* o *"Cargar datos de ejemplo"*).
 
-3. **Transparencia y Degradación Elegante sin IA / sin Internet:**
+3. **Transparencia y Degradación Elegante sin Internet:**
 
-   * Si la aplicación usa `host.llm` o `host.net` y no hay conexión o el usuario aún no cargó su API Key, la aplicación **debe abrir normalmente** y mantener operativas todas las funciones locales (lectura, creación manual, importación vía selector de archivos, búsqueda en SQLite, **generación e impresión de PDF con Typst** y exportación).
+   * Si la aplicación usa `host.net` y no hay conexión, la aplicación **debe abrir normalmente** y mantener operativas todas las funciones locales (lectura, creación manual, importación vía selector de archivos, búsqueda en SQLite, **generación e impresión de PDF con Typst** y exportación).
 
-   * En las acciones que requieran IA o red externa, el host/app muestra un aviso claro (o dato cacheado etiquetado si `cache_mode` lo permite) con botón directo *"Configurar clave de IA"* o *"Reintentar cuando vuelva Internet"*.
+   * En las acciones que requieran red externa, el host/app muestra un aviso claro (o dato cacheado etiquetado si `cache_mode` lo permite) con botón directo *"Reintentar cuando vuelva Internet"*.
 
 ### 9.6 Menú Lanzador de Aplicaciones
 
@@ -1366,7 +1355,7 @@ Como un usuario puede tener varias aplicaciones abiertas dentro de `paltaforma` 
 
 2. **Paleta Rápida de Comandos (`Ctrl+K` / `Cmd+K`):**
 
-   * Accesible desde cualquier aplicación abierta sin abandonar la vista actual. Permite saltar a otra aplicación/perfil, abrir el lanzador o ejecutar accesos rápidos del host (*"Ajustes de IA"*, *"Mis respaldos"*, *"Permisos de red"*).
+   * Accesible desde cualquier aplicación abierta sin abandonar la vista actual. Permite saltar a otra aplicación/perfil, abrir el lanzador o ejecutar accesos rápidos del host (*"Mis respaldos"*, *"Permisos de red"*).
 
 3. **Menú de Bandeja del Sistema (*System Tray*, opcional en Ajustes):**
 
@@ -1488,7 +1477,7 @@ Dado que cualquier página web puede disparar `paltaforma://...` sin consentimie
 
 2. **Sin acceso automático a archivos del disco:** Prohibido aceptar esquemas `file://` o rutas locales dentro de parámetros de URL; un enlace web nunca genera un `file_handle`.
 
-3. **Sin acciones destructivas silenciosas:** El validador del registro rechaza manifiestos donde acciones que borran datos, envían información a `host.llm`/`native.net` o modifican configuraciones declaren `require_confirmation = false`.
+3. **Sin acciones destructivas silenciosas:** El validador del registro rechaza manifiestos donde acciones que borran datos, envían información a `native.net` o modifican configuraciones declaren `require_confirmation = false`.
 
 4. **Control de perfiles:** `profile=` solo acepta perfiles existentes (`[a-z0-9-]+`). Si el perfil no existe, el host nunca crea uno silenciosamente; pregunta al usuario si abrir en `"Principal"` (`default`) o cancelar.
 
@@ -1571,7 +1560,7 @@ Para ilustrar cómo los contratos de las Secciones 4–9 se integran en una herr
 
 • `paltaforma://gestor-gastos/historial?periodo=2026-12`. |
 | **Superficie y Perfiles** | Abre en `tab` (separable a ventana). `supports_profiles = true`: ej. usuario mantiene *"Personal"* (`default`) y *"Consultoría"* (`consultoria`) en paralelo, cada uno con su propio `print_profile.json` y adjuntos privados. |
-| **Permisos solicitados** | `sqlite.principal` (`read_write`, 200 MB), `typst` (`render_from_sqlite` solo lectura sobre `principal`, `templates/`), `net` (`GET` solo hacia `api.dolarapi.com`, caché offline), `files` (`.csv`, `.txt`, `.pdf`, `.png`, `.jpg` lectura hasta 25 MB; `.csv`, `.md`, `.pdf` escritura; `private_storage_mb = 50`), `llm` (opcional, para extraer datos de recibos), `deep_links`, sidecar opcional `ext.pdf_extractor`. |
+| **Permisos solicitados** | `sqlite.principal` (`read_write`, 200 MB), `typst` (`render_from_sqlite` solo lectura sobre `principal`, `templates/`), `net` (`GET` solo hacia `api.dolarapi.com`, caché offline), `files` (`.csv`, `.txt`, `.pdf`, `.png`, `.jpg` lectura hasta 25 MB; `.csv`, `.md`, `.pdf` escritura; `private_storage_mb = 50`), `deep_links`, sidecar opcional `ext.pdf_extractor`. |
 | **Ajustes propios (`app_settings.json`)** | `moneda` (`"ARS" \| "USD" \| "EUR"`), `presupuesto_mensual` (número opcional), `categorias_favoritas` (lista). Editables desde el botón *"Ajustes"* del marco. |
 | **Base SQLite (`principal.db`)** | Tablas `gastos (id, concepto, monto, moneda, categoria, fecha, fuente, private_file_id, creado_en)` e índice FTS5 sobre `concepto` y `categoria`. Migraciones automáticas en `init()`. |
 | **Red Externa (`native.net`)** | Consulta cotizaciones en `https://api.dolarapi.com/v1/dolares/oficial` únicamente cuando el usuario pulsa *"Cotización USD"* o actualiza el tablero. Sin Internet, muestra el último valor cacheado con aviso visible. |
@@ -1591,7 +1580,7 @@ Todos abren el modal uniforme de vista previa con opción *"Guardar PDF"* (incl.
 
 4. **Resumen** (tarjetas de total gastado vs. presupuesto y gráfico mensual por categoría). |
    | **Primer Uso (*Empty State*)** | Muestra tarjeta de bienvenida con dos botones: *"Registrar mi primer gasto"* y *"Cargar 5 ejemplos"*. |
-   | **Comportamiento con IA / Offline** | Con `host.llm` configurado, elegir o arrastrar un recibo PDF/TXT extrae texto (vía `ext.pdf_extractor` usando `file_handle` o `host.files`), solicita JSON estructurado a la IA y **pre-llena el formulario para revisión humana** (nunca inserta sin confirmación). Sin API Key o sin Internet, la app funciona completa en modo manual, importación CSV y generación/impresión PDF. |
+   | **Comportamiento Offline** | Sin Internet, la app funciona completa en modo manual, importación CSV y generación/impresión PDF. |
    | **Respaldo y Portabilidad** | Genera `gestor-gastos-consultoria-YYYY-MM-DD.appbackup` (incluyendo logo, `print_profile.json` y recibos privados) para llevar los datos a otra PC con `paltaforma` instalada, o exporta `gastos.csv` / `gastos.pdf`. |
    | **Acceso Directo** | Usuario crea *"Gastos Consultoría"* en el Escritorio → ejecuta `paltaforma --launch-app=org.ejemplo.gestor-gastos --profile=consultoria`. |
 
@@ -1605,13 +1594,13 @@ Todos abren el modal uniforme de vista previa con opción *"Guardar PDF"* (incl.
 
 4. **Estado Inicial Útil (*Empty State*):** Al abrirse con base vacía, debe orientar claramente al usuario hacia su primera acción.
 
-5. **Confirmación de Acciones Destructivas, Asistidas por IA o Disparadas por URL:** Toda eliminación masiva, carga inferida por `host.llm`, conexión a dominio no declarado (`allow_user_urls`) o acción con efectos secundarios invocada por `paltaforma://` debe pedir confirmación previa clara al usuario.
+5. **Confirmación de Acciones Destructivas o Disparadas por URL:** Toda eliminación masiva, conexión a dominio no declarado (`allow_user_urls`) o acción con efectos secundarios invocada por `paltaforma://` debe pedir confirmación previa clara al usuario.
 
 6. **Compatibilidad Total con Perfiles, Impresión y `.appbackup`:** Todo el estado duradero debe residir únicamente en `native.sqlite`, `files/` (si aplica), `app_settings.json`, `print_profile.json`, `assets/` y `ui_state.json` dentro del perfil activo.
 
 7. **Informes Uniformes Offline:** Todo documento imprimible debe emitirse mediante `native.typst`, respetando el tamaño de papel elegido por el usuario y funcionando sin Internet.
 
-8. **Degradación Elegante:** Operación local completa (incluida importación de archivos y generación de PDF) cuando no existe conexión a Internet o no hay API Key de IA configurada.
+8. **Degradación Elegante:** Operación local completa (incluida importación de archivos y generación de PDF) cuando no existe conexión a Internet.
 
 ## 10. Especificación de Interfaces de Usuario (UI)
 
@@ -1627,7 +1616,7 @@ El desarrollador de Python no escribe HTML, CSS ni JavaScript. El shell de Tauri
 
   * `x-ui: "directory-picker"`: solo si `allow_persistent_folders = true`; muestra la etiqueta del alias y botón *"Cambiar carpeta..."*, devolviendo `{ folder_id, display_name }`.
 
-* **Componentes de salida:** `markdown`, `table` (con búsqueda, ordenación, paginación y botón automático **"Imprimir tabla"** vía `@platform/table`), `cards`, `chart` (gráficos simples declarativos), `key_value`, `notification`, `document_preview` (abre el modal uniforme de vista previa/impresión de `native.typst`) y `stream_text` (para respuestas en tiempo real de `host.llm`).
+* **Componentes de salida:** `markdown`, `table` (con búsqueda, ordenación, paginación y botón automático **"Imprimir tabla"** vía `@platform/table`), `cards`, `chart` (gráficos simples declarativos), `key_value`, `notification` y `document_preview` (abre el modal uniforme de vista previa/impresión de `native.typst`).
 
 * **Soporte de progreso y cancelación:** Cada ejecución de `run_action`, descarga por `native.net` o renderizado Typst muestra automáticamente un indicador de progreso alimentado por `host.ui.progress()` y un botón "Cancelar" enlazado al `CancellationToken` del host.
 
@@ -1652,7 +1641,7 @@ Para mantener instaladores livianos y actualizaciones rápidas sin fricción par
 
 | Canal | Contenido | Mecanismo de Actualización | Frecuencia | 
 | ----- | ----- | ----- | ----- | 
-| **1. Host Core (`paltaforma`)** | Binario Tauri (`paltaforma`) + plugins *in-tree* (`native.sqlite`, `native.typst`, `native.net`, `native.files`, `native.llm`) + plantillas `@platform/*` + fuentes estáticas OFL + registro `paltaforma://` + Pyodide core | `tauri-plugin-updater` leyendo `latest.json` en GitHub Releases | Mensual / cambios de plataforma | 
+| **1. Host Core (`paltaforma`)** | Binario Tauri (`paltaforma`) + plugins *in-tree* (`native.sqlite`, `native.typst`, `native.net`, `native.files`) + plantillas `@platform/*` + fuentes estáticas OFL + registro `paltaforma://` + Pyodide core | `tauri-plugin-updater` leyendo `latest.json` en GitHub Releases | Mensual / cambios de plataforma | 
 | **2. Sidecars** | Binarios nativos opcionales (`ext.*`) | Descarga bajo demanda leyendo `sidecars-registry.json` firmado | Bajo demanda | 
 | **3. Módulos Python / Apps** | Paquetes `.zip` (con `templates/*.typ`) + metadatos de lanzador, `deep_links` y permisos de red/archivos | Catálogo en el menú lanzador leyendo `registry.json` (GitHub Pages / Releases) | Continua (sin reiniciar `paltaforma`) | 
 
@@ -1754,4 +1743,4 @@ Se ejecuta en cada Pull Request (validación) y en cada tag de publicación (emp
 
 * \[ \] Respaldo y restauración verificados con `.appbackup` (incluyendo configuración de impresión y adjuntos privados `files/`), exportación abierta (`.db`/`.csv`/`.jsonl`/`.pdf`) y desinstalación que revoca permisos y permite conservar datos.
 
-* \[ \] Degradación elegante sin conexión a Internet o sin API Key (si usa `host.llm` o `host.net`), manteniendo importación local, generación/impresión PDF local y confirmación previa en acciones destructivas o asistidas por IA.
+* \[ \] Degradación elegante sin conexión a Internet (si usa `host.net`), manteniendo importación local, generación/impresión PDF local y confirmación previa en acciones destructivas.
