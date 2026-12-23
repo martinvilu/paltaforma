@@ -13,6 +13,7 @@ import {
   renderSortableTable,
   type PickedFilePayload,
 } from "./declarative";
+import { createMessageHistory, renderHistoryList } from "./history";
 
 interface InstalledModule {
   module_id: string;
@@ -57,6 +58,7 @@ const elSearch = document.getElementById("launcher-search") as HTMLInputElement;
 const elActiveTitle = document.getElementById("active-app-title") as HTMLElement;
 const elPrivacyBadge = document.getElementById("privacy-badge") as HTMLElement;
 const elBtnHome = document.getElementById("btn-home") as HTMLButtonElement;
+const elBtnHistory = document.getElementById("btn-history") as HTMLButtonElement;
 const elBtnInstallZip = document.getElementById("btn-install-zip") as HTMLButtonElement;
 const elBtnMyData = document.getElementById("btn-my-data") as HTMLButtonElement;
 const elBtnSettings = document.getElementById("btn-app-settings") as HTMLButtonElement;
@@ -74,13 +76,45 @@ const dlgBootstrap = document.getElementById("bootstrap-dialog") as HTMLDialogEl
 const dlgInstall = document.getElementById("install-dialog") as HTMLDialogElement;
 const dlgData = document.getElementById("data-dialog") as HTMLDialogElement;
 const dlgSettings = document.getElementById("settings-dialog") as HTMLDialogElement;
+const dlgHistory = document.getElementById("history-dialog") as HTMLDialogElement;
+const elHistoryContainer = document.getElementById("history-container") as HTMLElement;
 
+const messageHistory = createMessageHistory();
 let modules: InstalledModule[] = [];
 let activeModuleId: string | null = null;
+let currentViewId: string | null = null;
 let currentViewCleanup: (() => Promise<void>) | null = null;
 let activeSchema: { views: any[] } = { views: [] };
 
-function showToast(level: string, message: string) {
+function activeSourceLabel(moduleId?: string | null): string {
+  const target = moduleId ?? activeModuleId;
+  if (!target) return "paltaforma";
+  return modules.find((m) => m.module_id === target)?.name ?? target;
+}
+
+function updateHistoryUi() {
+  elBtnHistory.textContent = `Mensajes (${messageHistory.count()})`;
+  if (dlgHistory.open) {
+    renderHistoryList(document, elHistoryContainer, messageHistory.list());
+  }
+}
+
+function showProgress(fraction: number, message: string) {
+  elProgressFooter.hidden = false;
+  elProgressMeter.value = Math.min(1, Math.max(0, fraction));
+  elProgressLabel.textContent = message;
+}
+
+function hideProgress() {
+  elProgressFooter.hidden = true;
+  elProgressMeter.value = 0;
+  elProgressLabel.textContent = "";
+}
+
+function showToast(level: string, message: string, source?: string) {
+  messageHistory.add(level, message, source ?? activeSourceLabel());
+  updateHistoryUi();
+
   const div = document.createElement("div");
   div.className = `toast toast-${level}`;
   div.textContent = message;
@@ -108,14 +142,24 @@ const proxy = createWorkerProxyManager({
   runtimeBaseUrl: resolveRuntimeBaseUrl(),
   onUnresponsive: (moduleId) => {
     if (activeModuleId === moduleId) {
-      elRecoveryText.textContent = "La aplicación no respondió al heartbeat (15 s).";
+      const msg = "La aplicación no respondió al heartbeat (15 s).";
+      elRecoveryText.textContent = msg;
       elRecoveryBanner.hidden = false;
+      messageHistory.add("warning", msg, activeSourceLabel(moduleId));
+      updateHistoryUi();
+    }
+  },
+  onResponsive: (moduleId) => {
+    if (activeModuleId === moduleId) {
+      elRecoveryBanner.hidden = true;
     }
   },
   onWorkerCrash: (moduleId, reason) => {
     if (activeModuleId === moduleId) {
       elRecoveryText.textContent = reason;
       elRecoveryBanner.hidden = false;
+      messageHistory.add("error", reason, activeSourceLabel(moduleId));
+      updateHistoryUi();
     }
   },
 });
@@ -188,9 +232,7 @@ async function openApp(moduleId: string) {
   const mod = modules.find((m) => m.module_id === moduleId);
   if (!mod) return;
 
-  elProgressFooter.hidden = false;
-  elProgressMeter.value = 0.2;
-  elProgressLabel.textContent = `Iniciando ${mod.name}...`;
+  showProgress(0.2, `Iniciando ${mod.name}...`);
 
   try {
     await proxy.openModule(moduleId);
@@ -214,9 +256,9 @@ async function openApp(moduleId: string) {
       await renderView(activeSchema.views[0]);
     }
   } catch (err: any) {
-    showToast("error", `No se pudo abrir ${mod.name}: ${err?.message ?? err}`);
+    showToast("error", `No se pudo abrir ${mod.name}: ${err?.message ?? err}`, mod.name);
   } finally {
-    elProgressFooter.hidden = true;
+    hideProgress();
   }
 }
 
@@ -239,14 +281,26 @@ function renderAppTabs() {
   });
 }
 
+async function executeAction(modId: string, action: string, payload: unknown): Promise<any> {
+  try {
+    const res = await proxy.runAction(modId, action, payload);
+    return res;
+  } finally {
+    // Always clear and hide the status/progress bar when the action finishes
+    hideProgress();
+  }
+}
+
 async function renderView(view: any) {
   if (currentViewCleanup) {
     await currentViewCleanup();
     currentViewCleanup = null;
   }
+  hideProgress();
   elAppContent.replaceChildren();
   if (!activeModuleId) return;
   const modId = activeModuleId;
+  currentViewId = String(view.id ?? "");
 
   if (view.type === "form") {
     const { element, cleanup } = renderDeclarativeForm(
@@ -274,8 +328,8 @@ async function renderView(view: any) {
       },
       async (payload) => {
         try {
-          const res = await proxy.runAction(modId, view.action, payload);
-          handleActionResponse(res);
+          const res = await executeAction(modId, view.action, payload);
+          await handleActionResponse(res);
         } catch (err: any) {
           showToast("error", err?.message ?? String(err));
         }
@@ -296,8 +350,8 @@ async function renderView(view: any) {
       btn.textContent = String(act.label);
       btn.addEventListener("click", async () => {
         try {
-          const res = await proxy.runAction(modId, act.action, {});
-          handleActionResponse(res);
+          const res = await executeAction(modId, act.action, {});
+          await handleActionResponse(res);
         } catch (err: any) {
           showToast("error", err?.message ?? String(err));
         }
@@ -306,15 +360,19 @@ async function renderView(view: any) {
     }
     elAppContent.appendChild(bar);
 
-    const res = await proxy.runAction(modId, view.data_action, { page: 1 });
-    if (res?.type === "table") {
-      const tbl = renderSortableTable(
-        document,
-        String(view.title ?? "Tabla"),
-        res.columns ?? [],
-        res.rows ?? []
-      );
-      elAppContent.appendChild(tbl);
+    try {
+      const res = await executeAction(modId, view.data_action, { page: 1 });
+      if (res?.type === "table") {
+        const tbl = renderSortableTable(
+          document,
+          String(view.title ?? "Tabla"),
+          res.columns ?? [],
+          res.rows ?? []
+        );
+        elAppContent.appendChild(tbl);
+      }
+    } catch (err: any) {
+      showToast("error", err?.message ?? String(err));
     }
     return;
   }
@@ -324,10 +382,14 @@ async function renderView(view: any) {
   }
 }
 
-function handleActionResponse(res: any) {
+async function handleActionResponse(res: any) {
   if (!res) return;
   if (res.type === "notification") {
     showToast(res.level ?? "info", String(res.message ?? ""));
+  }
+  if (Array.isArray(res.refresh_views) && currentViewId && res.refresh_views.includes(currentViewId)) {
+    const view = activeSchema.views.find((v) => v.id === currentViewId);
+    if (view) await renderView(view);
   }
 }
 
@@ -344,6 +406,8 @@ elBtnHome.addEventListener("click", async () => {
     currentViewCleanup = null;
   }
   activeModuleId = null;
+  currentViewId = null;
+  hideProgress();
   elAppView.hidden = true;
   elLauncherView.hidden = false;
   elBtnMyData.hidden = true;
@@ -355,6 +419,16 @@ elBtnHome.addEventListener("click", async () => {
 });
 
 elSearch.addEventListener("input", () => renderLauncher());
+
+elBtnHistory.addEventListener("click", () => {
+  renderHistoryList(document, elHistoryContainer, messageHistory.list());
+  dlgHistory.showModal();
+});
+
+document.getElementById("btn-history-clear")?.addEventListener("click", () => {
+  messageHistory.clear();
+  updateHistoryUi();
+});
 
 elBtnInstallZip.addEventListener("click", async () => {
   try {
@@ -498,14 +572,26 @@ document.getElementById("btn-recovery-restore")?.addEventListener("click", () =>
 
 // Listen to host UI events
 async function initShell() {
-  await listen<{ fraction: number; message: string }>("paltaforma://ui-progress", (e) => {
-    elProgressFooter.hidden = false;
-    elProgressMeter.value = e.payload.fraction;
-    elProgressLabel.textContent = e.payload.message;
-  });
-  await listen<{ level: string; message: string }>("paltaforma://ui-notify", (e) => {
-    showToast(e.payload.level, e.payload.message);
-  });
+  await listen<{ module_id?: string; fraction: number; message: string }>(
+    "paltaforma://ui-progress",
+    (e) => {
+      if (e.payload.fraction >= 1) {
+        hideProgress();
+      } else {
+        showProgress(e.payload.fraction, e.payload.message);
+      }
+      if (e.payload.message) {
+        messageHistory.add("info", e.payload.message, activeSourceLabel(e.payload.module_id));
+        updateHistoryUi();
+      }
+    }
+  );
+  await listen<{ module_id?: string; level: string; message: string }>(
+    "paltaforma://ui-notify",
+    (e) => {
+      showToast(e.payload.level, e.payload.message, activeSourceLabel(e.payload.module_id));
+    }
+  );
   await listen<{ downloaded_bytes: number; total_bytes: number; artifact_id: string }>(
     "paltaforma://bootstrap-progress",
     (e) => {

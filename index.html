@@ -14,6 +14,9 @@
           <span id="privacy-badge" class="badge" hidden></span>
         </div>
         <div class="topbar-right">
+          <button id="btn-history" type="button" class="btn btn-ghost">
+            Mensajes (0)
+          </button>
           <button id="btn-install-zip" type="button" class="btn btn-primary">
             Instalar paquete (.zip)
           </button>
@@ -126,6 +129,16 @@
       </div>
       <form method="dialog" class="dialog-actions">
         <button value="close" class="btn" autofocus>Cerrar</button>
+      </form>
+    </dialog>
+
+    <!-- Message history modal -->
+    <dialog id="history-dialog" aria-labelledby="history-title">
+      <h1 id="history-title">Historial de mensajes</h1>
+      <div id="history-container"></div>
+      <form method="dialog" class="dialog-actions">
+        <button id="btn-history-clear" type="button" class="btn">Limpiar</button>
+        <button value="close" class="btn btn-primary" autofocus>Cerrar</button>
       </form>
     </dialog>
 
