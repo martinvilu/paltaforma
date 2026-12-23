@@ -33,7 +33,7 @@ Esta especificación se organiza en tres fases:
 - **Fase 2 (Expansión — Apéndice A):** Perfiles múltiples concurrentes, suspensión por inactividad, *watchdog*, `render_from_sqlite`, plantillas Typst personalizadas (`templates/*.typ`), vista previa SVG, `print_profile.json`, PDF/A, PDF/UA, impresión nativa, `write_handle`, `capability_call_binary`, `net_cache`, `auth_profiles`, `allow_user_urls`, arrastrar y soltar (*Drag & Drop*), `.appbackup` cifrado y registro remoto firmado.
 - **Fase 3 (Ecosistema — Apéndice A):** Enlaces `paltaforma://`, paleta `Ctrl+K`, bandeja del sistema (*System Tray*), `sandboxed_iframe`, carpetas persistentes (`folder_id`), paquetes Typst `@preview/*`, *sidecars* (procesos nativos externos) y acceso opcional a hosts locales (`allowed_local_hosts`).
 
-**Aplicación piloto:** El caso de referencia de Fase 1 es `org.ejemplo.gestor-gastos` (*Gestor de Gastos*), cuyo código completo vive en [examples/gestor-gastos/main.py](file:///home/mrtin/dev/paltaforma/examples/gestor-gastos/main.py). Antes de iniciar Fase 2 se documentarán las aplicaciones concretas que justifiquen cada extensión.
+**Aplicación piloto:** El caso de referencia de Fase 1 es `org.ejemplo.gestor-gastos` (*Gestor de Gastos*), cuyo código completo vive en [examples/gestor-gastos/main.py](examples/gestor-gastos/main.py). Antes de iniciar Fase 2 se documentarán las aplicaciones concretas que justifiquen cada extensión.
 
 **Fuera de alcance:** `paltaforma` no incluye subsistema de IA integrado (`native.llm`) ni módulo genérico `native.crypto` expuesto a Python.
 
@@ -556,7 +556,7 @@ description = "Permite elegir archivos CSV o TXT para importar y guardar informe
 3. **Esquema SQLite versionado:** Todo cambio de esquema **DEBE** ejecutarse mediante `host.sqlite(alias).migrate(...)` dentro de `init()`.
 4. **Identificador de archivo:** El token de archivo se llama siempre `file_handle`.
 5. **Rendimiento y memoria:** Objetivo de memoria del Worker **`< 256 MB`** y arranque de instancia **`< 4 s`** en equipo de referencia (4 núcleos, 8 GB RAM, SSD, con *bootstrap* ya en caché local). El shell **PUEDE** cachear el módulo WebAssembly compilado si el WebView de la plataforma lo soporta de forma persistente (se verificará en pruebas por SO).
-6. **Código de referencia:** Ver la implementación completa de la aplicación piloto en [examples/gestor-gastos/main.py](file:///home/mrtin/dev/paltaforma/examples/gestor-gastos/main.py) (incluye paginación correcta con `LIMIT 51` y manejo de `HostError` / `truncated`).
+6. **Código de referencia:** Ver la implementación completa de la aplicación piloto en [examples/gestor-gastos/main.py](examples/gestor-gastos/main.py) (incluye paginación correcta con `LIMIT 51` y manejo de `HostError` / `truncated`).
 
 ---
 
