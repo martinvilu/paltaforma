@@ -1879,3 +1879,253 @@ dialog.palette-dialog:modal {
 .dialog-tabpanel-body {
   padding-top: 0.25rem;
 }
+
+/* --- Fase 1 QoL (#1–#50) Styles --- */
+
+.card-footer-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.card-badges-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.card.is-dragging {
+  opacity: 0.55;
+  border-style: dashed;
+}
+
+.card.is-drag-over {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.context-menu {
+  position: fixed;
+  z-index: 3000;
+  min-width: 210px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.22);
+  padding: 0.3rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.context-menu-item {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  padding: 0.42rem 0.65rem;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.86rem;
+}
+
+.context-menu-item:hover,
+.context-menu-item:focus-visible {
+  background: var(--bg);
+  outline: none;
+}
+
+.palette-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.palette-kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.74rem;
+  padding: 0.1rem 0.38rem;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.palette-item.is-selected .palette-kbd {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.45);
+  color: #ffffff;
+}
+
+.palette-sec-hint {
+  font-size: 0.72rem;
+  opacity: 0.85;
+}
+
+.shortcuts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  font-size: 0.88rem;
+}
+
+.shortcuts-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.55rem;
+}
+
+.shortcuts-list kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.78rem;
+  padding: 0.12rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  white-space: nowrap;
+}
+
+.tab-btn.has-draft::after {
+  content: " ●";
+  color: var(--warn-border);
+  font-size: 0.75em;
+}
+
+.table-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+/* Fase 1 #15: Sticky table header on long tables */
+.table-region {
+  max-height: 62vh;
+  overflow: auto;
+}
+
+.table-region thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface);
+  box-shadow: inset 0 -1px 0 var(--border);
+}
+
+/* Fase 1 #16 & #18: Markdown code copy block & reading time */
+.md-code-block {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  margin: 0.65rem 0;
+  background: var(--bg);
+}
+
+.md-code-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.25rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 0.78rem;
+}
+
+.md-code-block pre {
+  margin: 0;
+  padding: 0.7rem;
+  overflow-x: auto;
+  font-size: 0.84rem;
+}
+
+.md-read-time {
+  margin-left: auto;
+  font-size: 0.82rem;
+}
+
+/* Fase 1 #19 & #20: Chart empty state & interactive legend toggles */
+.chart-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  padding: 1.5rem 1rem;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  color: var(--muted);
+  text-align: center;
+}
+
+.legend-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.15rem 0.35rem;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
+.legend-toggle:hover {
+  background: var(--bg);
+}
+
+.legend-toggle.is-muted {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+
+/* Fase 1 #25, #29, #30, #34, #42 */
+.quota-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.quota-ok {
+  background: var(--primary) !important;
+}
+
+.quota-warn {
+  background: #d97706 !important;
+}
+
+.quota-danger {
+  background: var(--danger) !important;
+}
+
+.logo-preview-thumb {
+  width: 38px;
+  height: 38px;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #ffffff;
+  padding: 2px;
+}
+
+.is-compiling {
+  opacity: 0.55;
+  transition: opacity 0.15s ease;
+}
+
+.file-picker-wrap.is-drop-target {
+  outline: 2px dashed var(--primary);
+  outline-offset: 3px;
+  border-radius: var(--radius);
+}
+
+.toast-container-urgent {
+  bottom: 5.5rem;
+}

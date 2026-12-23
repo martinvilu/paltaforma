@@ -143,6 +143,8 @@
       </footer>
 
       <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
+      <div id="toast-container-urgent" class="toast-container toast-container-urgent" role="alert" aria-live="assertive"></div>
+      <div id="launcher-context-menu" class="context-menu" role="menu" hidden></div>
     </div>
 
     <!-- Bootstrap modal -->
@@ -283,9 +285,13 @@
           <div class="form-field">
             <label for="brand-logo">Logo del membrete (assets del perfil)</label>
             <div class="inline-actions">
+              <img id="brand-logo-preview" class="logo-preview-thumb" alt="Vista previa del logo" hidden />
               <input id="brand-logo" type="text" placeholder="Ej.: logo" />
               <button id="btn-pick-logo" type="button" class="btn btn-sm">
                 Elegir imagen de logo (PNG/JPG/SVG)
+              </button>
+              <button id="btn-remove-logo" type="button" class="btn btn-sm btn-ghost" hidden>
+                Quitar logo
               </button>
             </div>
           </div>
@@ -367,10 +373,11 @@
                 id="audit-filter-input"
                 type="search"
                 class="search-input"
-                style="width: 220px"
+                style="width: 200px"
                 placeholder="Filtrar por host, perfil o HTTP..."
               />
               <button id="btn-copy-audit" type="button" class="btn btn-sm">Copiar log</button>
+              <button id="btn-clear-audit" type="button" class="btn btn-sm btn-ghost">Limpiar</button>
             </div>
           </div>
           <div id="settings-net-audit" class="audit-box"></div>
@@ -399,6 +406,15 @@
         <div class="dialog-tabpanel-body stack">
           <h2>Uso de disco del perfil activo</h2>
           <div id="storage-stats-box" class="storage-stats-box"></div>
+          <div id="sqlite-quota-wrap" class="quota-bar-wrap" hidden>
+            <div class="hbar-head">
+              <span id="sqlite-quota-label" class="muted">Cuota SQLite</span>
+              <strong id="sqlite-quota-pct">0%</strong>
+            </div>
+            <div class="hbar-track">
+              <div id="sqlite-quota-fill" class="hbar-fill"></div>
+            </div>
+          </div>
           <div class="inline-actions">
             <button id="btn-clear-net-cache" type="button" class="btn btn-sm">
               Limpiar caché de red y temporales
@@ -413,12 +429,18 @@
           <div class="stack">
             <label class="form-field">
               <span>Contraseña de cifrado opcional (XChaCha20-Poly1305)</span>
-              <input
-                id="backup-passphrase"
-                type="password"
-                autocomplete="off"
-                placeholder="Dejá vacío para respaldo sin cifrar"
-              />
+              <div class="inline-actions">
+                <input
+                  id="backup-passphrase"
+                  type="password"
+                  autocomplete="off"
+                  placeholder="Dejá vacío para respaldo sin cifrar"
+                  style="flex: 1"
+                />
+                <button id="btn-toggle-pass" type="button" class="btn btn-sm btn-ghost" aria-pressed="false">
+                  Mostrar
+                </button>
+              </div>
             </label>
             <div id="backup-strength-row" class="strength-meter muted">Sin cifrar</div>
             <label class="form-field" id="backup-confirm-wrap" hidden>
@@ -460,7 +482,23 @@
           <ul id="db-backups-list" class="profiles-list"></ul>
 
           <hr />
-          <h2>Archivos privados del perfil (files/)</h2>
+          <div class="inline-actions" style="justify-content: space-between">
+            <h2 style="margin: 0">Archivos privados del perfil (files/)</h2>
+            <div class="inline-actions">
+              <input
+                id="private-files-filter"
+                type="search"
+                class="search-input"
+                style="width: 170px"
+                placeholder="Filtrar por nombre..."
+              />
+              <select id="private-files-sort" aria-label="Ordenar archivos privados">
+                <option value="name">Por nombre</option>
+                <option value="size">Por tamaño</option>
+                <option value="date">Por fecha</option>
+              </select>
+            </div>
+          </div>
           <ul id="private-files-list" class="profiles-list"></ul>
         </div>
       </div>
@@ -566,13 +604,21 @@
               Salida en vivo de <code>print()</code> y tracebacks del Worker Python (<kbd>Ctrl+R</kbd> recarga en modo dev).
             </span>
             <div class="inline-actions">
+              <input
+                id="dev-console-search"
+                type="search"
+                class="search-input"
+                style="width: 165px"
+                placeholder="Buscar salida..."
+              />
               <select id="dev-console-filter" aria-label="Filtrar flujo Python">
                 <option value="all">Todos</option>
                 <option value="stdout">stdout</option>
                 <option value="stderr">stderr</option>
               </select>
+              <button id="btn-dev-console-traceback" type="button" class="btn btn-sm">Copiar traceback</button>
               <button id="btn-dev-console-copy" type="button" class="btn btn-sm">Copiar</button>
-              <button id="btn-dev-console-clear" type="button" class="btn btn-sm">Limpiar consola</button>
+              <button id="btn-dev-console-clear" type="button" class="btn btn-sm">Limpiar</button>
             </div>
           </div>
           <pre id="dev-console-output" class="dev-console-output"></pre>
@@ -702,13 +748,68 @@
       </form>
     </dialog>
 
-    <!-- Interactive allow_user_urls approval modal (QoL #71) -->
+    <!-- Interactive allow_user_urls approval modal (QoL #71 + Fase 1 #37) -->
     <dialog id="net-approve-dialog" aria-labelledby="net-approve-title">
       <h1 id="net-approve-title">Aprobar conexión a dominio nuevo</h1>
       <p id="net-approve-text"></p>
+      <p id="net-approve-note" class="muted"></p>
       <form method="dialog" class="dialog-actions">
         <button value="deny" class="btn" autofocus>Rechazar</button>
         <button value="approve" class="btn btn-primary">Aprobar dominio</button>
+      </form>
+    </dialog>
+
+    <!-- Keyboard Shortcuts Cheat Sheet modal (Fase 1 #8) -->
+    <dialog id="shortcuts-dialog" class="dialog-wide" aria-labelledby="shortcuts-title">
+      <h1 id="shortcuts-title">Atajos de teclado de paltaforma</h1>
+      <div class="templates-grid">
+        <div class="stack">
+          <h2>Shell y navegación</h2>
+          <ul class="shortcuts-list">
+            <li><kbd>Ctrl+K</kbd> <span>Abrir paleta rápida (<code>&gt;</code> acciones, <code>@</code> perfiles, <code>#</code> vistas)</span></li>
+            <li><kbd>Shift+Enter</kbd> <span>Acción secundaria en <code>Ctrl+K</code> (ej. abrir en modo seguro)</span></li>
+            <li><kbd>Alt+1..9</kbd> <span>Cambiar entre pestañas de la app activa</span></li>
+            <li><kbd>Alt+Home</kbd> <span>Volver al lanzador de aplicaciones (o botón Atrás del mouse)</span></li>
+            <li><kbd>?</kbd> / <kbd>Ctrl+/</kbd> <span>Abrir esta hoja de atajos</span></li>
+          </ul>
+          <h2>Formularios y tablas</h2>
+          <ul class="shortcuts-list">
+            <li><kbd>Ctrl+Enter</kbd> <span>Enviar el formulario activo</span></li>
+            <li><kbd>Esc</kbd> <span>Limpiar filtro de tabla o salir de pantalla completa</span></li>
+            <li><kbd>Doble clic</kbd> <span>Copiar valor de una celda al portapapeles</span></li>
+          </ul>
+        </div>
+        <div class="stack">
+          <h2>Editor Markdown</h2>
+          <ul class="shortcuts-list">
+            <li><kbd>Ctrl+B</kbd> <span>Aplicar negrita</span></li>
+            <li><kbd>Ctrl+I</kbd> <span>Aplicar cursiva</span></li>
+            <li><kbd>Ctrl+K</kbd> <span>Insertar enlace HTTPS</span></li>
+            <li><kbd>Pegar URL</kbd> <span>Con texto seleccionado, lo convierte en <code>[texto](url)</code></span></li>
+          </ul>
+          <h2>Vista previa Typst y desarrollo</h2>
+          <ul class="shortcuts-list">
+            <li><kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd> <span>Acercar, alejar o ajustar al ancho en Vista previa</span></li>
+            <li><kbd>←</kbd> / <kbd>→</kbd> <span>Navegar entre páginas en Vista previa</span></li>
+            <li><kbd>Ctrl+P</kbd> <span>Enviar a impresión directa desde Vista previa</span></li>
+            <li><kbd>Ctrl+R</kbd> <span>Recargar carpeta local en modo desarrollo</span></li>
+          </ul>
+        </div>
+      </div>
+      <form method="dialog" class="dialog-actions">
+        <button value="close" class="btn btn-primary" autofocus>Cerrar</button>
+      </form>
+    </dialog>
+
+    <!-- Confirm exit while background tasks are running (Fase 1 #10) -->
+    <dialog id="confirm-exit-dialog" aria-labelledby="confirm-exit-title">
+      <h1 id="confirm-exit-title">Hay tareas en curso</h1>
+      <p id="confirm-exit-text">
+        Todavía hay una operación activa (como una descarga o respaldo). ¿Querés esperar a que termine o salir igual?
+      </p>
+      <form method="dialog" class="dialog-actions">
+        <button value="wait" class="btn btn-primary" autofocus>Seguir trabajando</button>
+        <button value="exit" class="btn btn-danger">Salir de todas formas</button>
       </form>
     </dialog>
 
