@@ -266,7 +266,6 @@ const elPrivacyBadge = document.getElementById("privacy-badge") as HTMLElement;
 const elSafeModeBadge = document.getElementById("safe-mode-badge") as HTMLElement;
 const elBtnHome = document.getElementById("btn-home") as HTMLButtonElement;
 const elBtnOfflineToggle = document.getElementById("btn-offline-toggle") as HTMLButtonElement;
-const elBtnDevConsole = document.getElementById("btn-dev-console") as HTMLButtonElement;
 const elBtnPalette = document.getElementById("btn-palette") as HTMLButtonElement;
 const elBtnHostPrefs = document.getElementById("btn-host-prefs") as HTMLButtonElement;
 const elBtnHistory = document.getElementById("btn-history") as HTMLButtonElement;
@@ -274,7 +273,6 @@ const elBtnRegistry = document.getElementById("btn-registry") as HTMLButtonEleme
 const elBtnInstallZip = document.getElementById("btn-install-zip") as HTMLButtonElement;
 const elBtnTemplates = document.getElementById("btn-templates") as HTMLButtonElement;
 const elBtnPrintSettings = document.getElementById("btn-print-settings") as HTMLButtonElement;
-const elBtnMyData = document.getElementById("btn-my-data") as HTMLButtonElement;
 const elBtnSettings = document.getElementById("btn-app-settings") as HTMLButtonElement;
 const elTaintBanner = document.getElementById("taint-banner") as HTMLElement;
 const elTaintText = document.getElementById("taint-text") as HTMLElement;
@@ -285,9 +283,10 @@ const elDropOverlayTitle = document.getElementById("drop-overlay-title") as HTML
 const elDropOverlayHint = document.getElementById("drop-overlay-hint") as HTMLElement;
 const elAppTabs = document.getElementById("app-tabs") as HTMLElement;
 const elAppContent = document.getElementById("app-content") as HTMLElement;
-const elProgressFooter = document.getElementById("progress-bar") as HTMLElement;
+const elStatusDot = document.getElementById("status-dot") as HTMLElement;
+const elStatusText = document.getElementById("status-text") as HTMLElement;
+const elStatusProgressWrap = document.getElementById("status-progress-wrap") as HTMLElement;
 const elProgressMeter = document.getElementById("progress-meter") as HTMLProgressElement;
-const elProgressLabel = document.getElementById("progress-label") as HTMLElement;
 const elBtnCancelTask = document.getElementById("btn-cancel-task") as HTMLButtonElement;
 const elToastContainer = document.getElementById("toast-container") as HTMLElement;
 const elRecoveryBanner = document.getElementById("recovery-banner") as HTMLElement;
@@ -297,7 +296,6 @@ const dlgBootstrap = document.getElementById("bootstrap-dialog") as HTMLDialogEl
 const dlgInstall = document.getElementById("install-dialog") as HTMLDialogElement;
 const dlgProfiles = document.getElementById("profiles-dialog") as HTMLDialogElement;
 const dlgPrintPreview = document.getElementById("print-preview-dialog") as HTMLDialogElement;
-const dlgData = document.getElementById("data-dialog") as HTMLDialogElement;
 const dlgSettings = document.getElementById("settings-dialog") as HTMLDialogElement;
 const dlgHistory = document.getElementById("history-dialog") as HTMLDialogElement;
 const dlgHostPrefs = document.getElementById("host-prefs-dialog") as HTMLDialogElement;
@@ -305,9 +303,9 @@ const dlgPalette = document.getElementById("command-palette-dialog") as HTMLDial
 const dlgTemplates = document.getElementById("templates-dialog") as HTMLDialogElement;
 const dlgDeepLinkConfirm = document.getElementById("deeplink-confirm-dialog") as HTMLDialogElement;
 const dlgNetApprove = document.getElementById("net-approve-dialog") as HTMLDialogElement;
-const dlgDevConsole = document.getElementById("dev-console-dialog") as HTMLDialogElement;
 const dlgRegistry = document.getElementById("registry-dialog") as HTMLDialogElement;
 const elDevConsoleOutput = document.getElementById("dev-console-output") as HTMLElement;
+const elDevConsoleFilter = document.getElementById("dev-console-filter") as HTMLSelectElement;
 const elPaletteInput = document.getElementById("palette-input") as HTMLInputElement;
 const elPaletteList = document.getElementById("palette-list") as HTMLElement;
 const elHistoryContainer = document.getElementById("history-container") as HTMLElement;
@@ -345,11 +343,27 @@ let selectedCategory = "ALL";
 const moduleIconUrls = new Map<string, string>();
 const lastTabByInstance = new Map<string, string>();
 const devDirByModule = new Map<string, string>();
-const devConsoleLines: string[] = [];
+const devConsoleEntries: Array<{ stream: "stdout" | "stderr"; line: string }> = [];
 let lastAuditSnapshot: NetAuditEntry[] = [];
 let pendingBackupInspectPath: string | null = null;
 let reminderDismissedFor = new Set<string>();
 let activeModuleId: string | null = null;
+let isStatusBusy = false;
+
+function refreshStatusIdleText() {
+  if (isStatusBusy) return;
+  elStatusDot.classList.remove("is-busy", "is-offline");
+  if (hostSettings.offline_mode) {
+    elStatusDot.classList.add("is-offline");
+    elStatusText.textContent = activeModuleId
+      ? `${activeSourceLabel()} · Sin conexión`
+      : "Listo · Sin conexión";
+  } else {
+    elStatusText.textContent = activeModuleId
+      ? `${activeSourceLabel()} (${activeProfileId}) · Listo`
+      : "Listo";
+  }
+}
 
 function applyHostAppearance(s: GlobalSettings) {
   const root = document.documentElement;
@@ -372,15 +386,62 @@ function updateOfflineToggleUi(offline: boolean) {
   elBtnOfflineToggle.setAttribute("aria-pressed", offline ? "true" : "false");
   elBtnOfflineToggle.textContent = offline ? "Sin conexión" : "En línea";
   elBtnOfflineToggle.classList.toggle("btn-offline-active", offline);
+  refreshStatusIdleText();
+}
+
+function renderDevConsoleOutput() {
+  const mode = elDevConsoleFilter?.value ?? "all";
+  const lines = devConsoleEntries
+    .filter((e) => mode === "all" || e.stream === mode)
+    .map((e) => e.line);
+  elDevConsoleOutput.textContent =
+    lines.join("\n") || "(Sin salida Python registrada todavía)";
+  elDevConsoleOutput.scrollTop = elDevConsoleOutput.scrollHeight;
 }
 
 function appendPythonConsoleLine(moduleId: string, stream: "stdout" | "stderr", text: string) {
   const ts = new Date().toLocaleTimeString("es-AR", { hour12: false });
   const line = `[${ts}] [${moduleId}] [${stream}] ${text}`;
-  devConsoleLines.push(line);
-  if (devConsoleLines.length > 500) devConsoleLines.shift();
-  elDevConsoleOutput.textContent = devConsoleLines.join("\n");
-  elDevConsoleOutput.scrollTop = elDevConsoleOutput.scrollHeight;
+  devConsoleEntries.push({ stream, line });
+  if (devConsoleEntries.length > 500) devConsoleEntries.shift();
+  renderDevConsoleOutput();
+  updateHistoryUi();
+}
+
+function bindDialogTabs(
+  tabs: HTMLButtonElement[],
+  panels: HTMLElement[],
+  onSelect?: (index: number) => void
+) {
+  const activate = (idx: number, focusTab = false) => {
+    tabs.forEach((t, i) => {
+      const sel = i === idx;
+      t.setAttribute("aria-selected", sel ? "true" : "false");
+      t.tabIndex = sel ? 0 : -1;
+      panels[i].hidden = !sel;
+    });
+    if (focusTab) tabs[idx]?.focus();
+    onSelect?.(idx);
+  };
+  tabs.forEach((tab, idx) => {
+    tab.addEventListener("click", () => activate(idx));
+    tab.addEventListener("keydown", (e: KeyboardEvent) => {
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        activate((idx + 1) % tabs.length, true);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        activate((idx - 1 + tabs.length) % tabs.length, true);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        activate(0, true);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        activate(tabs.length - 1, true);
+      }
+    });
+  });
+  return activate;
 }
 
 function buildDiagnosticReport(): string {
@@ -446,22 +507,32 @@ function activeSourceLabel(moduleId?: string | null): string {
 }
 
 function updateHistoryUi() {
-  elBtnHistory.textContent = `Mensajes (${messageHistory.count()})`;
+  const msgCount = messageHistory.count();
+  const pyCount = devConsoleEntries.length;
+  elBtnHistory.textContent =
+    pyCount > 0
+      ? `Mensajes (${msgCount}) · Py (${pyCount})`
+      : `Mensajes y consola (${msgCount})`;
   if (dlgHistory.open) {
     renderHistoryList(document, elHistoryContainer, messageHistory.list());
+    renderDevConsoleOutput();
   }
 }
 
 function showProgress(fraction: number, message: string) {
-  elProgressFooter.hidden = false;
+  isStatusBusy = true;
+  elStatusDot.classList.remove("is-offline");
+  elStatusDot.classList.add("is-busy");
+  elStatusText.textContent = message || "Procesando...";
+  elStatusProgressWrap.hidden = false;
   elProgressMeter.value = Math.min(1, Math.max(0, fraction));
-  elProgressLabel.textContent = message;
 }
 
 function hideProgress() {
-  elProgressFooter.hidden = true;
+  isStatusBusy = false;
+  elStatusProgressWrap.hidden = true;
   elProgressMeter.value = 0;
-  elProgressLabel.textContent = "";
+  refreshStatusIdleText();
 }
 
 function showToast(
@@ -878,9 +949,9 @@ async function openApp(
 
     elLauncherView.hidden = true;
     elAppView.hidden = false;
-    elBtnMyData.hidden = false;
+    elBtnInstallZip.hidden = true;
+    elBtnRegistry.hidden = true;
     elBtnSettings.hidden = false;
-    elBtnDevConsole.hidden = false;
     elBtnPrintSettings.hidden = !mod.granted_scopes.typst?.enabled;
     elBtnTemplates.hidden = !mod.granted_scopes.typst?.enabled;
     elRecoveryBanner.hidden = true;
@@ -890,6 +961,7 @@ async function openApp(
     elActiveTitle.textContent = mod.name;
     renderProfileSelector();
     checkBackupReminder(mod, profileId);
+    refreshStatusIdleText();
 
     // QoL #77: Differentiated privacy badge (Solo local / Red LAN / Internet HTTPS) with detailed tooltip
     const netHosts = mod.granted_scopes.net?.allowed_hosts ?? [];
@@ -1477,9 +1549,9 @@ elBtnHome.addEventListener("click", async () => {
   hideProgress();
   elAppView.hidden = true;
   elLauncherView.hidden = false;
-  elBtnMyData.hidden = true;
+  elBtnInstallZip.hidden = false;
+  elBtnRegistry.hidden = false;
   elBtnSettings.hidden = true;
-  elBtnDevConsole.hidden = true;
   elBtnPrintSettings.hidden = true;
   elBtnTemplates.hidden = true;
   elProfileSelect.hidden = true;
@@ -1492,6 +1564,7 @@ elBtnHome.addEventListener("click", async () => {
   elRecoveryBanner.hidden = true;
   elBrandIcon.src = "/icon.png";
   elActiveTitle.textContent = "paltaforma";
+  refreshStatusIdleText();
   renderLauncher();
 });
 
@@ -1738,9 +1811,62 @@ document.getElementById("btn-save-branding")?.addEventListener("click", async ()
 
 elSearch.addEventListener("input", () => renderLauncher());
 
-elBtnHistory.addEventListener("click", () => {
+const activateSettingsTab = bindDialogTabs(
+  [
+    document.getElementById("tab-settings-config") as HTMLButtonElement,
+    document.getElementById("tab-settings-data") as HTMLButtonElement,
+  ],
+  [
+    document.getElementById("panel-settings-config") as HTMLElement,
+    document.getElementById("panel-settings-data") as HTMLElement,
+  ],
+  (idx) => {
+    if (idx === 1) {
+      void refreshDataModal();
+    }
+  }
+);
+
+const activateLogTab = bindDialogTabs(
+  [
+    document.getElementById("tab-log-messages") as HTMLButtonElement,
+    document.getElementById("tab-log-console") as HTMLButtonElement,
+  ],
+  [
+    document.getElementById("panel-log-messages") as HTMLElement,
+    document.getElementById("panel-log-console") as HTMLElement,
+  ],
+  (idx) => {
+    if (idx === 0) {
+      renderHistoryList(document, elHistoryContainer, messageHistory.list());
+    } else {
+      renderDevConsoleOutput();
+    }
+  }
+);
+
+function openMessagesConsoleModal(initialTab: "messages" | "console" = "messages") {
   renderHistoryList(document, elHistoryContainer, messageHistory.list());
-  dlgHistory.showModal();
+  renderDevConsoleOutput();
+  activateLogTab(initialTab === "console" ? 1 : 0);
+  if (!dlgHistory.open) dlgHistory.showModal();
+}
+
+elBtnHistory.addEventListener("click", () => {
+  openMessagesConsoleModal("messages");
+});
+
+elDevConsoleFilter?.addEventListener("change", () => {
+  renderDevConsoleOutput();
+});
+
+document.getElementById("btn-dev-console-copy")?.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(elDevConsoleOutput.textContent ?? "");
+    showToast("success", "Salida de consola Python copiada.");
+  } catch {
+    showToast("warning", "No se pudo copiar la consola.");
+  }
 });
 
 document.getElementById("btn-history-clear")?.addEventListener("click", () => {
@@ -1935,19 +2061,8 @@ async function refreshDataModal() {
   }
 }
 
-elBtnMyData.addEventListener("click", async () => {
-  (document.getElementById("backup-passphrase") as HTMLInputElement).value = "";
-  (document.getElementById("backup-passphrase-confirm") as HTMLInputElement).value = "";
-  syncBackupStrengthMeter();
-  const inspBox = document.getElementById("backup-inspect-box") as HTMLElement;
-  inspBox.hidden = true;
-  pendingBackupInspectPath = null;
-  await refreshDataModal();
-  dlgData.showModal();
-});
-
 document.getElementById("btn-reminder-backup-now")?.addEventListener("click", () => {
-  elBtnMyData.click();
+  void openSettingsModal("data");
 });
 document.getElementById("btn-reminder-dismiss")?.addEventListener("click", () => {
   if (activeModuleId) reminderDismissedFor.add(`${activeModuleId}::${activeProfileId}`);
@@ -2090,7 +2205,7 @@ function renderBackupInspectionBox(path: string, insp: BackupInspection) {
         pendingBackupInspectPath = null;
         await refreshModules();
         showToast("success", `Respaldo restaurado en el perfil '${res.profile_id}'.`);
-        dlgData.close();
+        dlgSettings.close();
         await openApp(modId, res.profile_id, false);
       } catch (e: any) {
         showToast("error", e?.message ?? String(e));
@@ -2186,10 +2301,16 @@ document.getElementById("btn-run-net-diag")?.addEventListener("click", async () 
   }
 });
 
-async function openSettingsModal() {
+async function openSettingsModal(initialTab: "config" | "data" = "config") {
   if (!activeModuleId) return;
   const modId = activeModuleId;
   const mod = getActiveModuleRecord();
+
+  (document.getElementById("backup-passphrase") as HTMLInputElement).value = "";
+  (document.getElementById("backup-passphrase-confirm") as HTMLInputElement).value = "";
+  syncBackupStrengthMeter();
+  (document.getElementById("backup-inspect-box") as HTMLElement).hidden = true;
+  pendingBackupInspectPath = null;
 
   // #80 Active + revoked permissions with re-grant support
   const declaredCaps = await invoke<string[]>("get_module_declared_capabilities", {
@@ -2397,11 +2518,15 @@ async function openSettingsModal() {
   filterEl.value = "";
   renderAuditEntries("");
 
+  activateSettingsTab(initialTab === "data" ? 1 : 0);
+  if (initialTab === "data") {
+    await refreshDataModal();
+  }
   if (!dlgSettings.open) dlgSettings.showModal();
 }
 
 elBtnSettings.addEventListener("click", () => {
-  void openSettingsModal();
+  void openSettingsModal("config");
 });
 
 document.getElementById("btn-create-backup")?.addEventListener("click", async () => {
@@ -2511,7 +2636,7 @@ document.getElementById("btn-recovery-safe")?.addEventListener("click", async ()
 });
 
 document.getElementById("btn-recovery-restore")?.addEventListener("click", () => {
-  elBtnMyData.click();
+  void openSettingsModal("data");
 });
 
 document.getElementById("btn-recovery-diag")?.addEventListener("click", () => {
@@ -2545,14 +2670,11 @@ elBtnOfflineToggle.addEventListener("click", async () => {
   }
 });
 
-// #93 Python Dev Console
-elBtnDevConsole.addEventListener("click", () => {
-  elDevConsoleOutput.textContent = devConsoleLines.join("\n") || "(Sin salida Python registrada todavía)";
-  dlgDevConsole.showModal();
-});
+// #93 Python Dev Console (unificada con Mensajes)
 document.getElementById("btn-dev-console-clear")?.addEventListener("click", () => {
-  devConsoleLines.length = 0;
-  elDevConsoleOutput.textContent = "";
+  devConsoleEntries.length = 0;
+  renderDevConsoleOutput();
+  updateHistoryUi();
 });
 
 // #97 Signed Remote Registry Catalog modal
@@ -2661,7 +2783,7 @@ const commandPalette = bindCommandPalette(
           id: "act:backup",
           label: "Mis datos y copias de seguridad (.appbackup)",
           category: "Datos",
-          run: () => elBtnMyData.click(),
+          run: () => openSettingsModal("data"),
         },
         {
           id: "act:copy-deeplink",
@@ -2681,7 +2803,7 @@ const commandPalette = bindCommandPalette(
           label: "Abrir consola Python (stdout/stderr)",
           category: "Dev",
           keywords: ["python", "print", "traceback", "console"],
-          run: () => elBtnDevConsole.click(),
+          run: () => openMessagesConsoleModal("console"),
         },
         {
           id: "act:safe",
@@ -2910,7 +3032,7 @@ document.getElementById("btn-load-dev-dir")?.addEventListener("click", () => {
 });
 document.getElementById("btn-open-dev-console-pref")?.addEventListener("click", () => {
   dlgHostPrefs.close();
-  elBtnDevConsole.click();
+  openMessagesConsoleModal("console");
 });
 document.getElementById("btn-open-logs-pref")?.addEventListener("click", async () => {
   try {

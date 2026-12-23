@@ -10,8 +10,8 @@
     <div id="app" class="shell">
       <header class="topbar">
         <div class="topbar-left">
-          <img id="brand-icon" src="/icon.png" alt="" class="brand-icon" width="28" height="28" />
-          <button id="btn-home" type="button" class="btn btn-ghost">Apps</button>
+          <img id="brand-icon" src="/icon.png" alt="" class="brand-icon" width="24" height="24" />
+          <button id="btn-home" type="button" class="btn btn-sm btn-ghost">Apps</button>
           <span id="active-app-title" class="app-title">paltaforma</span>
           <span id="profile-color-dot" class="profile-dot" hidden></span>
           <select
@@ -20,42 +20,25 @@
             aria-label="Perfil activo"
             hidden
           ></select>
-          <button id="btn-profiles" type="button" class="btn btn-sm" hidden>Perfiles</button>
-          <span id="privacy-badge" class="badge" hidden></span>
-          <span id="safe-mode-badge" class="badge badge-warn" hidden>Modo seguro (solo lectura)</span>
+          <button id="btn-profiles" type="button" class="btn btn-sm btn-ghost" hidden>Perfiles</button>
+          <span id="safe-mode-badge" class="badge badge-warn" hidden>Modo seguro</span>
         </div>
         <div class="topbar-right">
-          <button
-            id="btn-offline-toggle"
-            type="button"
-            class="btn btn-ghost"
-            aria-pressed="false"
-            title="Activar o desactivar modo sin conexión global"
-          >
-            En línea
+          <button id="btn-palette" type="button" class="btn btn-sm btn-ghost" title="Paleta rápida (Ctrl+K)">
+            Ctrl+K
           </button>
-          <button id="btn-dev-console" type="button" class="btn btn-ghost" hidden title="Consola Python (stdout/stderr)">
-            Consola Py
-          </button>
-          <button id="btn-palette" type="button" class="btn btn-ghost" title="Paleta rápida (Ctrl+K)">
-            ⌘/Ctrl+K
-          </button>
-          <button id="btn-host-prefs" type="button" class="btn btn-ghost" title="Preferencias, rendimiento y herramientas">
-            Preferencias
-          </button>
-          <button id="btn-history" type="button" class="btn btn-ghost">
-            Mensajes (0)
-          </button>
-          <button id="btn-registry" type="button" class="btn btn-ghost" title="Explorar catálogo firmado (registry.json)">
+          <button id="btn-registry" type="button" class="btn btn-sm btn-ghost" title="Explorar catálogo firmado (registry.json)">
             Catálogo
           </button>
-          <button id="btn-install-zip" type="button" class="btn btn-primary">
-            Instalar paquete (.palta)
+          <button id="btn-install-zip" type="button" class="btn btn-sm btn-primary">
+            Instalar (.palta)
           </button>
-          <button id="btn-templates" type="button" class="btn" hidden>Plantillas</button>
-          <button id="btn-print-settings" type="button" class="btn" hidden>Impresión</button>
-          <button id="btn-my-data" type="button" class="btn" hidden>Mis datos</button>
-          <button id="btn-app-settings" type="button" class="btn" hidden>Ajustes</button>
+          <button id="btn-templates" type="button" class="btn btn-sm" hidden>Plantillas</button>
+          <button id="btn-print-settings" type="button" class="btn btn-sm" hidden>Impresión</button>
+          <button id="btn-app-settings" type="button" class="btn btn-sm" hidden>Ajustes</button>
+          <button id="btn-host-prefs" type="button" class="btn btn-sm btn-ghost" title="Preferencias del host">
+            Preferencias
+          </button>
         </div>
       </header>
 
@@ -126,12 +109,37 @@
         </section>
       </main>
 
-      <footer id="progress-bar" class="progress-footer" hidden>
-        <div class="progress-info">
-          <progress id="progress-meter" max="1" value="0"></progress>
-          <span id="progress-label">Procesando...</span>
+      <footer id="status-bar" class="status-bar" role="contentinfo" aria-label="Barra de estado">
+        <div class="status-bar-left">
+          <span id="status-dot" class="status-dot is-ready" aria-hidden="true"></span>
+          <span id="status-text" class="status-text">Listo</span>
+          <div id="status-progress-wrap" class="status-progress-wrap" hidden>
+            <progress id="progress-meter" class="status-meter" max="1" value="0"></progress>
+            <button id="btn-cancel-task" type="button" class="status-btn status-btn-danger">
+              Cancelar
+            </button>
+          </div>
         </div>
-        <button id="btn-cancel-task" type="button" class="btn btn-danger">Cancelar</button>
+        <div class="status-bar-right">
+          <span id="privacy-badge" class="status-pill" hidden></span>
+          <button
+            id="btn-offline-toggle"
+            type="button"
+            class="status-btn"
+            aria-pressed="false"
+            title="Activar o desactivar modo sin conexión global"
+          >
+            En línea
+          </button>
+          <button
+            id="btn-history"
+            type="button"
+            class="status-btn"
+            title="Abrir mensajes del host y consola Python"
+          >
+            Mensajes y consola (0)
+          </button>
+        </div>
       </footer>
 
       <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
@@ -295,147 +303,168 @@
       </div>
     </dialog>
 
-    <!-- Data, Storage Stats, Private Files & Encrypted Backups modal (QoL #41-#50, #63) -->
-    <dialog id="data-dialog" class="dialog-wide" aria-labelledby="data-title">
-      <h1 id="data-title">Mis datos y respaldos</h1>
-
-      <h2>Uso de disco del perfil activo</h2>
-      <div id="storage-stats-box" class="storage-stats-box"></div>
-      <div class="inline-actions" style="margin-top: 0.5rem">
-        <button id="btn-clear-net-cache" type="button" class="btn btn-sm">
-          Limpiar caché de red y temporales
-        </button>
-        <button id="btn-optimize-db" type="button" class="btn btn-sm">
-          Optimizar base de datos (VACUUM)
-        </button>
-      </div>
-
-      <hr />
-      <h2>Copia de seguridad completa (.appbackup)</h2>
-      <div class="stack">
-        <label class="form-field">
-          <span>Contraseña de cifrado opcional (XChaCha20-Poly1305)</span>
-          <input
-            id="backup-passphrase"
-            type="password"
-            autocomplete="off"
-            placeholder="Dejá vacío para respaldo sin cifrar"
-          />
-        </label>
-        <div id="backup-strength-row" class="strength-meter muted">Sin cifrar</div>
-        <label class="form-field" id="backup-confirm-wrap" hidden>
-          <span>Confirmá la contraseña de cifrado</span>
-          <input
-            id="backup-passphrase-confirm"
-            type="password"
-            autocomplete="off"
-            placeholder="Volvé a escribir la contraseña"
-          />
-        </label>
-        <div class="inline-actions">
-          <button id="btn-create-backup" type="button" class="btn btn-primary">
-            Guardar copia de seguridad (.appbackup)
-          </button>
-          <button id="btn-inspect-backup" type="button" class="btn">
-            Inspeccionar y restaurar respaldo (.appbackup)
-          </button>
-        </div>
-        <div id="backup-inspect-box" class="inspect-box" hidden></div>
-      </div>
-
-      <hr />
-      <h2>Respaldo automático rotativo</h2>
-      <div class="stack">
-        <p id="auto-backup-dir-label" class="muted">Sin carpeta automática configurada.</p>
-        <div class="inline-actions">
-          <button id="btn-pick-autobackup-dir" type="button" class="btn btn-sm">
-            Elegir carpeta de respaldos automáticos
-          </button>
-          <button id="btn-run-autobackup-now" type="button" class="btn btn-sm">
-            Ejecutar respaldo automático ahora
-          </button>
-        </div>
-      </div>
-
-      <hr />
-      <h2>Historial de respaldos pre-migración (.db)</h2>
-      <ul id="db-backups-list" class="profiles-list"></ul>
-
-      <hr />
-      <h2>Archivos privados del perfil (files/)</h2>
-      <ul id="private-files-list" class="profiles-list"></ul>
-
-      <form method="dialog" class="dialog-actions">
-        <button value="close" class="btn" autofocus>Cerrar</button>
-      </form>
-    </dialog>
-
-    <!-- Settings, permissions, folders, credentials, approved hosts & network diagnostics modal -->
+    <!-- Unified Settings & My Data modal (Configuración + Mis datos en pestañas) -->
     <dialog id="settings-dialog" class="dialog-wide" aria-labelledby="settings-title">
-      <h1 id="settings-title">Ajustes, permisos y red</h1>
-      <h2>Permisos de la aplicación</h2>
-      <div id="settings-permissions" class="stack"></div>
-
-      <div id="settings-folders-section">
-        <hr />
-        <h2>Carpetas persistentes autorizadas (folder_id)</h2>
-        <ul id="settings-folders-list" class="profiles-list"></ul>
-      </div>
-
-      <div id="settings-hosts-section" hidden>
-        <hr />
-        <h2>Dominios aprobados por vos (allow_user_urls)</h2>
-        <ul id="settings-approved-hosts" class="profiles-list"></ul>
-      </div>
-
-      <div id="settings-auth-section" hidden>
-        <hr />
-        <h2>Credenciales (Llavero del sistema)</h2>
-        <div id="settings-auth-profiles" class="stack"></div>
-      </div>
-
-      <hr />
-      <h2>Diagnóstico de conectividad</h2>
-      <div class="inline-actions" style="margin-bottom: 0.45rem">
-        <button id="btn-run-net-diag" type="button" class="btn btn-sm">
-          Verificar conectividad y proxy
+      <h1 id="settings-title">Ajustes de la aplicación</h1>
+      <div class="dialog-tabs" role="tablist" aria-label="Secciones de ajustes">
+        <button
+          id="tab-settings-config"
+          type="button"
+          role="tab"
+          class="dialog-tab"
+          aria-selected="true"
+        >
+          Configuración y permisos
         </button>
-        <span id="settings-net-diag-out" class="muted"></span>
+        <button
+          id="tab-settings-data"
+          type="button"
+          role="tab"
+          class="dialog-tab"
+          aria-selected="false"
+        >
+          Mis datos y respaldos
+        </button>
       </div>
 
-      <hr />
-      <div class="inline-actions" style="justify-content: space-between; margin-bottom: 0.45rem">
-        <h2 style="margin: 0">Actividad reciente de red</h2>
-        <div class="inline-actions">
-          <input
-            id="audit-filter-input"
-            type="search"
-            class="search-input"
-            style="width: 220px"
-            placeholder="Filtrar por host, perfil o HTTP..."
-          />
-          <button id="btn-copy-audit" type="button" class="btn btn-sm">Copiar log</button>
+      <div id="panel-settings-config" role="tabpanel" aria-labelledby="tab-settings-config">
+        <div class="dialog-tabpanel-body stack">
+          <h2>Permisos de la aplicación</h2>
+          <div id="settings-permissions" class="stack"></div>
+
+          <div id="settings-folders-section">
+            <hr />
+            <h2>Carpetas persistentes autorizadas (folder_id)</h2>
+            <ul id="settings-folders-list" class="profiles-list"></ul>
+          </div>
+
+          <div id="settings-hosts-section" hidden>
+            <hr />
+            <h2>Dominios aprobados por vos (allow_user_urls)</h2>
+            <ul id="settings-approved-hosts" class="profiles-list"></ul>
+          </div>
+
+          <div id="settings-auth-section" hidden>
+            <hr />
+            <h2>Credenciales (Llavero del sistema)</h2>
+            <div id="settings-auth-profiles" class="stack"></div>
+          </div>
+
+          <hr />
+          <h2>Diagnóstico de conectividad</h2>
+          <div class="inline-actions">
+            <button id="btn-run-net-diag" type="button" class="btn btn-sm">
+              Verificar conectividad y proxy
+            </button>
+            <span id="settings-net-diag-out" class="muted"></span>
+          </div>
+
+          <hr />
+          <div class="inline-actions" style="justify-content: space-between">
+            <h2 style="margin: 0">Actividad reciente de red</h2>
+            <div class="inline-actions">
+              <input
+                id="audit-filter-input"
+                type="search"
+                class="search-input"
+                style="width: 220px"
+                placeholder="Filtrar por host, perfil o HTTP..."
+              />
+              <button id="btn-copy-audit" type="button" class="btn btn-sm">Copiar log</button>
+            </div>
+          </div>
+          <div id="settings-net-audit" class="audit-box"></div>
+
+          <hr />
+          <div class="stack">
+            <div class="inline-actions">
+              <button id="btn-copy-deeplink" type="button" class="btn">
+                Copiar enlace paltaforma://
+              </button>
+              <button id="btn-create-shortcut" type="button" class="btn">
+                Crear acceso directo en el escritorio
+              </button>
+            </div>
+            <button id="btn-uninstall-keep" type="button" class="btn">
+              Quitar aplicación y conservar mis datos
+            </button>
+            <button id="btn-uninstall-purge" type="button" class="btn btn-danger">
+              Borrar aplicación y todos sus datos
+            </button>
+          </div>
         </div>
       </div>
-      <div id="settings-net-audit" class="audit-box"></div>
 
-      <hr />
-      <div class="stack">
-        <div class="inline-actions">
-          <button id="btn-copy-deeplink" type="button" class="btn">
-            Copiar enlace paltaforma://
-          </button>
-          <button id="btn-create-shortcut" type="button" class="btn">
-            Crear acceso directo en el escritorio
-          </button>
+      <div id="panel-settings-data" role="tabpanel" aria-labelledby="tab-settings-data" hidden>
+        <div class="dialog-tabpanel-body stack">
+          <h2>Uso de disco del perfil activo</h2>
+          <div id="storage-stats-box" class="storage-stats-box"></div>
+          <div class="inline-actions">
+            <button id="btn-clear-net-cache" type="button" class="btn btn-sm">
+              Limpiar caché de red y temporales
+            </button>
+            <button id="btn-optimize-db" type="button" class="btn btn-sm">
+              Optimizar base de datos (VACUUM)
+            </button>
+          </div>
+
+          <hr />
+          <h2>Copia de seguridad completa (.appbackup)</h2>
+          <div class="stack">
+            <label class="form-field">
+              <span>Contraseña de cifrado opcional (XChaCha20-Poly1305)</span>
+              <input
+                id="backup-passphrase"
+                type="password"
+                autocomplete="off"
+                placeholder="Dejá vacío para respaldo sin cifrar"
+              />
+            </label>
+            <div id="backup-strength-row" class="strength-meter muted">Sin cifrar</div>
+            <label class="form-field" id="backup-confirm-wrap" hidden>
+              <span>Confirmá la contraseña de cifrado</span>
+              <input
+                id="backup-passphrase-confirm"
+                type="password"
+                autocomplete="off"
+                placeholder="Volvé a escribir la contraseña"
+              />
+            </label>
+            <div class="inline-actions">
+              <button id="btn-create-backup" type="button" class="btn btn-primary">
+                Guardar copia de seguridad (.appbackup)
+              </button>
+              <button id="btn-inspect-backup" type="button" class="btn">
+                Inspeccionar y restaurar respaldo (.appbackup)
+              </button>
+            </div>
+            <div id="backup-inspect-box" class="inspect-box" hidden></div>
+          </div>
+
+          <hr />
+          <h2>Respaldo automático rotativo</h2>
+          <div class="stack">
+            <p id="auto-backup-dir-label" class="muted">Sin carpeta automática configurada.</p>
+            <div class="inline-actions">
+              <button id="btn-pick-autobackup-dir" type="button" class="btn btn-sm">
+                Elegir carpeta de respaldos automáticos
+              </button>
+              <button id="btn-run-autobackup-now" type="button" class="btn btn-sm">
+                Ejecutar respaldo automático ahora
+              </button>
+            </div>
+          </div>
+
+          <hr />
+          <h2>Historial de respaldos pre-migración (.db)</h2>
+          <ul id="db-backups-list" class="profiles-list"></ul>
+
+          <hr />
+          <h2>Archivos privados del perfil (files/)</h2>
+          <ul id="private-files-list" class="profiles-list"></ul>
         </div>
-        <button id="btn-uninstall-keep" type="button" class="btn">
-          Quitar aplicación y conservar mis datos
-        </button>
-        <button id="btn-uninstall-purge" type="button" class="btn btn-danger">
-          Borrar aplicación y todos sus datos
-        </button>
       </div>
+
       <form method="dialog" class="dialog-actions">
         <button value="close" class="btn" autofocus>Cerrar</button>
       </form>
@@ -500,14 +529,60 @@
       </form>
     </dialog>
 
-    <!-- Message history modal -->
-    <dialog id="history-dialog" aria-labelledby="history-title">
-      <h1 id="history-title">Historial de mensajes</h1>
-      <div id="history-container"></div>
+    <!-- Unified Message History & Python Console modal -->
+    <dialog id="history-dialog" class="dialog-wide" aria-labelledby="history-title">
+      <h1 id="history-title">Mensajes y consola Python</h1>
+      <div class="dialog-tabs" role="tablist" aria-label="Mensajes y salida Python">
+        <button
+          id="tab-log-messages"
+          type="button"
+          role="tab"
+          class="dialog-tab"
+          aria-selected="true"
+        >
+          Mensajes del host
+        </button>
+        <button
+          id="tab-log-console"
+          type="button"
+          role="tab"
+          class="dialog-tab"
+          aria-selected="false"
+        >
+          Consola Python (stdout/stderr)
+        </button>
+      </div>
+
+      <div id="panel-log-messages" role="tabpanel" aria-labelledby="tab-log-messages">
+        <div class="dialog-tabpanel-body">
+          <div id="history-container"></div>
+        </div>
+      </div>
+
+      <div id="panel-log-console" role="tabpanel" aria-labelledby="tab-log-console" hidden>
+        <div class="dialog-tabpanel-body stack">
+          <div class="inline-actions" style="justify-content: space-between">
+            <span class="muted">
+              Salida en vivo de <code>print()</code> y tracebacks del Worker Python (<kbd>Ctrl+R</kbd> recarga en modo dev).
+            </span>
+            <div class="inline-actions">
+              <select id="dev-console-filter" aria-label="Filtrar flujo Python">
+                <option value="all">Todos</option>
+                <option value="stdout">stdout</option>
+                <option value="stderr">stderr</option>
+              </select>
+              <button id="btn-dev-console-copy" type="button" class="btn btn-sm">Copiar</button>
+              <button id="btn-dev-console-clear" type="button" class="btn btn-sm">Limpiar consola</button>
+            </div>
+          </div>
+          <pre id="dev-console-output" class="dev-console-output"></pre>
+        </div>
+      </div>
+
       <form method="dialog" class="dialog-actions">
         <button id="btn-history-diag" type="button" class="btn">Copiar diagnóstico</button>
         <button id="btn-history-logs" type="button" class="btn">Abrir carpeta de logs</button>
-        <button id="btn-history-clear" type="button" class="btn">Limpiar</button>
+        <button id="btn-history-clear" type="button" class="btn">Limpiar mensajes</button>
         <button value="close" class="btn btn-primary" autofocus>Cerrar</button>
       </form>
     </dialog>
@@ -634,19 +709,6 @@
       <form method="dialog" class="dialog-actions">
         <button value="deny" class="btn" autofocus>Rechazar</button>
         <button value="approve" class="btn btn-primary">Aprobar dominio</button>
-      </form>
-    </dialog>
-
-    <!-- Developer Python Console modal (QoL #93) -->
-    <dialog id="dev-console-dialog" class="dialog-wide" aria-labelledby="dev-console-title">
-      <h1 id="dev-console-title">Consola Python (stdout / stderr)</h1>
-      <p class="muted">
-        Salida en vivo de <code>print()</code> y tracebacks del Worker Python. En modo desarrollo local presioná <kbd>Ctrl+R</kbd> para recargar la carpeta.
-      </p>
-      <pre id="dev-console-output" class="dev-console-output"></pre>
-      <form method="dialog" class="dialog-actions">
-        <button id="btn-dev-console-clear" type="button" class="btn">Limpiar</button>
-        <button value="close" class="btn btn-primary" autofocus>Cerrar</button>
       </form>
     </dialog>
 
