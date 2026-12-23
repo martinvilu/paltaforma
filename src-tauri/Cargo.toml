@@ -1,0 +1,47 @@
+[package]
+name = "paltaforma"
+version = "0.1.0"
+description = "Plataforma modular de aplicaciones Python (Tauri v2 + Pyodide)"
+edition = "2021"
+rust-version = "1.89"
+
+[lib]
+name = "paltaforma_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+semver = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.8"
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = "0.3"
+
+rusqlite = { version = "0.32", features = ["bundled", "backup", "hooks", "limits"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream", "gzip", "charset", "http2"] }
+http = "1"
+
+# Exact pinned Typst version per SPEC.md §5.1
+typst = "=0.14.2"
+typst-pdf = "=0.14.2"
+typst-assets = { version = "=0.14.2", features = ["fonts"] }
+
+[dev-dependencies]
+tempfile = "3"

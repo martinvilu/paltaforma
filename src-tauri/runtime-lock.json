@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "pyodide_version": "0.27.5",
+  "python_api": "3.12",
+  "artifacts": [
+    {
+      "id": "pyodide-mjs",
+      "kind": "pyodide",
+      "relative_path": "pyodide/pyodide.mjs",
+      "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pyodide.mjs",
+      "size_bytes": 16896,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "pyodide-asm-js",
+      "kind": "pyodide",
+      "relative_path": "pyodide/pyodide.asm.js",
+      "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pyodide.asm.js",
+      "size_bytes": 380000,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "pyodide-asm-wasm",
+      "kind": "pyodide",
+      "relative_path": "pyodide/pyodide.asm.wasm",
+      "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pyodide.asm.wasm",
+      "size_bytes": 12000000,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "python-stdlib-zip",
+      "kind": "pyodide",
+      "relative_path": "pyodide/python_stdlib.zip",
+      "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/python_stdlib.zip",
+      "size_bytes": 2400000,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "pyodide-lock-json",
+      "kind": "pyodide",
+      "relative_path": "pyodide/pyodide-lock.json",
+      "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pyodide-lock.json",
+      "size_bytes": 250000,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "allowed_packages": [
+    "pydantic",
+    "pydantic-core",
+    "python-dateutil",
+    "six",
+    "typing-extensions",
+    "annotated-types"
+  ]
+}
