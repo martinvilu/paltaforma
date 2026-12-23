@@ -207,8 +207,11 @@ export function createTextareaControl(
   return { element: wrap, getValue: () => textarea.value };
 }
 
+export type MarkdownEditorMode = "edit" | "split" | "preview";
+
 /**
- * Structured Markdown editor with formatting toolbar, live safe preview, and word/reading-time stats.
+ * Structured Markdown editor with formatting toolbar, live side-by-side safe preview
+ * (modes: Editar / Dividida / Vista previa), and word/reading-time stats.
  */
 export function createMarkdownEditorControl(
   doc: Document,
@@ -219,6 +222,7 @@ export function createMarkdownEditorControl(
     placeholder?: string;
     rows?: number;
     required?: boolean;
+    defaultMode?: MarkdownEditorMode;
   }
 ): TextControlHandle {
   const wrap = doc.createElement("div");
@@ -229,28 +233,44 @@ export function createMarkdownEditorControl(
   toolbar.setAttribute("role", "toolbar");
   toolbar.setAttribute("aria-label", "Formato de texto");
 
+  const workspace = doc.createElement("div");
+  workspace.className = "md-workspace";
+
   const textarea = doc.createElement("textarea");
   textarea.id = id;
   textarea.name = name;
   textarea.className = "md-textarea";
-  textarea.rows = opts.rows ?? 8;
+  textarea.rows = opts.rows ?? 10;
   textarea.value = opts.defaultValue ?? "";
   if (opts.placeholder) textarea.placeholder = opts.placeholder;
   if (opts.required) textarea.required = true;
 
   const preview = doc.createElement("div");
   preview.className = "md-preview";
-  preview.hidden = true;
+  preview.setAttribute("aria-label", "Vista previa Markdown");
 
   const stats = doc.createElement("output");
   stats.className = "editor-stats muted";
   stats.htmlFor = id;
+
+  let mode: MarkdownEditorMode = opts.defaultMode ?? "split";
+
+  const syncPreview = () => {
+    if (mode !== "edit") {
+      preview.replaceChildren(renderSafeMarkdown(doc, textarea.value));
+    }
+  };
 
   const updateStats = () => {
     const words = countWords(textarea.value);
     const chars = textarea.value.length;
     const mins = Math.max(1, Math.ceil(words / 200));
     stats.textContent = `${words} palabra(s) · ${chars} caracteres · ~${mins} min de lectura`;
+  };
+
+  const onContentChanged = () => {
+    updateStats();
+    syncPreview();
   };
 
   const applyWrap = (prefix: string, suffix: string, fallback: string) => {
@@ -263,7 +283,7 @@ export function createMarkdownEditorControl(
     textarea.focus();
     const cursorStart = start + prefix.length;
     textarea.setSelectionRange(cursorStart, cursorStart + selected.length);
-    updateStats();
+    onContentChanged();
   };
 
   const actions: Array<{ label: string; title: string; run: () => void }> = [
@@ -296,28 +316,47 @@ export function createMarkdownEditorControl(
   spacer.className = "toolbar-spacer";
   toolbar.appendChild(spacer);
 
-  const btnPreview = doc.createElement("button");
-  btnPreview.type = "button";
-  btnPreview.className = "btn btn-sm";
-  btnPreview.textContent = "Vista previa";
-  btnPreview.setAttribute("aria-pressed", "false");
-  btnPreview.addEventListener("click", () => {
-    const showing = preview.hidden;
-    preview.hidden = !showing;
-    textarea.hidden = showing;
-    btnPreview.setAttribute("aria-pressed", showing ? "true" : "false");
-    btnPreview.textContent = showing ? "Editar" : "Vista previa";
-    for (const b of formatButtons) b.disabled = showing;
-    if (showing) {
-      preview.replaceChildren(renderSafeMarkdown(doc, textarea.value));
+  const modeGroup = doc.createElement("div");
+  modeGroup.className = "md-mode-group";
+  modeGroup.setAttribute("role", "group");
+  modeGroup.setAttribute("aria-label", "Modo de vista");
+
+  const modeDefs: Array<{ id: MarkdownEditorMode; label: string }> = [
+    { id: "edit", label: "Editar" },
+    { id: "split", label: "Dividida" },
+    { id: "preview", label: "Vista previa" },
+  ];
+  const modeButtons = new Map<MarkdownEditorMode, HTMLButtonElement>();
+
+  const applyMode = (next: MarkdownEditorMode) => {
+    mode = next;
+    workspace.className = `md-workspace mode-${mode}`;
+    textarea.hidden = mode === "preview";
+    preview.hidden = mode === "edit";
+    for (const b of formatButtons) b.disabled = mode === "preview";
+    for (const [m, b] of modeButtons) {
+      b.setAttribute("aria-pressed", m === mode ? "true" : "false");
     }
-  });
-  toolbar.appendChild(btnPreview);
+    syncPreview();
+  };
 
-  textarea.addEventListener("input", updateStats);
+  for (const def of modeDefs) {
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-sm md-mode-btn";
+    btn.textContent = def.label;
+    btn.addEventListener("click", () => applyMode(def.id));
+    modeButtons.set(def.id, btn);
+    modeGroup.appendChild(btn);
+  }
+  toolbar.appendChild(modeGroup);
+
+  textarea.addEventListener("input", onContentChanged);
   updateStats();
+  applyMode(mode);
 
-  wrap.append(toolbar, textarea, preview, stats);
+  workspace.append(textarea, preview);
+  wrap.append(toolbar, workspace, stats);
   return { element: wrap, getValue: () => textarea.value };
 }
 

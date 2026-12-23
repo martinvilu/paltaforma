@@ -11,6 +11,7 @@ export {
   createTextareaControl,
   createMarkdownEditorControl,
   createCodeEditorControl,
+  type MarkdownEditorMode,
   type TextControlHandle,
 } from "./text-editor";
 export {

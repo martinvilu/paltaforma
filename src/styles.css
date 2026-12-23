@@ -453,6 +453,10 @@ dialog::backdrop {
   max-width: 720px;
 }
 
+.declarative-form:has(.md-editor) {
+  max-width: 100%;
+}
+
 .field-help {
   font-size: 0.82rem;
 }
@@ -567,6 +571,34 @@ dialog::backdrop {
   flex: 1;
 }
 
+.md-mode-group {
+  display: inline-flex;
+  gap: 0.25rem;
+}
+
+.md-mode-btn[aria-pressed="true"] {
+  background: var(--primary);
+  color: #ffffff;
+  border-color: var(--primary);
+}
+
+.md-workspace {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.75rem;
+}
+
+.md-workspace.mode-split {
+  grid-template-columns: 1fr 1fr;
+  align-items: stretch;
+}
+
+@media (max-width: 720px) {
+  .md-workspace.mode-split {
+    grid-template-columns: 1fr;
+  }
+}
+
 .md-textarea,
 .code-textarea {
   width: 100%;
@@ -574,6 +606,7 @@ dialog::backdrop {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.88rem;
   line-height: 1.5;
+  min-height: 220px;
 }
 
 .md-preview {
@@ -581,7 +614,8 @@ dialog::backdrop {
   border-radius: var(--radius);
   padding: 0.85rem 1rem;
   background: var(--bg);
-  min-height: 140px;
+  min-height: 220px;
+  overflow-y: auto;
 }
 
 .md-quote {

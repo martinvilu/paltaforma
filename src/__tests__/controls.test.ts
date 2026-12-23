@@ -57,22 +57,40 @@ describe("Controls Package (Data Entry, Text Authoring, Visualization)", () => {
     });
   });
 
-  it("supports Markdown editor formatting toolbar, safe preview, textarea counter, and JSON validation", () => {
+  it("supports Markdown editor live split preview, toolbar formatting, mode switching, textarea counter, and JSON validation", () => {
     const md = createMarkdownEditorControl(document, "ed1", "body", {
       defaultValue: "Hola <script>alert(1)</script>",
     });
+    // Split mode is active by default and renders safe live preview immediately
+    const previewEl = md.element.querySelector(".md-preview") as HTMLElement;
+    const textareaEl = md.element.querySelector("textarea") as HTMLTextAreaElement;
+    expect(previewEl.hidden).toBe(false);
+    expect(textareaEl.hidden).toBe(false);
+    expect(md.element.querySelector("script")).toBeNull();
+    expect(previewEl.textContent).toContain("<script>alert(1)</script>");
+
+    // Clicking Negrita updates both textarea and live preview immediately
     const boldBtn = Array.from(md.element.querySelectorAll("button")).find(
       (b) => b.textContent === "Negrita"
     )!;
     boldBtn.click();
     expect(md.getValue()).toContain("**texto**");
+    expect(previewEl.querySelector("strong")?.textContent).toBe("texto");
 
+    // Switching to Editar hides preview; Vista previa hides textarea
+    const editBtn = Array.from(md.element.querySelectorAll("button")).find(
+      (b) => b.textContent === "Editar"
+    )!;
     const previewBtn = Array.from(md.element.querySelectorAll("button")).find(
       (b) => b.textContent === "Vista previa"
     )!;
+    editBtn.click();
+    expect(previewEl.hidden).toBe(true);
+    expect(textareaEl.hidden).toBe(false);
+
     previewBtn.click();
-    expect(md.element.querySelector("script")).toBeNull();
-    expect(md.element.querySelector(".md-preview")?.textContent).toContain("<script>alert(1)</script>");
+    expect(previewEl.hidden).toBe(false);
+    expect(textareaEl.hidden).toBe(true);
 
     const ta = createTextareaControl(document, "ta1", "notes", { defaultValue: "uno dos tres" });
     expect(ta.element.querySelector("output")?.textContent).toContain("3 palabra(s)");
