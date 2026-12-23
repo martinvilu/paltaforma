@@ -1,0 +1,519 @@
+import "./styles.css";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  createWorkerProxyManager,
+  resolveRuntimeBaseUrl,
+  type CapabilityResponse,
+  type LaunchInfo,
+} from "./proxy";
+import {
+  renderDeclarativeForm,
+  renderSafeMarkdown,
+  renderSortableTable,
+  type PickedFilePayload,
+} from "./declarative";
+
+interface InstalledModule {
+  module_id: string;
+  name: string;
+  summary: string;
+  category?: string;
+  keywords: string[];
+  version: string;
+  entry: string;
+  granted_scopes: {
+    sqlite: Record<string, unknown>;
+    typst?: { enabled: boolean };
+    net?: { allowed_hosts: string[] };
+    files?: { read_extensions: string[] };
+  };
+}
+
+interface BootstrapStatus {
+  ready: boolean;
+  pyodide_version: string;
+  total_artifacts: number;
+  missing_artifacts: string[];
+  total_bytes: number;
+}
+
+interface InstallInspection {
+  module_id: string;
+  name: string;
+  summary: string;
+  version: string;
+  is_upgrade: boolean;
+  previous_version?: string;
+  requires_reconsent: boolean;
+  unsigned_local_warning: boolean;
+  permissions_summary: string[];
+}
+
+const elLauncherView = document.getElementById("launcher-view") as HTMLElement;
+const elAppView = document.getElementById("app-view") as HTMLElement;
+const elLauncherGrid = document.getElementById("launcher-grid") as HTMLElement;
+const elSearch = document.getElementById("launcher-search") as HTMLInputElement;
+const elActiveTitle = document.getElementById("active-app-title") as HTMLElement;
+const elPrivacyBadge = document.getElementById("privacy-badge") as HTMLElement;
+const elBtnHome = document.getElementById("btn-home") as HTMLButtonElement;
+const elBtnInstallZip = document.getElementById("btn-install-zip") as HTMLButtonElement;
+const elBtnMyData = document.getElementById("btn-my-data") as HTMLButtonElement;
+const elBtnSettings = document.getElementById("btn-app-settings") as HTMLButtonElement;
+const elAppTabs = document.getElementById("app-tabs") as HTMLElement;
+const elAppContent = document.getElementById("app-content") as HTMLElement;
+const elProgressFooter = document.getElementById("progress-bar") as HTMLElement;
+const elProgressMeter = document.getElementById("progress-meter") as HTMLProgressElement;
+const elProgressLabel = document.getElementById("progress-label") as HTMLElement;
+const elBtnCancelTask = document.getElementById("btn-cancel-task") as HTMLButtonElement;
+const elToastContainer = document.getElementById("toast-container") as HTMLElement;
+const elRecoveryBanner = document.getElementById("recovery-banner") as HTMLElement;
+const elRecoveryText = document.getElementById("recovery-text") as HTMLElement;
+
+const dlgBootstrap = document.getElementById("bootstrap-dialog") as HTMLDialogElement;
+const dlgInstall = document.getElementById("install-dialog") as HTMLDialogElement;
+const dlgData = document.getElementById("data-dialog") as HTMLDialogElement;
+const dlgSettings = document.getElementById("settings-dialog") as HTMLDialogElement;
+
+let modules: InstalledModule[] = [];
+let activeModuleId: string | null = null;
+let currentViewCleanup: (() => Promise<void>) | null = null;
+let activeSchema: { views: any[] } = { views: [] };
+
+function showToast(level: string, message: string) {
+  const div = document.createElement("div");
+  div.className = `toast toast-${level}`;
+  div.textContent = message;
+  elToastContainer.appendChild(div);
+  setTimeout(() => div.remove(), 4500);
+}
+
+const proxy = createWorkerProxyManager({
+  bridge: {
+    invokeCapability: (request) =>
+      invoke<CapabilityResponse>("capability_call", { request }),
+    cancelRequest: (requestId) =>
+      invoke<boolean>("capability_cancel", { requestId }),
+    launchModule: (moduleId) =>
+      invoke<LaunchInfo>("launch_module", { moduleId }),
+    unloadModule: (instanceToken) =>
+      invoke<void>("unload_module", { instanceToken }),
+  },
+  createWorker: () =>
+    new Worker(new URL("./worker/pyodide-worker.ts", import.meta.url), {
+      type: "module",
+    }),
+  runtimeBaseUrl: resolveRuntimeBaseUrl(),
+  onUnresponsive: (moduleId) => {
+    if (activeModuleId === moduleId) {
+      elRecoveryText.textContent = "La aplicación no respondió al heartbeat (15 s).";
+      elRecoveryBanner.hidden = false;
+    }
+  },
+  onWorkerCrash: (moduleId, reason) => {
+    if (activeModuleId === moduleId) {
+      elRecoveryText.textContent = reason;
+      elRecoveryBanner.hidden = false;
+    }
+  },
+});
+
+async function refreshModules() {
+  modules = await invoke<InstalledModule[]>("list_modules");
+  renderLauncher();
+}
+
+function renderLauncher() {
+  const q = elSearch.value.trim().toLowerCase();
+  const activeSet = new Set(proxy.getActiveModuleIds());
+  elLauncherGrid.replaceChildren();
+
+  const filtered = modules.filter((m) => {
+    if (!q) return true;
+    return (
+      m.name.toLowerCase().includes(q) ||
+      m.summary.toLowerCase().includes(q) ||
+      (m.category ?? "").toLowerCase().includes(q) ||
+      m.keywords.some((k) => k.toLowerCase().includes(q))
+    );
+  });
+
+  if (filtered.length === 0) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent =
+      modules.length === 0
+        ? "Todavía no instalaste ninguna aplicación. Usá 'Instalar paquete (.zip)' para empezar."
+        : "No hay aplicaciones que coincidan con tu búsqueda.";
+    elLauncherGrid.appendChild(p);
+    return;
+  }
+
+  for (const mod of filtered) {
+    const card = document.createElement("article");
+    card.className = "card";
+
+    const h = document.createElement("h2");
+    h.className = "card-title";
+    h.textContent = mod.name;
+
+    const status = document.createElement("span");
+    status.className = "badge";
+    status.textContent = activeSet.has(mod.module_id) ? "Activa" : "Cerrada";
+
+    const summary = document.createElement("p");
+    summary.className = "muted";
+    summary.textContent = mod.summary;
+
+    const btnOpen = document.createElement("button");
+    btnOpen.type = "button";
+    btnOpen.className = "btn btn-primary";
+    btnOpen.textContent = "Abrir";
+    btnOpen.addEventListener("click", () => openApp(mod.module_id));
+
+    card.append(h, status, summary, btnOpen);
+    elLauncherGrid.appendChild(card);
+  }
+}
+
+async function openApp(moduleId: string) {
+  const status = await invoke<BootstrapStatus>("bootstrap_status");
+  if (!status.ready) {
+    openBootstrapModal(status);
+    return;
+  }
+
+  const mod = modules.find((m) => m.module_id === moduleId);
+  if (!mod) return;
+
+  elProgressFooter.hidden = false;
+  elProgressMeter.value = 0.2;
+  elProgressLabel.textContent = `Iniciando ${mod.name}...`;
+
+  try {
+    await proxy.openModule(moduleId);
+    activeModuleId = moduleId;
+    activeSchema = await proxy.getUiSchema(moduleId);
+
+    elLauncherView.hidden = true;
+    elAppView.hidden = false;
+    elBtnMyData.hidden = false;
+    elBtnSettings.hidden = false;
+    elRecoveryBanner.hidden = true;
+    elActiveTitle.textContent = mod.name;
+
+    const netHosts = mod.granted_scopes.net?.allowed_hosts.length ?? 0;
+    elPrivacyBadge.textContent =
+      netHosts > 0 ? `Red: ${netHosts} dominio(s) HTTPS` : "Solo local";
+    elPrivacyBadge.hidden = false;
+
+    renderAppTabs();
+    if (activeSchema.views.length > 0) {
+      await renderView(activeSchema.views[0]);
+    }
+  } catch (err: any) {
+    showToast("error", `No se pudo abrir ${mod.name}: ${err?.message ?? err}`);
+  } finally {
+    elProgressFooter.hidden = true;
+  }
+}
+
+function renderAppTabs() {
+  elAppTabs.replaceChildren();
+  activeSchema.views.forEach((view, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn tab-btn";
+    btn.textContent = String(view.title ?? view.id);
+    btn.setAttribute("aria-selected", idx === 0 ? "true" : "false");
+    btn.addEventListener("click", async () => {
+      for (const sibling of Array.from(elAppTabs.children)) {
+        sibling.setAttribute("aria-selected", "false");
+      }
+      btn.setAttribute("aria-selected", "true");
+      await renderView(view);
+    });
+    elAppTabs.appendChild(btn);
+  });
+}
+
+async function renderView(view: any) {
+  if (currentViewCleanup) {
+    await currentViewCleanup();
+    currentViewCleanup = null;
+  }
+  elAppContent.replaceChildren();
+  if (!activeModuleId) return;
+  const modId = activeModuleId;
+
+  if (view.type === "form") {
+    const { element, cleanup } = renderDeclarativeForm(
+      document,
+      view.input_schema,
+      view.submit_label ?? "Guardar",
+      {
+        pickOpen: async (extensions) => {
+          const resp = await proxy.invokeHostCapability(modId, "native.files", "pick_open", {
+            extensions,
+            multiple: false,
+          });
+          if (!resp.ok) {
+            showToast("error", resp.error?.message ?? "No se pudo abrir el selector.");
+            return null;
+          }
+          const data = resp.data as { cancelled: boolean; files: PickedFilePayload[] };
+          return data.cancelled || data.files.length === 0 ? null : data.files[0];
+        },
+        release: async (fileHandle) => {
+          await proxy.invokeHostCapability(modId, "native.files", "release", {
+            file_handle: fileHandle,
+          });
+        },
+      },
+      async (payload) => {
+        const res = await proxy.runAction(modId, view.action, payload);
+        handleActionResponse(res);
+      }
+    );
+    currentViewCleanup = cleanup;
+    elAppContent.appendChild(element);
+    return;
+  }
+
+  if (view.type === "data_table") {
+    const bar = document.createElement("div");
+    bar.className = "topbar-right";
+    for (const act of view.header_actions ?? []) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn";
+      btn.textContent = String(act.label);
+      btn.addEventListener("click", async () => {
+        const res = await proxy.runAction(modId, act.action, {});
+        handleActionResponse(res);
+      });
+      bar.appendChild(btn);
+    }
+    elAppContent.appendChild(bar);
+
+    const res = await proxy.runAction(modId, view.data_action, { page: 1 });
+    if (res?.type === "table") {
+      const tbl = renderSortableTable(
+        document,
+        String(view.title ?? "Tabla"),
+        res.columns ?? [],
+        res.rows ?? []
+      );
+      elAppContent.appendChild(tbl);
+    }
+    return;
+  }
+
+  if (view.type === "markdown") {
+    elAppContent.appendChild(renderSafeMarkdown(document, String(view.content ?? "")));
+  }
+}
+
+function handleActionResponse(res: any) {
+  if (!res) return;
+  if (res.type === "notification") {
+    showToast(res.level ?? "info", String(res.message ?? ""));
+  }
+}
+
+function openBootstrapModal(status: BootstrapStatus) {
+  const txt = document.getElementById("bootstrap-status-text") as HTMLElement;
+  txt.textContent = `Faltan ${status.missing_artifacts.length} de ${status.total_artifacts} archivos (Pyodide ${status.pyodide_version}).`;
+  if (!dlgBootstrap.open) dlgBootstrap.showModal();
+}
+
+// Wire top-level buttons
+elBtnHome.addEventListener("click", async () => {
+  if (currentViewCleanup) {
+    await currentViewCleanup();
+    currentViewCleanup = null;
+  }
+  activeModuleId = null;
+  elAppView.hidden = true;
+  elLauncherView.hidden = false;
+  elBtnMyData.hidden = true;
+  elBtnSettings.hidden = true;
+  elPrivacyBadge.hidden = true;
+  elRecoveryBanner.hidden = true;
+  elActiveTitle.textContent = "paltaforma";
+  renderLauncher();
+});
+
+elSearch.addEventListener("input", () => renderLauncher());
+
+elBtnInstallZip.addEventListener("click", async () => {
+  try {
+    const result = await invoke<[string, InstallInspection] | null>("pick_and_inspect_zip");
+    if (!result) return;
+    const [zipPath, insp] = result;
+
+    const sumEl = document.getElementById("install-summary") as HTMLElement;
+    sumEl.replaceChildren();
+    const p = document.createElement("p");
+    p.textContent = `${insp.name} (${insp.module_id}) v${insp.version} — ${insp.summary}`;
+    sumEl.appendChild(p);
+
+    const listEl = document.getElementById("install-permissions") as HTMLElement;
+    listEl.replaceChildren();
+    for (const perm of insp.permissions_summary) {
+      const li = document.createElement("li");
+      li.textContent = perm;
+      listEl.appendChild(li);
+    }
+
+    dlgInstall.returnValue = "";
+    dlgInstall.showModal();
+    dlgInstall.addEventListener(
+      "close",
+      async () => {
+        const choice = dlgInstall.returnValue;
+        dlgInstall.returnValue = "";
+        if (choice === "confirm") {
+          try {
+            await invoke("confirm_install_zip", { zipPath });
+            showToast("success", `${insp.name} instalada.`);
+            await refreshModules();
+          } catch (e: any) {
+            showToast("error", e?.message ?? String(e));
+          }
+        }
+      },
+      { once: true }
+    );
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+elBtnMyData.addEventListener("click", () => dlgData.showModal());
+elBtnSettings.addEventListener("click", () => {
+  if (!activeModuleId) return;
+  const container = document.getElementById("settings-permissions") as HTMLElement;
+  container.replaceChildren();
+  for (const cap of ["native.net", "native.files", "native.typst", "native.sqlite"]) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn";
+    btn.textContent = `Revocar ${cap}`;
+    btn.addEventListener("click", async () => {
+      if (!activeModuleId) return;
+      await invoke("revoke_module_permissions", { moduleId: activeModuleId, capability: cap });
+      showToast("info", `Permiso ${cap} revocado.`);
+      await refreshModules();
+    });
+    container.appendChild(btn);
+  }
+  dlgSettings.showModal();
+});
+
+document.getElementById("btn-create-backup")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const res = await invoke("create_backup_dialog", { moduleId: activeModuleId });
+  if (res) showToast("success", "Copia .appbackup guardada.");
+});
+
+document.getElementById("btn-restore-backup")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const res = await invoke("restore_backup_dialog", { moduleId: activeModuleId });
+  if (res) showToast("success", "Copia .appbackup restaurada.");
+});
+
+document.getElementById("btn-uninstall-keep")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const id = activeModuleId;
+  await proxy.closeModule(id);
+  await invoke("uninstall_app", { moduleId: id, deleteData: false });
+  dlgSettings.close();
+  elBtnHome.click();
+  await refreshModules();
+  showToast("info", "Aplicación quitada (tus datos se conservaron).");
+});
+
+document.getElementById("btn-uninstall-purge")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const id = activeModuleId;
+  await proxy.closeModule(id);
+  await invoke("uninstall_app", { moduleId: id, deleteData: true });
+  dlgSettings.close();
+  elBtnHome.click();
+  await refreshModules();
+  showToast("warning", "Aplicación y datos eliminados.");
+});
+
+document.getElementById("btn-bootstrap-start")?.addEventListener("click", async () => {
+  const txt = document.getElementById("bootstrap-status-text") as HTMLElement;
+  txt.textContent = "Descargando entorno...";
+  try {
+    const st = await invoke<BootstrapStatus>("bootstrap_start");
+    if (st.ready) {
+      dlgBootstrap.close();
+      showToast("success", "Entorno Python listo para usar sin conexión.");
+    }
+  } catch (e: any) {
+    txt.textContent = `Error: ${e?.message ?? e}. Podés reintentar.`;
+  }
+});
+
+document.getElementById("btn-bootstrap-cancel")?.addEventListener("click", async () => {
+  await invoke("bootstrap_cancel");
+  dlgBootstrap.close();
+});
+
+elBtnCancelTask.addEventListener("click", async () => {
+  if (activeModuleId) {
+    await proxy.cancelActiveRequests(activeModuleId);
+  }
+});
+
+document.getElementById("btn-recovery-wait")?.addEventListener("click", () => {
+  if (activeModuleId) proxy.resetHeartbeat(activeModuleId);
+  elRecoveryBanner.hidden = true;
+});
+
+document.getElementById("btn-recovery-restart")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const id = activeModuleId;
+  await proxy.closeModule(id);
+  await openApp(id);
+});
+
+document.getElementById("btn-recovery-restore")?.addEventListener("click", () => {
+  dlgData.showModal();
+});
+
+// Listen to host UI events
+async function initShell() {
+  await listen<{ fraction: number; message: string }>("paltaforma://ui-progress", (e) => {
+    elProgressFooter.hidden = false;
+    elProgressMeter.value = e.payload.fraction;
+    elProgressLabel.textContent = e.payload.message;
+  });
+  await listen<{ level: string; message: string }>("paltaforma://ui-notify", (e) => {
+    showToast(e.payload.level, e.payload.message);
+  });
+  await listen<{ downloaded_bytes: number; total_bytes: number; artifact_id: string }>(
+    "paltaforma://bootstrap-progress",
+    (e) => {
+      const meter = document.getElementById("bootstrap-meter") as HTMLProgressElement;
+      const txt = document.getElementById("bootstrap-status-text") as HTMLElement;
+      const pct = e.payload.total_bytes > 0
+        ? Math.round((e.payload.downloaded_bytes / e.payload.total_bytes) * 100)
+        : 0;
+      meter.value = pct;
+      txt.textContent = `Descargando ${e.payload.artifact_id} (${pct}%)...`;
+    }
+  );
+
+  await refreshModules();
+  const bs = await invoke<BootstrapStatus>("bootstrap_status");
+  if (!bs.ready) {
+    openBootstrapModal(bs);
+  }
+}
+
+void initShell();
