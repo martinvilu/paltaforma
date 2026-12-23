@@ -1,8 +1,8 @@
 # Especificación Técnica: `paltaforma` — Plataforma Modular de Aplicaciones Python (Tauri v2 + Pyodide)
 
-**Versión del documento:** 1.7 (revisión del RFC; el versionado SemVer del binario host arranca en `0.1.0` y es independiente del número de revisión de este documento)
+**Versión del documento:** 1.8 (revisión del RFC; el versionado SemVer del binario host arranca en `0.1.0` y es independiente del número de revisión de este documento)
 
-**Estado:** Borrador de Arquitectura (RFC) — Fase 1 lista para implementar
+**Estado:** Fase 1 implementada (host `v0.1.0`, 19 tests Rust + 12 tests frontend); Fases 2 y 3 en roadmap
 
 **Nombre oficial / binario:** `paltaforma`
 
@@ -29,11 +29,30 @@ Este documento usa **español argentino rioplatense con voseo** de forma uniform
 
 Esta especificación se organiza en tres fases:
 
-- **Fase 1 (Núcleo mínimo — alcance normativo de este documento):** Un único host Tauri v2, perfil `"default"` (mostrado en UI como *"Principal"*), un máximo acotado de *Dedicated Web Workers* (hilos aislados del navegador sin acceso al DOM), aprovisionamiento inicial (*one-time bootstrap*) de Pyodide y *wheels* verificados por SHA-256, proxy IPC (*Inter-Process Communication*) en el hilo principal con `instance_token`, y cinco módulos nativos *in-tree* despachados por un `enum` tipado en Rust: `native.sqlite`, `native.typst` (solo plantillas integradas `@platform/table:1.0` y `@platform/report:1.0` a PDF 1.7 en `a4`/`us-letter`), `native.net` (HTTPS con lista blanca de hosts exactos y bloqueo anti-SSRF), `native.files` (patrón *Powerbox* de solo lectura + helper interno de guardado atómico) y `native.host` (progreso, notificaciones y preferencias básicas). Incluye interfaz declarativa, instalación desde `.zip` local con aviso de confianza, respaldo `.appbackup` en ZIP plano y un único flujo de CI/CD del host.
-- **Fase 2 (Expansión — Apéndice A):** Perfiles múltiples concurrentes, suspensión por inactividad, *watchdog*, `render_from_sqlite`, plantillas Typst personalizadas (`templates/*.typ`), vista previa SVG, `print_profile.json`, PDF/A, PDF/UA, impresión nativa, `write_handle`, `capability_call_binary`, `net_cache`, `auth_profiles`, `allow_user_urls`, arrastrar y soltar (*Drag & Drop*), `.appbackup` cifrado y registro remoto firmado.
-- **Fase 3 (Ecosistema — Apéndice A):** Enlaces `paltaforma://`, paleta `Ctrl+K`, bandeja del sistema (*System Tray*), `sandboxed_iframe`, carpetas persistentes (`folder_id`), paquetes Typst `@preview/*`, *sidecars* (procesos nativos externos) y acceso opcional a hosts locales (`allowed_local_hosts`).
+- **Fase 1 (Núcleo mínimo — alcance normativo de este documento — IMPLEMENTADA):** Un único host Tauri v2, perfil `"default"` (mostrado en UI como *"Principal"*), un máximo acotado de *Dedicated Web Workers* (hilos aislados del navegador sin acceso al DOM), aprovisionamiento inicial (*one-time bootstrap*) de Pyodide y *wheels* verificados por SHA-256, proxy IPC (*Inter-Process Communication*) en el hilo principal con `instance_token`, y cinco módulos nativos *in-tree* despachados por un `enum` tipado en Rust: `native.sqlite`, `native.typst` (solo plantillas integradas `@platform/table:1.0` y `@platform/report:1.0` a PDF 1.7 en `a4`/`us-letter`), `native.net` (HTTPS con lista blanca de hosts exactos y bloqueo anti-SSRF), `native.files` (patrón *Powerbox* de solo lectura + helper interno de guardado atómico) y `native.host` (progreso, notificaciones y preferencias básicas). Incluye paquete de controles declarativos (`src/controls/`), historial de mensajes de sesión (`src/history.ts`), instalación desde paquetes `.palta` (compatible con `.zip`) con aviso de confianza, respaldo `.appbackup` en ZIP plano y un único flujo de CI/CD del host.
+- **Fase 2 (Expansión — Apéndice A — PENDIENTE):** Perfiles múltiples concurrentes, suspensión por inactividad, *watchdog*, `render_from_sqlite`, plantillas Typst personalizadas (`templates/*.typ`), vista previa SVG, `print_profile.json`, PDF/A, PDF/UA, impresión nativa, `write_handle`, `capability_call_binary`, `net_cache`, `auth_profiles`, `allow_user_urls`, arrastrar y soltar (*Drag & Drop*), `.appbackup` cifrado y registro remoto firmado.
+- **Fase 3 (Ecosistema — Apéndice A — PENDIENTE):** Enlaces `paltaforma://`, paleta `Ctrl+K`, bandeja del sistema (*System Tray*), `sandboxed_iframe`, carpetas persistentes (`folder_id`), paquetes Typst `@preview/*`, *sidecars* (procesos nativos externos) y acceso opcional a hosts locales (`allowed_local_hosts`).
 
-**Aplicación piloto:** El caso de referencia de Fase 1 es `org.ejemplo.gestor-gastos` (*Gestor de Gastos*), cuyo código completo vive en [examples/gestor-gastos/main.py](examples/gestor-gastos/main.py). Antes de iniciar Fase 2 se documentarán las aplicaciones concretas que justifiquen cada extensión.
+**Aplicaciones de referencia implementadas:**
+- `org.ejemplo.gestor-gastos` (*Gestor de Gastos*): [examples/gestor-gastos/main.py](examples/gestor-gastos/main.py) (SQLite, importación CSV, HTTPS y PDF).
+- `org.ejemplo.kitchen-sink` (*Kitchen Sink de Controles*): [examples/kitchen-sink/main.py](examples/kitchen-sink/main.py) (catálogo interactivo de visualización, carga de datos y redacción Markdown con vista previa en vivo).
+
+### 1.1.1 Matriz de Estado de Implementación (Fase 1)
+
+| Área de la especificación | Estado | Módulos implementados | Verificación |
+| --- | --- | --- | --- |
+| Proxy IPC, `instance_token`, tope de Workers y *heartbeat* (§2.1, §9.1) | Implementado | `src/proxy.ts`, `src-tauri/src/broker.rs` | `proxy.test.ts` (4 tests), `broker::tests` |
+| *One-time bootstrap* Pyodide 0.27.5 + 6 *wheels* SHA-256 (§2.2) | Implementado | `src-tauri/src/bootstrap.rs`, `src-tauri/runtime-lock.json` | `bootstrap::tests` + 11/11 artefactos verificados |
+| Esquema `paltaforma-rt`, puente `read_runtime_asset` y CSP (§3.2) | Implementado | `src-tauri/src/protocol.rs`, `src-tauri/src/lib.rs`, `src/worker/pyodide-worker.ts`, `src-tauri/tauri.conf.json` | `protocol::tests` + ejecución live WebKitGTK |
+| `native.sqlite` (§4) | Implementado | `src-tauri/src/plugins/sqlite.rs` | `plugins::sqlite::tests` |
+| `native.typst` `=0.14.2` (§5) | Implementado | `src-tauri/src/plugins/typst_pdf.rs` | `plugins::typst_pdf::tests` (2 tests) |
+| `native.net` anti-SSRF + redirecciones manuales (§6.1) | Implementado | `src-tauri/src/plugins/net.rs` | `plugins::net::tests` (3 tests) |
+| `native.files` Powerbox + `save_dialog_atomic` (§6.2) | Implementado | `src-tauri/src/plugins/files.rs`, `src-tauri/src/plugins/mod.rs` | `plugins::files::tests` (2), `plugins::tests` (1) |
+| `native.host` + historial de mensajes (§7.3, §9.1) | Implementado | `src-tauri/src/plugins/host.rs`, `src/history.ts`, `src/main.ts` | `plugins::host::tests`, `history.test.ts` (2) |
+| Manifiesto, instalador `.palta`/`.zip` y empaquetador (§8.1–§8.2) | Implementado | `src-tauri/src/manifest.rs`, `src-tauri/src/installer.rs`, `scripts/package-app.py` | `manifest::tests` (4), `installer::tests` (1) |
+| Respaldos `.appbackup` con `PRAGMA integrity_check` (§9.2) | Implementado | `src-tauri/src/backup.rs` | `backup::tests` |
+| Paquete de controles declarativos + editor Markdown dividido (§9.3) | Implementado | `src/controls/` (`inputs.ts`, `text-editor.ts`, `visualization.ts`) | `declarative.test.ts` (3), `controls.test.ts` (3) |
+| CI multiplataforma de Fase 1 (§10) | Implementado | `.github/workflows/ci-host.yml` | `fmt`, `clippy`, `cargo test` (19), `vite build`, `vitest` (12) |
 
 **Fuera de alcance:** `paltaforma` no incluye subsistema de IA integrado (`native.llm`) ni módulo genérico `native.crypto` expuesto a Python.
 
@@ -252,13 +271,13 @@ Fase 1 utiliza un único comando Tauri JSON: `capability_call` (con tope de **2 
    - **Cabeceras HTTP `Content-Security-Policy` por superficie** (los Workers no heredan de forma consistente la CSP del documento padre):
      - **WebView principal (shell):**
        ```http
-       Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob: http://paltaforma-rt.localhost paltaforma-rt://localhost; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://paltaforma-rt.localhost paltaforma-rt://localhost; object-src 'none'; frame-ancestors 'none';
+       Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: http://paltaforma-rt.localhost paltaforma-rt://localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob: http://paltaforma-rt.localhost paltaforma-rt://localhost; connect-src 'self' blob: ipc: http://ipc.localhost https://ipc.localhost http://paltaforma-rt.localhost paltaforma-rt://localhost; object-src 'none'; frame-ancestors 'none';
        ```
      - **Dedicated Web Worker (Pyodide):**
        ```http
        Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval' http://paltaforma-rt.localhost paltaforma-rt://localhost; connect-src 'self' http://paltaforma-rt.localhost paltaforma-rt://localhost; object-src 'none';
        ```
-   - El esquema `paltaforma-rt` bloquea `http:`, `https:`, `ws:` y `wss:` externos dentro del Worker, pero permite cargar `pyodide.asm.wasm` y los *wheels* locales mediante `fetch()`.
+   - Para evitar bloqueos entre esquemas en *Dedicated Web Workers* bajo WebKitGTK, el Worker solicita los archivos de `/pyodide/`, `/wheels/` e `/inst/<ephemeral_prefix>/` mediante el comando `read_runtime_asset` (`tauri::ipc::Response`, aplicando las mismas reglas de contención de `protocol.rs`) con *fallback* de `WebAssembly.instantiateStreaming` a `WebAssembly.instantiate`. Toda conexión externa (`http:`, `https:`, `ws:`, `wss:`) queda bloqueada dentro del Worker.
 3. **Mitigación XSS en el WebView principal (TCB):**
    - El renderizador de `markdown` **DEBE** deshabilitar HTML crudo y aplicar lista blanca de esquemas de enlace (solo `https://` y `mailto:`, bloqueando `javascript:` y `data:`).
    - En Fase 1 los íconos de módulo **DEBEN** ser únicamente **PNG** (`<= 128 KB`, validado por *magic bytes*). No se admiten íconos SVG ni SVG inline controlado por módulos.
@@ -469,10 +488,10 @@ En Fase 1 existen exactamente cinco módulos *in-tree* fijos (`native.sqlite`, `
 
 ## 8. Módulos Python y Mapeo Canónico de `host_sdk`
 
-### 8.1 Estructura del Paquete (`.zip`)
+### 8.1 Estructura del Paquete (`.palta` / `.zip`)
 
 ```text
-org.ejemplo.gestor-gastos-1.0.0.zip
+gestor-gastos-1.0.0.palta    # Contenedor ZIP determinista generado con `scripts/package-app.py`
 ├── module.toml              # Manifiesto obligatorio
 ├── main.py                  # Punto de entrada declarado en `entry`
 ├── assets/
@@ -564,9 +583,9 @@ description = "Permite elegir archivos CSV o TXT para importar y guardar informe
 
 ### 9.1 Ciclo de Vida, Lanzador y Recuperación
 
-- **Lanzador:** Vista inicial con tarjetas (ícono PNG, nombre, resumen, estado `Activa`/`Cerrada`), buscador por texto y botón *"Instalar paquete (.zip)"*.
-- **Marco del host por aplicación abierta:** Botón **Apps**, indicador de permisos (local / dominios HTTPS), menú **Mis datos** (respaldar `.appbackup`, restaurar, exportar `.db`/`.csv`), menú **Ajustes** (revocar permisos), barra de progreso y botón **Cancelar**.
-- **Heartbeat y recuperación ante fallos:** El shell envía `ping` al Worker cada **5 s**; si no responde en **15 s** (o termina de forma inesperada por OOM —*Out Of Memory*—), el marco muestra un aviso con **Esperar** (para bucles síncronos largos en Python), **Reiniciar app**, **Restaurar respaldo** o **Exportar datos desde Rust**. Al cerrar una instancia, el host espera `on_unload()` hasta **2 s** antes de terminar el Worker.
+- **Lanzador:** Vista inicial con tarjetas (ícono PNG, nombre, resumen, estado `Activa`/`Cerrada`), buscador por texto, botón **Mensajes (N)** (historial de mensajes de sesión) y botón *"Instalar paquete (.palta)"* (también acepta `.zip`).
+- **Marco del host por aplicación abierta:** Botón **Apps**, indicador de permisos (local / dominios HTTPS), botón **Mensajes (N)**, menú **Mis datos** (respaldar `.appbackup`, restaurar, exportar `.db`/`.csv`), menú **Ajustes** (revocar permisos), barra de progreso (que se oculta al finalizar cada acción) y botón **Cancelar**.
+- **Heartbeat y recuperación ante fallos:** El *heartbeat* arranca una vez completado el `boot` de Pyodide; el shell envía `ping` cada **5 s**, muestra el aviso de recuperación a los **15 s** sin respuesta (o ante cierre inesperado por OOM) y lo oculta automáticamente en cuanto el Worker vuelve a responder. Al cerrar una instancia, espera `on_unload()` hasta **2 s** antes de terminar el Worker.
 - **Opciones de desinstalación:** *"Quitar aplicación y conservar mis datos"* (opción predeterminada) o *"Borrar aplicación y todos sus datos"*, revocando siempre los permisos asociados.
 
 ### 9.2 Respaldo Portable `.appbackup` (ZIP Plano)
@@ -586,10 +605,11 @@ El identificador en `backup.json` **DEBE** ser `module_id`. Al restaurar, el hos
 3. Ejecuta `PRAGMA integrity_check` en cada `.db` antes de reemplazar el archivo activo (previa copia automática del estado actual).
 4. **No** amplía permisos efectivos a partir de `manifest.toml` dentro del respaldo.
 
-### 9.3 Interfaz Declarativa
+### 9.3 Interfaz Declarativa y Paquete de Controles (`src/controls/`)
 
-- **Controles de entrada (JSON Schema):** texto, número, fecha, selector simple/múltiple, área de texto, booleano y `x-ui: "file-picker"` (entrega `{ file_handle, display_name, extension, size_bytes, mime_guess }`, mostrando solo nombre base, extensión y tamaño; el widget libera el `file_handle` al quitar o cerrar la vista).
-- **Componentes de salida:** `markdown` (sin HTML crudo; solo enlaces `https://` y `mailto:`), `table` (búsqueda, ordenación, paginación y botón *"Exportar PDF"* vía `@platform/table:1.0`), `cards`, `key_value` y `notification`.
+- **Controles de carga de datos (JSON Schema):** texto (`email`, `uri`), fecha/hora (`date`, `time`, `date-time`), número/entero, slider `x-ui: "range"`, selector `enum`, `x-ui: "radio"`, `x-ui: "multiselect"`, etiquetas dinámicas `x-ui: "tags"`, booleano / `x-ui: "switch"`, `x-ui: "color"` y `x-ui: "file-picker"` (entrega `{ file_handle, display_name, extension, size_bytes, mime_guess }`, mostrando solo nombre base, extensión y tamaño; el widget libera el `file_handle` al quitar o cerrar la vista).
+- **Controles de redacción de texto:** `x-ui: "textarea"` (contador de palabras/caracteres), `x-ui: "markdown-editor"` (barra de formato, modos **Editar / Dividida / Vista previa** con vista previa Markdown segura en tiempo real) y `x-ui: "code"` (validación JSON en vivo cuando `x-language: "json"`).
+- **Herramientas de visualización:** `cards` (KPIs), `chart` (SVG DOM puro sin `innerHTML`: `bar`, `bar-horizontal`, `line`, `donut`), `progress_list`, `key_value`, `timeline`, `table` / `data_table` (filtro cliente, ordenación accesible moviendo nodos `<tr>` y paginación `Anterior`/`Siguiente`), `markdown` (sin HTML crudo; solo enlaces `https://` y `mailto:`), `dashboard` compuesto y `notification`.
 
 ---
 
@@ -607,25 +627,25 @@ En Fase 1 hay **un único flujo de GitHub Actions** (`ci-host.yml`), mantenido p
 
 ### 11.1 Host y Subsistemas Nativos
 
-- [ ] *Bootstrap* inicial descarga Pyodide y *wheels* fijados con verificación SHA-256, progreso, cancelación y modo offline posterior (§2.2).
-- [ ] El proxy `postMessage` guarda `instance_token` en un `Map` privado, sobrescribe cualquier token entrante y el WebView principal bloquea HTML crudo en `markdown` e íconos SVG (§2.1, §3.2–§3.3).
-- [ ] Esquema `paltaforma-rt` aislado por prefijo de sesión y CSP emitida por superficie según matriz por SO (§3.2).
-- [ ] `config/settings.json` no almacena claves ni secretos (§2.3).
-- [ ] `native.sqlite` cumple las reglas de `WAL` solo en `read_write`, `sqlite3_stmt_readonly()`, bloqueos del *authorizer* (incl. `VACUUM INTO`), cuotas de `-wal`/`backups/` y validación de `table` en `export_file` (§4.1–§4.3).
-- [ ] `native.typst` usa versión exacta en `Cargo.lock`, compila solo `@platform/table:1.0` y `@platform/report:1.0` en PDF 1.7 (`a4`/`us-letter`), sanea `suggested_name` y respeta `datetime.today()` (§5.1–§5.3).
-- [ ] `native.net` aplica dominios exactos, rutas Direct vs. Proxied, rangos RFC 6890 IPv4/IPv6, DNS *pinning* y bucle manual de redirecciones con `Policy::none()` (§6.1).
-- [ ] `native.files` aplica solo lectura con `file_handle` (TTL 30 min, *magic bytes*/UTF-8, `offset`/`next_offset`) y `save_dialog_atomic` compartido (§6.2).
-- [ ] `native.host` acota y escribe atómicamente `app_settings.json` (§7.3).
-- [ ] Decisión sobre *App Sandbox* en macOS documentada antes del primer instalador público (§3.6).
+- [x] *Bootstrap* inicial descarga Pyodide (`0.27.5`) y 6 *wheels* fijados con verificación SHA-256, progreso, cancelación y modo offline posterior (§2.2 — `bootstrap.rs`, `runtime-lock.json`).
+- [x] El proxy `postMessage` guarda `instance_token` en un `Map` privado, sobrescribe cualquier token entrante y el WebView principal bloquea HTML crudo en `markdown` e íconos SVG (§2.1, §3.2–§3.3 — `proxy.ts`, `controls/text-editor.ts`, `installer.rs`).
+- [x] Esquema `paltaforma-rt` aislado por prefijo de sesión, puente `read_runtime_asset` y CSP emitida por superficie según matriz por SO (§3.2 — `protocol.rs`, `lib.rs`, `tauri.conf.json`).
+- [x] `config/settings.json` no almacena claves ni secretos (§2.3 — `config.rs`).
+- [x] `native.sqlite` cumple las reglas de `WAL` solo en `read_write`, `sqlite3_stmt_readonly()`, bloqueos del *authorizer* (incl. `VACUUM INTO`), cuotas de `-wal`/`backups/` y validación de `table` en `export_file` (§4.1–§4.3 — `plugins/sqlite.rs`).
+- [x] `native.typst` usa versión exacta `=0.14.2` en `Cargo.toml`/`Cargo.lock`, compila solo `@platform/table:1.0` y `@platform/report:1.0` en PDF 1.7 (`a4`/`us-letter`), sanea `suggested_name` y respeta `datetime.today()` (§5.1–§5.3 — `plugins/typst_pdf.rs`).
+- [x] `native.net` aplica dominios exactos, rutas Direct vs. Proxied, rangos RFC 6890 IPv4/IPv6, DNS *pinning* y bucle manual de redirecciones con `Policy::none()` (§6.1 — `plugins/net.rs`).
+- [x] `native.files` aplica solo lectura con `file_handle` (TTL 30 min, *magic bytes*/UTF-8, `offset`/`next_offset`) y `save_dialog_atomic` compartido (§6.2 — `plugins/files.rs`, `plugins/mod.rs`).
+- [x] `native.host` acota y escribe atómicamente `app_settings.json`, e incluye historial de mensajes de sesión en el shell (§7.3 — `plugins/host.rs`, `history.ts`).
+- [ ] Decisión sobre *App Sandbox* en macOS documentada antes del primer instalador público (§3.6 — pendiente antes del release público de macOS).
 
-### 11.2 Módulos Python y Aplicación Piloto
+### 11.2 Módulos Python y Aplicaciones de Referencia
 
-- [ ] `module.toml` válido (`module.id` sin `..`, `min_host_version = "0.1.0"`) y dependencias presentes en `runtime-lock.json` (§8.2, §8.4).
-- [ ] Extracción `.zip` validada en *streaming* contra *zip-bomb*/*zip-slip*, con aviso para paquetes locales sin firma (§8.1).
-- [ ] `file_handle` y `module_id` consistentes en API, UI declarativa y `.appbackup` (§8.4, §9.2).
-- [ ] `examples/gestor-gastos/main.py` pagina correctamente (`LIMIT 51`), maneja `E_OFFLINE`/`truncated` y exporta PDF en `a4` (§8.4).
-- [ ] Respaldo/restauración `.appbackup` con `PRAGMA integrity_check` y modo offline verificados (§9.2).
-- [ ] Arranque `< 4 s` y memoria del Worker `< 256 MB` en equipo de referencia con *bootstrap* en caché local (§8.4).
+- [x] `module.toml` válido (`module.id` sin `..`, `min_host_version = "0.1.0"`) y dependencias presentes en `runtime-lock.json` (§8.2, §8.4 — verificado por `manifest::tests::validates_repo_example_manifests`).
+- [x] Extracción `.palta`/`.zip` validada en *streaming* contra *zip-bomb*/*zip-slip*, con aviso para paquetes locales sin firma y script determinista `scripts/package-app.py` (§8.1 — `installer.rs`).
+- [x] `file_handle` y `module_id` consistentes en API, UI declarativa y `.appbackup` (§8.4, §9.2).
+- [x] `examples/gestor-gastos/main.py` pagina correctamente (`LIMIT 51`), maneja `E_OFFLINE`/`truncated` y exporta PDF en `a4`; `examples/kitchen-sink/main.py` ejercita todo el paquete `src/controls/` (§8.4, §9.3).
+- [x] Respaldo/restauración `.appbackup` con `PRAGMA integrity_check` y modo offline verificados (§9.2 — `backup::tests`).
+- [ ] Arranque `< 4 s`, memoria del Worker `< 256 MB` y *smoke tests* de WebView/Worker en Windows y macOS medidos en equipo de referencia / CI (§8.4, §10 — validado manualmente en Linux WebKitGTK; falta benchmark formal multi-SO).
 
 ---
 
