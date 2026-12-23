@@ -70,6 +70,13 @@ export interface WorkerProxyOptions {
   onResponsive?: (moduleId: string, profileId: string) => void;
   onWorkerCrash?: (moduleId: string, profileId: string, reason: string) => void;
   onSuspended?: (moduleId: string, profileId: string) => void;
+  onApproveUserHost?: (moduleId: string, host: string) => Promise<boolean>;
+  onPythonConsole?: (
+    moduleId: string,
+    profileId: string,
+    stream: "stdout" | "stderr",
+    text: string
+  ) => void;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
   unloadTimeoutMs?: number;
@@ -153,15 +160,43 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
   const heartbeatInterval = options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
   const heartbeatTimeout = options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
   const unloadTimeout = options.unloadTimeoutMs ?? UNLOAD_TIMEOUT_MS;
-  const maxWorkers = Math.max(1, options.maxWarmWorkers ?? MAX_ACTIVE_WORKERS);
-  const idleSuspendMs = options.idleSuspendMs ?? DEFAULT_IDLE_SUSPEND_MS;
+  let maxWorkers = Math.max(1, options.maxWarmWorkers ?? MAX_ACTIVE_WORKERS);
+  let idleSuspendMs = options.idleSuspendMs ?? DEFAULT_IDLE_SUSPEND_MS;
+  let prewarmedWorker: WorkerLike | null = null;
 
   let idleSweepTimer: ReturnType<typeof setInterval> | null = null;
-  if (idleSuspendMs > 0) {
-    const sweepInterval = options.idleSweepIntervalMs ?? Math.min(30_000, Math.max(50, idleSuspendMs / 2));
-    idleSweepTimer = setInterval(() => {
-      void sweepIdleWorkers();
-    }, sweepInterval);
+  function restartIdleSweepTimer(): void {
+    if (idleSweepTimer) {
+      clearInterval(idleSweepTimer);
+      idleSweepTimer = null;
+    }
+    if (idleSuspendMs > 0) {
+      const sweepInterval =
+        options.idleSweepIntervalMs ?? Math.min(30_000, Math.max(50, idleSuspendMs / 2));
+      idleSweepTimer = setInterval(() => {
+        void sweepIdleWorkers();
+      }, sweepInterval);
+    }
+  }
+  restartIdleSweepTimer();
+
+  function prewarmIdleWorker(): void {
+    if (prewarmedWorker) return;
+    try {
+      prewarmedWorker = options.createWorker();
+    } catch {
+      prewarmedWorker = null;
+    }
+  }
+
+  function updateConfig(cfg: { idleSuspendMs?: number; maxWarmWorkers?: number }): void {
+    if (typeof cfg.maxWarmWorkers === "number" && Number.isFinite(cfg.maxWarmWorkers)) {
+      maxWorkers = Math.max(1, Math.min(6, Math.round(cfg.maxWarmWorkers)));
+    }
+    if (typeof cfg.idleSuspendMs === "number" && Number.isFinite(cfg.idleSuspendMs)) {
+      idleSuspendMs = Math.max(0, cfg.idleSuspendMs);
+      restartIdleSweepTimer();
+    }
   }
 
   function nextId(prefix: string): string {
@@ -228,7 +263,8 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
 
     await evictIfNeeded(key);
     const launch = await options.bridge.launchModule(moduleId, profileId, safeMode);
-    const worker = options.createWorker();
+    const worker = prewarmedWorker ?? options.createWorker();
+    prewarmedWorker = null;
 
     const entry: ManagedWorker = {
       key,
@@ -264,6 +300,12 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       markAlive();
 
       if (msg.type === "pong") {
+        return;
+      }
+
+      if (msg.type === "python_console") {
+        const stream = msg.stream === "stderr" ? "stderr" : "stdout";
+        options.onPythonConsole?.(moduleId, profileId, stream, String(msg.text ?? ""));
         return;
       }
 
@@ -390,7 +432,30 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
         entry.activeCapabilityIds.add(requestId);
         options.bridge
           .invokeCapability(sanitizedRequest)
-          .then((response) => {
+          .then(async (response) => {
+            // QoL #71: Interactive allow_user_urls approval & seamless retry
+            const errDetails = response.error?.details as Record<string, unknown> | undefined;
+            if (
+              !response.ok &&
+              response.error?.code === "E_HOST_NOT_ALLOWED" &&
+              errDetails?.requires_prompt === true &&
+              typeof errDetails.host === "string" &&
+              options.onApproveUserHost
+            ) {
+              const approved = await options.onApproveUserHost(moduleId, errDetails.host);
+              if (approved) {
+                const retryResp = await options.bridge.invokeCapability({
+                  ...sanitizedRequest,
+                  request_id: nextId("req"),
+                });
+                entry.activeCapabilityIds.delete(requestId);
+                worker.postMessage({
+                  type: "capability_response",
+                  response: { ...retryResp, request_id: requestId },
+                });
+                return;
+              }
+            }
             entry.activeCapabilityIds.delete(requestId);
             worker.postMessage({ type: "capability_response", response });
           })
@@ -611,10 +676,32 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     }));
   }
 
+  function getDetailedInstances(): Array<{
+    moduleId: string;
+    profileId: string;
+    safeMode: boolean;
+    lastUsedAt: number;
+    busy: boolean;
+    isForeground: boolean;
+  }> {
+    return [...managedByKey.values()].map((e) => ({
+      moduleId: e.moduleId,
+      profileId: e.profileId,
+      safeMode: e.safeMode,
+      lastUsedAt: e.lastUsedAt,
+      busy: e.activeCapabilityIds.size > 0 || e.pendingRpc.size > 0,
+      isForeground: e.key === foregroundKey,
+    }));
+  }
+
   function dispose(): void {
     if (idleSweepTimer) {
       clearInterval(idleSweepTimer);
       idleSweepTimer = null;
+    }
+    if (prewarmedWorker) {
+      prewarmedWorker.terminate();
+      prewarmedWorker = null;
     }
   }
 
@@ -633,6 +720,9 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     resetHeartbeat,
     getActiveModuleIds,
     getActiveInstances,
+    getDetailedInstances,
+    updateConfig,
+    prewarmIdleWorker,
     sweepIdleWorkers,
     dispose,
   };

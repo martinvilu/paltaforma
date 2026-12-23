@@ -23,9 +23,18 @@ export interface PickedFilePayload {
   mime_guess: string;
 }
 
+export interface CsvPreviewData {
+  display_name: string;
+  delimiter: string;
+  detected_encoding: string;
+  headers: string[];
+  rows: string[][];
+}
+
 export interface FilePickerHost {
-  pickOpen(extensions?: string[]): Promise<PickedFilePayload | null>;
+  pickOpen(extensions?: string[], multiple?: boolean): Promise<PickedFilePayload | PickedFilePayload[] | null>;
   release(fileHandle: string): Promise<void>;
+  previewCsv?(fileHandle: string): Promise<CsvPreviewData | null>;
 }
 
 export interface DeclarativeFormOptions {
@@ -136,8 +145,14 @@ function validateFieldValue(
   const xui: string | undefined = prop["x-ui"];
 
   if (xui === "file-picker") {
-    if (isRequired && !val) {
-      return "Tenés que elegir un archivo antes de continuar.";
+    const isMulti = prop["x-multiple"] === true || prop.type === "array";
+    if (isRequired) {
+      if (isMulti && (!Array.isArray(val) || val.length === 0)) {
+        return "Tenés que elegir al menos un archivo antes de continuar.";
+      }
+      if (!isMulti && !val) {
+        return "Tenés que elegir un archivo antes de continuar.";
+      }
     }
     return null;
   }
@@ -232,7 +247,7 @@ export function renderDeclarativeForm(
 
   const properties: Record<string, any> = schema?.properties ?? {};
   const required = new Set<string>(schema?.required ?? []);
-  const activeFileHandles = new Map<string, PickedFilePayload>();
+  const activeFileHandles = new Map<string, PickedFilePayload[]>();
   const valueReaders = new Map<string, () => unknown>();
   const valueResetters = new Map<string, () => void>();
   const fieldErrorEls = new Map<string, HTMLElement>();
@@ -393,56 +408,163 @@ export function renderDeclarativeForm(
       const accept: string[] | undefined = Array.isArray(prop["x-accept"] ?? prop["x-extensions"])
         ? (prop["x-accept"] ?? prop["x-extensions"]).map(String)
         : undefined;
+      const isMultiple = prop["x-multiple"] === true || prop.type === "array";
+
+      const wrap = doc.createElement("div");
+      wrap.className = "file-picker-wrap";
 
       const card = doc.createElement("div");
       card.className = "file-card";
 
       const info = doc.createElement("span");
       info.className = "muted";
-      info.textContent = "Ningún archivo elegido";
+      info.textContent = isMultiple ? "Ningún archivo elegido" : "Ningún archivo elegido";
 
       const actions = doc.createElement("div");
       const btnPick = doc.createElement("button");
       btnPick.type = "button";
       btnPick.id = inputId;
       btnPick.className = "btn";
-      btnPick.textContent = "Elegir archivo...";
+      btnPick.textContent = isMultiple ? "Elegir archivos..." : "Elegir archivo...";
 
       const btnClear = doc.createElement("button");
       btnClear.type = "button";
       btnClear.className = "btn btn-ghost";
-      btnClear.textContent = "Quitar";
+      btnClear.textContent = "Quitar todos";
       btnClear.hidden = true;
 
+      const listEl = doc.createElement("div");
+      listEl.className = "file-chips-list";
+      listEl.hidden = true;
+
+      const csvPreviewBox = doc.createElement("div");
+      csvPreviewBox.className = "csv-preview-box";
+      csvPreviewBox.hidden = true;
+
+      const renderCsvPreview = async (file: PickedFilePayload | undefined) => {
+        csvPreviewBox.replaceChildren();
+        csvPreviewBox.hidden = true;
+        if (!file || file.extension !== ".csv" || !fileHost.previewCsv) return;
+        try {
+          const prev = await fileHost.previewCsv(file.file_handle);
+          if (!prev || prev.headers.length === 0) return;
+          const cap = doc.createElement("div");
+          cap.className = "csv-preview-meta muted";
+          const delimLabel = prev.delimiter === ";" ? "punto y coma (;)" : prev.delimiter === "\t" ? "tabulación" : "coma (,)";
+          cap.textContent = `Vista previa (${prev.rows.length} filas) · Separador: ${delimLabel} · Codificación: ${prev.detected_encoding}`;
+          const tbl = doc.createElement("table");
+          tbl.className = "data-table csv-preview-table";
+          const thead = doc.createElement("thead");
+          const htr = doc.createElement("tr");
+          for (const h of prev.headers) {
+            const th = doc.createElement("th");
+            th.textContent = h;
+            htr.appendChild(th);
+          }
+          thead.appendChild(htr);
+          const tbody = doc.createElement("tbody");
+          for (const r of prev.rows) {
+            const tr = doc.createElement("tr");
+            for (let i = 0; i < prev.headers.length; i++) {
+              const td = doc.createElement("td");
+              td.textContent = r[i] ?? "";
+              tr.appendChild(td);
+            }
+            tbody.appendChild(tr);
+          }
+          tbl.append(thead, tbody);
+          csvPreviewBox.append(cap, tbl);
+          csvPreviewBox.hidden = false;
+        } catch {
+          // ignore preview errors
+        }
+      };
+
+      const renderFileList = () => {
+        const items = activeFileHandles.get(key) ?? [];
+        listEl.replaceChildren();
+        if (items.length === 0) {
+          info.textContent = "Ningún archivo elegido";
+          btnClear.hidden = true;
+          listEl.hidden = true;
+          csvPreviewBox.hidden = true;
+          return;
+        }
+        if (isMultiple) {
+          info.textContent = `${items.length} archivo(s) seleccionado(s)`;
+          btnClear.textContent = "Quitar todos";
+          btnClear.hidden = false;
+          listEl.hidden = false;
+          items.forEach((f, idx) => {
+            const itemCard = doc.createElement("div");
+            itemCard.className = "file-item-card";
+            const meta = doc.createElement("span");
+            meta.textContent = `${f.display_name} · ${formatBytes(f.size_bytes)}`;
+            const rm = doc.createElement("button");
+            rm.type = "button";
+            rm.className = "btn btn-sm btn-ghost";
+            rm.textContent = "×";
+            rm.setAttribute("aria-label", `Quitar ${f.display_name}`);
+            rm.addEventListener("click", () => {
+              const cur = activeFileHandles.get(key) ?? [];
+              const [removed] = cur.splice(idx, 1);
+              activeFileHandles.set(key, cur);
+              if (removed) void fileHost.release(removed.file_handle);
+              renderFileList();
+              void renderCsvPreview(cur.find((c) => c.extension === ".csv"));
+            });
+            itemCard.append(meta, rm);
+            listEl.appendChild(itemCard);
+          });
+        } else {
+          const single = items[0];
+          info.textContent = `${single.display_name} · ${formatBytes(single.size_bytes)}`;
+          btnClear.textContent = "Quitar";
+          btnClear.hidden = false;
+          listEl.hidden = true;
+        }
+      };
+
       btnPick.addEventListener("click", async () => {
-        const picked = await fileHost.pickOpen(accept);
+        const picked = await fileHost.pickOpen(accept, isMultiple);
         if (!picked) return;
-        const prev = activeFileHandles.get(key);
-        if (prev) await fileHost.release(prev.file_handle);
-        activeFileHandles.set(key, picked);
-        info.textContent = `${picked.display_name} · ${formatBytes(picked.size_bytes)}`;
-        btnClear.hidden = false;
+        const incoming = Array.isArray(picked) ? picked : [picked];
+        if (incoming.length === 0) return;
+        if (isMultiple) {
+          const cur = activeFileHandles.get(key) ?? [];
+          activeFileHandles.set(key, [...cur, ...incoming]);
+        } else {
+          const prev = activeFileHandles.get(key) ?? [];
+          await Promise.all(prev.map((p) => fileHost.release(p.file_handle)));
+          activeFileHandles.set(key, [incoming[0]]);
+        }
+        renderFileList();
         setFieldError(key, null);
+        const firstCsv = (activeFileHandles.get(key) ?? []).find((f) => f.extension === ".csv");
+        void renderCsvPreview(firstCsv);
       });
 
       const clearPicked = () => {
-        const prev = activeFileHandles.get(key);
-        if (prev) {
-          activeFileHandles.delete(key);
-          void fileHost.release(prev.file_handle);
+        const prev = activeFileHandles.get(key) ?? [];
+        activeFileHandles.delete(key);
+        for (const p of prev) {
+          void fileHost.release(p.file_handle);
         }
-        info.textContent = "Ningún archivo elegido";
-        btnClear.hidden = true;
+        renderFileList();
       };
 
       btnClear.addEventListener("click", clearPicked);
 
       actions.append(btnPick, btnClear);
       card.append(info, actions);
-      field.appendChild(card);
+      wrap.append(card, listEl, csvPreviewBox);
+      field.appendChild(wrap);
       fieldInputEls.set(key, btnPick);
 
-      valueReaders.set(key, () => activeFileHandles.get(key) ?? null);
+      valueReaders.set(key, () => {
+        const items = activeFileHandles.get(key) ?? [];
+        return isMultiple ? items : (items[0] ?? null);
+      });
       valueResetters.set(key, clearPicked);
     } else if (xui === "markdown-editor") {
       const schemaDefault = prop.default !== undefined ? String(prop.default) : "";
@@ -735,7 +857,10 @@ export function renderDeclarativeForm(
 
   const cleanup = async () => {
     disarmReset();
-    const handles = [...activeFileHandles.values()].map((f) => f.file_handle);
+    const handles: string[] = [];
+    for (const list of activeFileHandles.values()) {
+      for (const f of list) handles.push(f.file_handle);
+    }
     activeFileHandles.clear();
     await Promise.all(handles.map((h) => fileHost.release(h)));
   };

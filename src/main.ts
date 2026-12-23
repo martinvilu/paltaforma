@@ -19,11 +19,15 @@ import { createMessageHistory, renderHistoryList } from "./history";
 import { createSafeSvgPreviewHost, type PreviewPage, type PreviewZoom } from "./print-preview";
 import { bindCommandPalette, type PaletteCommand } from "./command-palette";
 import { mountSandboxedIframe } from "./sandbox-iframe";
+import { evaluatePasswordStrength } from "./password-strength";
+import type { CsvPreviewData } from "./controls/inputs";
 
 interface ProfileRecord {
   profile_id: string;
   label: string;
   created_at: string;
+  color?: string | null;
+  last_backup_at?: string | null;
 }
 
 interface AuthProfileConfig {
@@ -49,6 +53,84 @@ interface GlobalSettings {
   font_scale: number;
   favorite_modules: string[];
   recent_sessions: RecentSession[];
+  minimize_to_tray: boolean;
+  backup_reminder_days: number;
+  auto_backup_dir?: string | null;
+  auto_backup_interval_days: number;
+  offline_mode: boolean;
+  prewarm_worker: boolean;
+  bootstrap_mirror_url?: string | null;
+}
+
+interface ProfileStorageStats {
+  db_bytes: number;
+  files_bytes: number;
+  net_cache_bytes: number;
+  backups_bytes: number;
+  assets_bytes: number;
+  total_bytes: number;
+}
+
+interface BackupInspection {
+  encrypted: boolean;
+  unlocked: boolean;
+  integrity_ok: boolean;
+  module_id?: string | null;
+  profile_id?: string | null;
+  module_version?: string | null;
+  host_version?: string | null;
+  created_at?: string | null;
+  schema_versions: Record<string, number>;
+  db_files: string[];
+  file_count: number;
+  total_bytes: number;
+  matches_module: boolean;
+}
+
+interface DbBackupEntry {
+  file_name: string;
+  db_alias: string;
+  size_bytes: number;
+  modified_at: string;
+}
+
+interface PersistentFolderRecord {
+  folder_id: string;
+  root_path: string;
+  display_name: string;
+  read_only: boolean;
+  granted_at: string;
+}
+
+interface PrivateFileInfo {
+  key: string;
+  size_bytes: number;
+  modified_at: string;
+}
+
+interface SidecarRegistryEntry {
+  name: string;
+  executable: string;
+  args: string[];
+  sha256: string;
+  trust_level: "sandboxed" | "trusted_signed";
+  description: string;
+}
+
+interface RegistryIndex {
+  schema_version: number;
+  published_at: string;
+  modules: Array<{
+    module_id: string;
+    name: string;
+    summary: string;
+    version: string;
+    category?: string;
+    min_host_version: string;
+    download_url: string;
+    sha256: string;
+    size_bytes: number;
+  }>;
 }
 
 interface InstalledModule {
@@ -177,14 +259,18 @@ const elCategoryChips = document.getElementById("category-chips") as HTMLElement
 const elSearch = document.getElementById("launcher-search") as HTMLInputElement;
 const elBrandIcon = document.getElementById("brand-icon") as HTMLImageElement;
 const elActiveTitle = document.getElementById("active-app-title") as HTMLElement;
+const elProfileColorDot = document.getElementById("profile-color-dot") as HTMLElement;
 const elProfileSelect = document.getElementById("profile-select") as HTMLSelectElement;
 const elBtnProfiles = document.getElementById("btn-profiles") as HTMLButtonElement;
 const elPrivacyBadge = document.getElementById("privacy-badge") as HTMLElement;
 const elSafeModeBadge = document.getElementById("safe-mode-badge") as HTMLElement;
 const elBtnHome = document.getElementById("btn-home") as HTMLButtonElement;
+const elBtnOfflineToggle = document.getElementById("btn-offline-toggle") as HTMLButtonElement;
+const elBtnDevConsole = document.getElementById("btn-dev-console") as HTMLButtonElement;
 const elBtnPalette = document.getElementById("btn-palette") as HTMLButtonElement;
 const elBtnHostPrefs = document.getElementById("btn-host-prefs") as HTMLButtonElement;
 const elBtnHistory = document.getElementById("btn-history") as HTMLButtonElement;
+const elBtnRegistry = document.getElementById("btn-registry") as HTMLButtonElement;
 const elBtnInstallZip = document.getElementById("btn-install-zip") as HTMLButtonElement;
 const elBtnTemplates = document.getElementById("btn-templates") as HTMLButtonElement;
 const elBtnPrintSettings = document.getElementById("btn-print-settings") as HTMLButtonElement;
@@ -192,6 +278,11 @@ const elBtnMyData = document.getElementById("btn-my-data") as HTMLButtonElement;
 const elBtnSettings = document.getElementById("btn-app-settings") as HTMLButtonElement;
 const elTaintBanner = document.getElementById("taint-banner") as HTMLElement;
 const elTaintText = document.getElementById("taint-text") as HTMLElement;
+const elBackupReminderBanner = document.getElementById("backup-reminder-banner") as HTMLElement;
+const elBackupReminderText = document.getElementById("backup-reminder-text") as HTMLElement;
+const elDropOverlay = document.getElementById("drop-overlay") as HTMLElement;
+const elDropOverlayTitle = document.getElementById("drop-overlay-title") as HTMLElement;
+const elDropOverlayHint = document.getElementById("drop-overlay-hint") as HTMLElement;
 const elAppTabs = document.getElementById("app-tabs") as HTMLElement;
 const elAppContent = document.getElementById("app-content") as HTMLElement;
 const elProgressFooter = document.getElementById("progress-bar") as HTMLElement;
@@ -212,6 +303,11 @@ const dlgHistory = document.getElementById("history-dialog") as HTMLDialogElemen
 const dlgHostPrefs = document.getElementById("host-prefs-dialog") as HTMLDialogElement;
 const dlgPalette = document.getElementById("command-palette-dialog") as HTMLDialogElement;
 const dlgTemplates = document.getElementById("templates-dialog") as HTMLDialogElement;
+const dlgDeepLinkConfirm = document.getElementById("deeplink-confirm-dialog") as HTMLDialogElement;
+const dlgNetApprove = document.getElementById("net-approve-dialog") as HTMLDialogElement;
+const dlgDevConsole = document.getElementById("dev-console-dialog") as HTMLDialogElement;
+const dlgRegistry = document.getElementById("registry-dialog") as HTMLDialogElement;
+const elDevConsoleOutput = document.getElementById("dev-console-output") as HTMLElement;
 const elPaletteInput = document.getElementById("palette-input") as HTMLInputElement;
 const elPaletteList = document.getElementById("palette-list") as HTMLElement;
 const elHistoryContainer = document.getElementById("history-container") as HTMLElement;
@@ -237,9 +333,22 @@ let hostSettings: GlobalSettings = {
   font_scale: 100,
   favorite_modules: [],
   recent_sessions: [],
+  minimize_to_tray: false,
+  backup_reminder_days: 14,
+  auto_backup_dir: null,
+  auto_backup_interval_days: 7,
+  offline_mode: false,
+  prewarm_worker: false,
+  bootstrap_mirror_url: null,
 };
 let selectedCategory = "ALL";
 const moduleIconUrls = new Map<string, string>();
+const lastTabByInstance = new Map<string, string>();
+const devDirByModule = new Map<string, string>();
+const devConsoleLines: string[] = [];
+let lastAuditSnapshot: NetAuditEntry[] = [];
+let pendingBackupInspectPath: string | null = null;
+let reminderDismissedFor = new Set<string>();
 let activeModuleId: string | null = null;
 
 function applyHostAppearance(s: GlobalSettings) {
@@ -252,6 +361,55 @@ function applyHostAppearance(s: GlobalSettings) {
   root.setAttribute("data-density", s.density === "compact" ? "compact" : "comfortable");
   const scale = Math.min(125, Math.max(90, Number(s.font_scale) || 100));
   root.style.fontSize = `${scale}%`;
+  updateOfflineToggleUi(Boolean(s.offline_mode));
+  proxy.updateConfig({
+    idleSuspendMs: Math.max(1, s.idle_suspend_minutes || 15) * 60 * 1000,
+    maxWarmWorkers: Math.max(1, s.max_warm_workers || 3),
+  });
+}
+
+function updateOfflineToggleUi(offline: boolean) {
+  elBtnOfflineToggle.setAttribute("aria-pressed", offline ? "true" : "false");
+  elBtnOfflineToggle.textContent = offline ? "Sin conexión" : "En línea";
+  elBtnOfflineToggle.classList.toggle("btn-offline-active", offline);
+}
+
+function appendPythonConsoleLine(moduleId: string, stream: "stdout" | "stderr", text: string) {
+  const ts = new Date().toLocaleTimeString("es-AR", { hour12: false });
+  const line = `[${ts}] [${moduleId}] [${stream}] ${text}`;
+  devConsoleLines.push(line);
+  if (devConsoleLines.length > 500) devConsoleLines.shift();
+  elDevConsoleOutput.textContent = devConsoleLines.join("\n");
+  elDevConsoleOutput.scrollTop = elDevConsoleOutput.scrollHeight;
+}
+
+function buildDiagnosticReport(): string {
+  const recent = messageHistory
+    .list()
+    .slice(0, 15)
+    .map((m) => `[${m.timestamp}] (${m.level}) ${m.source}: ${m.message}`);
+  const instances = proxy
+    .getDetailedInstances()
+    .map((i) => `${i.moduleId} (${i.profileId})${i.safeMode ? " [seguro]" : ""}`);
+  return [
+    "=== Informe de diagnóstico de paltaforma ===",
+    `Fecha: ${new Date().toISOString()}`,
+    `Agente: ${navigator.userAgent}`,
+    `Modo sin conexión: ${hostSettings.offline_mode ? "Sí" : "No"}`,
+    `App activa: ${activeModuleId ?? "(lanzador)"} · Perfil: ${activeProfileId}`,
+    `Instancias en RAM: ${instances.join(", ") || "ninguna"}`,
+    "Últimos mensajes:",
+    ...(recent.length > 0 ? recent : ["(sin mensajes)"]),
+  ].join("\n");
+}
+
+async function copyDiagnosticReport() {
+  try {
+    await navigator.clipboard.writeText(buildDiagnosticReport());
+    showToast("success", "Informe de diagnóstico sanitizado copiado al portapapeles.");
+  } catch {
+    showToast("warning", "No se pudo copiar al portapapeles.");
+  }
 }
 
 async function ensureModuleIconsLoaded(mods: InstalledModule[]) {
@@ -306,15 +464,35 @@ function hideProgress() {
   elProgressLabel.textContent = "";
 }
 
-function showToast(level: string, message: string, source?: string) {
+function showToast(
+  level: string,
+  message: string,
+  source?: string,
+  action?: { label: string; onClick: () => void }
+) {
   messageHistory.add(level, message, source ?? activeSourceLabel());
   updateHistoryUi();
 
   const div = document.createElement("div");
   div.className = `toast toast-${level}`;
-  div.textContent = message;
+  if (action) {
+    div.classList.add("toast-row");
+    const span = document.createElement("span");
+    span.textContent = message;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-sm";
+    btn.textContent = action.label;
+    btn.addEventListener("click", () => {
+      action.onClick();
+      div.remove();
+    });
+    div.append(span, btn);
+  } else {
+    div.textContent = message;
+  }
   elToastContainer.appendChild(div);
-  setTimeout(() => div.remove(), 4500);
+  setTimeout(() => div.remove(), action ? 7500 : 4500);
 }
 
 const proxy = createWorkerProxyManager({
@@ -372,6 +550,33 @@ const proxy = createWorkerProxyManager({
     updateHistoryUi();
     if (!activeModuleId) renderLauncher();
   },
+  onApproveUserHost: async (moduleId, host) => {
+    const modName = activeSourceLabel(moduleId);
+    const txt = document.getElementById("net-approve-text") as HTMLElement;
+    txt.textContent = `La aplicación «${modName}» quiere conectarse al dominio «${host}» (allow_user_urls). ¿Querés aprobar este dominio?`;
+    dlgNetApprove.returnValue = "";
+    dlgNetApprove.showModal();
+    const approved = await new Promise<boolean>((resolve) => {
+      dlgNetApprove.addEventListener(
+        "close",
+        () => resolve(dlgNetApprove.returnValue === "approve"),
+        { once: true }
+      );
+    });
+    if (!approved) return false;
+    try {
+      await invoke("approve_net_host", { moduleId, host });
+      await refreshModules();
+      showToast("success", `Dominio '${host}' aprobado para ${modName}.`);
+      return true;
+    } catch (e: any) {
+      showToast("error", e?.message ?? String(e));
+      return false;
+    }
+  },
+  onPythonConsole: (moduleId, _profileId, stream, text) => {
+    appendPythonConsoleLine(moduleId, stream, text);
+  },
 });
 
 async function refreshModules() {
@@ -392,6 +597,7 @@ function renderProfileSelector() {
   if (!mod || mod.supports_profiles === false) {
     elProfileSelect.hidden = true;
     elBtnProfiles.hidden = true;
+    elProfileColorDot.hidden = true;
     return;
   }
   const profs = Object.values(mod.profiles ?? { default: { profile_id: "default", label: "Principal", created_at: "" } });
@@ -403,8 +609,38 @@ function renderProfileSelector() {
     opt.selected = p.profile_id === activeProfileId;
     elProfileSelect.appendChild(opt);
   }
+  const curProf = mod.profiles?.[activeProfileId];
+  if (curProf?.color) {
+    elProfileColorDot.style.backgroundColor = curProf.color;
+    elProfileColorDot.hidden = false;
+  } else {
+    elProfileColorDot.hidden = true;
+  }
   elProfileSelect.hidden = false;
   elBtnProfiles.hidden = false;
+}
+
+function checkBackupReminder(mod: InstalledModule, profileId: string) {
+  const days = Number(hostSettings.backup_reminder_days ?? 14);
+  const key = `${mod.module_id}::${profileId}`;
+  if (days <= 0 || reminderDismissedFor.has(key)) {
+    elBackupReminderBanner.hidden = true;
+    return;
+  }
+  const prof = mod.profiles?.[profileId];
+  const lastStr = prof?.last_backup_at;
+  if (!lastStr) {
+    elBackupReminderText.textContent = `Todavía no guardaste una copia de seguridad de «${mod.name}» (${prof?.label ?? profileId}).`;
+    elBackupReminderBanner.hidden = false;
+    return;
+  }
+  const diffDays = (Date.now() - new Date(lastStr).getTime()) / (1000 * 60 * 60 * 24);
+  if (Number.isFinite(diffDays) && diffDays >= days) {
+    elBackupReminderText.textContent = `Pasaron ${Math.floor(diffDays)} días desde el último respaldo de «${mod.name}» (${prof?.label ?? profileId}).`;
+    elBackupReminderBanner.hidden = false;
+  } else {
+    elBackupReminderBanner.hidden = true;
+  }
 }
 
 function renderRecentSessions() {
@@ -644,6 +880,7 @@ async function openApp(
     elAppView.hidden = false;
     elBtnMyData.hidden = false;
     elBtnSettings.hidden = false;
+    elBtnDevConsole.hidden = false;
     elBtnPrintSettings.hidden = !mod.granted_scopes.typst?.enabled;
     elBtnTemplates.hidden = !mod.granted_scopes.typst?.enabled;
     elRecoveryBanner.hidden = true;
@@ -652,13 +889,28 @@ async function openApp(
     elBrandIcon.src = moduleIconUrls.get(moduleId) ?? "/icon.png";
     elActiveTitle.textContent = mod.name;
     renderProfileSelector();
+    checkBackupReminder(mod, profileId);
 
-    const netHosts = mod.granted_scopes.net?.allowed_hosts.length ?? 0;
-    const localHosts = mod.granted_scopes.net?.allowed_local_hosts?.length ?? 0;
-    elPrivacyBadge.textContent =
-      netHosts > 0 || localHosts > 0
-        ? `Red: ${netHosts} HTTPS${localHosts > 0 ? ` · ${localHosts} LAN` : ""}`
-        : "Solo local";
+    // QoL #77: Differentiated privacy badge (Solo local / Red LAN / Internet HTTPS) with detailed tooltip
+    const netHosts = mod.granted_scopes.net?.allowed_hosts ?? [];
+    const localHosts = mod.granted_scopes.net?.allowed_local_hosts ?? [];
+    const approvedHosts = mod.granted_scopes.net?.approved_user_hosts ?? [];
+    elPrivacyBadge.classList.remove("badge-lan", "badge-net");
+    if (netHosts.length > 0 || approvedHosts.length > 0 || mod.granted_scopes.net?.allow_user_urls) {
+      elPrivacyBadge.textContent =
+        localHosts.length > 0
+          ? `Internet HTTPS (${netHosts.length + approvedHosts.length}) + LAN (${localHosts.length})`
+          : `Internet HTTPS (${netHosts.length + approvedHosts.length})`;
+      elPrivacyBadge.classList.add("badge-net");
+      elPrivacyBadge.title = `HTTPS: ${[...netHosts, ...approvedHosts].join(", ") || "bajo demanda"}${localHosts.length > 0 ? ` · LAN: ${localHosts.join(", ")}` : ""}`;
+    } else if (localHosts.length > 0) {
+      elPrivacyBadge.textContent = `Red LAN (${localHosts.length})`;
+      elPrivacyBadge.classList.add("badge-lan");
+      elPrivacyBadge.title = `Hosts locales/LAN autorizados: ${localHosts.join(", ")}`;
+    } else {
+      elPrivacyBadge.textContent = "Solo local";
+      elPrivacyBadge.title = "Esta aplicación no tiene permisos de salida a la red.";
+    }
     elPrivacyBadge.hidden = false;
 
     if (currentViewCleanup) {
@@ -683,7 +935,12 @@ async function openApp(
       activeSchema = await proxy.getUiSchema(moduleId, profileId);
       renderAppTabs();
       if (activeSchema.views.length > 0) {
-        await renderView(activeSchema.views[0]);
+        // QoL #84: Restore last active tab when returning or resuming a suspended Worker
+        const savedTabId = lastTabByInstance.get(`${moduleId}::${profileId}`);
+        const savedIdx = savedTabId
+          ? activeSchema.views.findIndex((v) => String(v.id) === savedTabId)
+          : -1;
+        await selectTabByIndex(savedIdx >= 0 ? savedIdx : 0);
       }
     }
   } catch (err: any) {
@@ -736,6 +993,7 @@ async function renderView(view: any, tablePage: number = 1) {
   if (!activeModuleId) return;
   const modId = activeModuleId;
   currentViewId = String(view.id ?? "");
+  lastTabByInstance.set(`${modId}::${activeProfileId}`, currentViewId);
 
   if (Array.isArray(view.header_actions) && view.header_actions.length > 0) {
     const bar = docActionBar(modId, view.header_actions);
@@ -751,12 +1009,12 @@ async function renderView(view: any, tablePage: number = 1) {
       view.input_schema,
       view.submit_label ?? "Guardar",
       {
-        pickOpen: async (extensions) => {
+        pickOpen: async (extensions, multiple) => {
           const resp = await proxy.invokeHostCapability(
             modId,
             "native.files",
             "pick_open",
-            { extensions, multiple: false },
+            { extensions, multiple: Boolean(multiple) },
             activeProfileId
           );
           if (!resp.ok) {
@@ -764,7 +1022,8 @@ async function renderView(view: any, tablePage: number = 1) {
             return null;
           }
           const data = resp.data as { cancelled: boolean; files: PickedFilePayload[] };
-          return data.cancelled || data.files.length === 0 ? null : data.files[0];
+          if (data.cancelled || data.files.length === 0) return null;
+          return multiple ? data.files : data.files[0];
         },
         release: async (fileHandle) => {
           await proxy.invokeHostCapability(
@@ -774,6 +1033,16 @@ async function renderView(view: any, tablePage: number = 1) {
             { file_handle: fileHandle },
             activeProfileId
           );
+        },
+        previewCsv: async (fileHandle) => {
+          const resp = await proxy.invokeHostCapability(
+            modId,
+            "native.files",
+            "preview_csv",
+            { file_handle: fileHandle },
+            activeProfileId
+          );
+          return resp.ok ? (resp.data as CsvPreviewData) : null;
         },
       },
       async (payload) => {
@@ -1090,13 +1359,41 @@ function renderProfilesModal() {
     li.className = "profile-row";
 
     const info = document.createElement("span");
-    info.textContent =
+    info.className = "inline-actions";
+    const dot = document.createElement("span");
+    dot.className = "profile-dot";
+    dot.style.backgroundColor = p.color || "#2d6a4f";
+    const lblText = document.createElement("span");
+    lblText.textContent =
       p.profile_id === activeProfileId
         ? `${p.label} (${p.profile_id}) — Activo`
         : `${p.label} (${p.profile_id})`;
+    info.append(dot, lblText);
 
     const actions = document.createElement("div");
     actions.className = "inline-actions";
+
+    // QoL #43: Profile color picker
+    const colorInput = document.createElement("input");
+    colorInput.type = "color";
+    colorInput.value = p.color || "#2d6a4f";
+    colorInput.title = "Color distintivo del perfil";
+    colorInput.setAttribute("aria-label", `Color del perfil ${p.label}`);
+    colorInput.addEventListener("change", async () => {
+      try {
+        await invoke("update_app_profile_color", {
+          moduleId: mod.module_id,
+          profileId: p.profile_id,
+          color: colorInput.value,
+        });
+        await refreshModules();
+        renderProfilesModal();
+        showToast("success", `Color actualizado para '${p.label}'.`);
+      } catch (e: any) {
+        showToast("error", e?.message ?? String(e));
+      }
+    });
+    actions.appendChild(colorInput);
 
     if (p.profile_id !== activeProfileId) {
       const btnSwitch = document.createElement("button");
@@ -1182,13 +1479,16 @@ elBtnHome.addEventListener("click", async () => {
   elLauncherView.hidden = false;
   elBtnMyData.hidden = true;
   elBtnSettings.hidden = true;
+  elBtnDevConsole.hidden = true;
   elBtnPrintSettings.hidden = true;
   elBtnTemplates.hidden = true;
   elProfileSelect.hidden = true;
+  elProfileColorDot.hidden = true;
   elBtnProfiles.hidden = true;
   elPrivacyBadge.hidden = true;
   elSafeModeBadge.hidden = true;
   elTaintBanner.hidden = true;
+  elBackupReminderBanner.hidden = true;
   elRecoveryBanner.hidden = true;
   elBrandIcon.src = "/icon.png";
   elActiveTitle.textContent = "paltaforma";
@@ -1448,86 +1748,559 @@ document.getElementById("btn-history-clear")?.addEventListener("click", () => {
   updateHistoryUi();
 });
 
+function openInstallConsentModal(zipPath: string, insp: InstallInspection) {
+  const sumEl = document.getElementById("install-summary") as HTMLElement;
+  sumEl.replaceChildren();
+  const p = document.createElement("p");
+  p.textContent = `${insp.name} (${insp.module_id}) v${insp.version} — ${insp.summary}`;
+  sumEl.appendChild(p);
+
+  const listEl = document.getElementById("install-permissions") as HTMLElement;
+  listEl.replaceChildren();
+  for (const perm of insp.permissions_summary) {
+    const li = document.createElement("li");
+    li.textContent = perm;
+    listEl.appendChild(li);
+  }
+
+  dlgInstall.returnValue = "";
+  dlgInstall.showModal();
+  dlgInstall.addEventListener(
+    "close",
+    async () => {
+      const choice = dlgInstall.returnValue;
+      dlgInstall.returnValue = "";
+      if (choice === "confirm") {
+        try {
+          await invoke("confirm_install_zip", { zipPath });
+          showToast("success", `${insp.name} instalada.`);
+          hostSettings = await invoke<GlobalSettings>("get_global_settings");
+          applyHostAppearance(hostSettings);
+          await refreshModules();
+        } catch (e: any) {
+          showToast("error", e?.message ?? String(e));
+        }
+      }
+    },
+    { once: true }
+  );
+}
+
 elBtnInstallZip.addEventListener("click", async () => {
   try {
     const result = await invoke<[string, InstallInspection] | null>("pick_and_inspect_zip");
     if (!result) return;
     const [zipPath, insp] = result;
-
-    const sumEl = document.getElementById("install-summary") as HTMLElement;
-    sumEl.replaceChildren();
-    const p = document.createElement("p");
-    p.textContent = `${insp.name} (${insp.module_id}) v${insp.version} — ${insp.summary}`;
-    sumEl.appendChild(p);
-
-    const listEl = document.getElementById("install-permissions") as HTMLElement;
-    listEl.replaceChildren();
-    for (const perm of insp.permissions_summary) {
-      const li = document.createElement("li");
-      li.textContent = perm;
-      listEl.appendChild(li);
-    }
-
-    dlgInstall.returnValue = "";
-    dlgInstall.showModal();
-    dlgInstall.addEventListener(
-      "close",
-      async () => {
-        const choice = dlgInstall.returnValue;
-        dlgInstall.returnValue = "";
-        if (choice === "confirm") {
-          try {
-            await invoke("confirm_install_zip", { zipPath });
-            showToast("success", `${insp.name} instalada.`);
-            hostSettings = await invoke<GlobalSettings>("get_global_settings");
-  applyHostAppearance(hostSettings);
-  await refreshModules();
-          } catch (e: any) {
-            showToast("error", e?.message ?? String(e));
-          }
-        }
-      },
-      { once: true }
-    );
+    openInstallConsentModal(zipPath, insp);
   } catch (e: any) {
     showToast("error", e?.message ?? String(e));
   }
 });
 
-elBtnMyData.addEventListener("click", () => {
+// ===== QoL Category 5 + #63: Enhanced "Mis datos" Modal =====
+function syncBackupStrengthMeter() {
+  const passEl = document.getElementById("backup-passphrase") as HTMLInputElement;
+  const meterEl = document.getElementById("backup-strength-row") as HTMLElement;
+  const confirmWrap = document.getElementById("backup-confirm-wrap") as HTMLElement;
+  const st = evaluatePasswordStrength(passEl.value);
+  meterEl.dataset.level = st.level;
+  meterEl.textContent = `${st.label} — ${st.hint}`;
+  confirmWrap.hidden = !passEl.value;
+}
+
+document.getElementById("backup-passphrase")?.addEventListener("input", syncBackupStrengthMeter);
+
+async function refreshDataModal() {
+  if (!activeModuleId) return;
+  const modId = activeModuleId;
+  const pid = activeProfileId;
+
+  const [stats, dbBackups, privFiles] = await Promise.all([
+    invoke<ProfileStorageStats>("get_profile_storage_stats", { moduleId: modId, profileId: pid }),
+    invoke<DbBackupEntry[]>("list_profile_db_backups", { moduleId: modId, profileId: pid }),
+    invoke<PrivateFileInfo[]>("list_private_files", { moduleId: modId, profileId: pid }),
+  ]);
+
+  // #41 Storage breakdown cards
+  const statsBox = document.getElementById("storage-stats-box") as HTMLElement;
+  statsBox.replaceChildren();
+  for (const [lbl, val] of [
+    ["SQLite (db/)", stats.db_bytes],
+    ["Privados (files/)", stats.files_bytes],
+    ["Caché red", stats.net_cache_bytes],
+    ["Respaldos .db", stats.backups_bytes],
+    ["Total perfil", stats.total_bytes],
+  ] as const) {
+    const card = document.createElement("div");
+    card.className = "storage-stat-card";
+    const s = document.createElement("span");
+    s.className = "muted";
+    s.textContent = lbl;
+    const v = document.createElement("strong");
+    v.textContent = formatBytes(val);
+    card.append(s, v);
+    statsBox.appendChild(card);
+  }
+
+  // #48 Auto-backup dir label
+  const autoLbl = document.getElementById("auto-backup-dir-label") as HTMLElement;
+  autoLbl.textContent = hostSettings.auto_backup_dir
+    ? `Carpeta configurada: ${hostSettings.auto_backup_dir} (rotación de últimos 4 respaldos)`
+    : "Sin carpeta automática configurada.";
+
+  // #49 Pre-migration DB backups
+  const dbList = document.getElementById("db-backups-list") as HTMLElement;
+  dbList.replaceChildren();
+  if (dbBackups.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "Todavía no hay respaldos automáticos pre-migración en este perfil.";
+    dbList.appendChild(li);
+  } else {
+    for (const b of dbBackups) {
+      const li = document.createElement("li");
+      li.className = "profile-row";
+      const txt = document.createElement("span");
+      txt.textContent = `${b.file_name} · ${formatBytes(b.size_bytes)}`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      btn.textContent = "Restaurar";
+      btn.addEventListener("click", async () => {
+        if (!window.confirm(`¿Restaurar '${b.file_name}' sobre la base '${b.db_alias}'?`)) return;
+        try {
+          await proxy.closeModule(modId, pid);
+          await invoke("restore_profile_db_backup", {
+            moduleId: modId,
+            profileId: pid,
+            fileName: b.file_name,
+          });
+          showToast("success", `Base '${b.db_alias}' restaurada desde ${b.file_name}.`);
+          await openApp(modId, pid, false);
+          await refreshDataModal();
+        } catch (e: any) {
+          showToast("error", e?.message ?? String(e));
+        }
+      });
+      li.append(txt, btn);
+      dbList.appendChild(li);
+    }
+  }
+
+  // #63 Private files explorer
+  const pfList = document.getElementById("private-files-list") as HTMLElement;
+  pfList.replaceChildren();
+  if (privFiles.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "No hay archivos privados guardados en profiles/<id>/files/.";
+    pfList.appendChild(li);
+  } else {
+    for (const pf of privFiles) {
+      const li = document.createElement("li");
+      li.className = "profile-row";
+      const txt = document.createElement("span");
+      txt.textContent = `${pf.key} · ${formatBytes(pf.size_bytes)}`;
+      const acts = document.createElement("div");
+      acts.className = "inline-actions";
+      const btnExp = document.createElement("button");
+      btnExp.type = "button";
+      btnExp.className = "btn btn-sm";
+      btnExp.textContent = "Guardar copia";
+      btnExp.addEventListener("click", async () => {
+        try {
+          await invoke("export_private_file_dialog", {
+            moduleId: modId,
+            profileId: pid,
+            key: pf.key,
+          });
+        } catch (e: any) {
+          showToast("error", e?.message ?? String(e));
+        }
+      });
+      const btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "btn btn-sm btn-danger";
+      btnDel.textContent = "Borrar";
+      btnDel.addEventListener("click", async () => {
+        if (!window.confirm(`¿Borrar el archivo privado '${pf.key}'?`)) return;
+        await invoke("delete_private_file", { moduleId: modId, profileId: pid, key: pf.key });
+        showToast("info", `Archivo privado '${pf.key}' eliminado.`);
+        await refreshDataModal();
+      });
+      acts.append(btnExp, btnDel);
+      li.append(txt, acts);
+      pfList.appendChild(li);
+    }
+  }
+}
+
+elBtnMyData.addEventListener("click", async () => {
   (document.getElementById("backup-passphrase") as HTMLInputElement).value = "";
+  (document.getElementById("backup-passphrase-confirm") as HTMLInputElement).value = "";
+  syncBackupStrengthMeter();
+  const inspBox = document.getElementById("backup-inspect-box") as HTMLElement;
+  inspBox.hidden = true;
+  pendingBackupInspectPath = null;
+  await refreshDataModal();
   dlgData.showModal();
 });
 
-elBtnSettings.addEventListener("click", async () => {
+document.getElementById("btn-reminder-backup-now")?.addEventListener("click", () => {
+  elBtnMyData.click();
+});
+document.getElementById("btn-reminder-dismiss")?.addEventListener("click", () => {
+  if (activeModuleId) reminderDismissedFor.add(`${activeModuleId}::${activeProfileId}`);
+  elBackupReminderBanner.hidden = true;
+});
+
+document.getElementById("btn-clear-net-cache")?.addEventListener("click", async () => {
   if (!activeModuleId) return;
-  const mod = getActiveModuleRecord();
-  const container = document.getElementById("settings-permissions") as HTMLElement;
-  container.replaceChildren();
-  for (const cap of [
-    "native.net",
-    "native.files",
-    "native.folders",
-    "native.typst",
-    "native.sqlite",
-    "native.sidecar",
-  ]) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "btn";
-    btn.textContent = `Revocar ${cap}`;
-    btn.addEventListener("click", async () => {
-      if (!activeModuleId) return;
-      await invoke("revoke_module_permissions", { moduleId: activeModuleId, capability: cap });
-      showToast("info", `Permiso ${cap} revocado.`);
-      hostSettings = await invoke<GlobalSettings>("get_global_settings");
-  applyHostAppearance(hostSettings);
-  await refreshModules();
+  const freed = await invoke<number>("clear_profile_cache", {
+    moduleId: activeModuleId,
+    profileId: activeProfileId,
+  });
+  showToast("success", `Caché de red liberada (${formatBytes(freed)}).`);
+  await refreshDataModal();
+});
+
+document.getElementById("btn-optimize-db")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const res = await invoke<{ freed_bytes: number; databases: string[] }>("optimize_profile_db", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
     });
-    container.appendChild(btn);
+    showToast(
+      "success",
+      `Bases optimizadas (${res.databases.join(", ") || "ninguna"}). Espacio liberado: ${formatBytes(res.freed_bytes)}.`
+    );
+    await refreshDataModal();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+document.getElementById("btn-pick-autobackup-dir")?.addEventListener("click", async () => {
+  const dir = await invoke<string | null>("pick_auto_backup_dir");
+  if (!dir) return;
+  hostSettings = await invoke<GlobalSettings>("get_global_settings");
+  showToast("success", `Carpeta de respaldos automáticos guardada: ${dir}`);
+  await refreshDataModal();
+});
+
+document.getElementById("btn-run-autobackup-now")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    await invoke("run_auto_backup_now", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    });
+    await refreshModules();
+    elBackupReminderBanner.hidden = true;
+    showToast("success", "Respaldo automático rotativo completado.");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+function renderBackupInspectionBox(path: string, insp: BackupInspection) {
+  pendingBackupInspectPath = path;
+  const box = document.getElementById("backup-inspect-box") as HTMLElement;
+  box.replaceChildren();
+  box.hidden = false;
+
+  const title = document.createElement("strong");
+  title.textContent = insp.encrypted ? "Respaldo cifrado (.appbackup)" : "Respaldo ZIP (.appbackup)";
+  box.appendChild(title);
+
+  if (insp.encrypted && !insp.unlocked) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent =
+      "Este respaldo está cifrado. Ingresá la contraseña arriba y hacé clic en «Desbloquear e inspeccionar».";
+    const btnUnlock = document.createElement("button");
+    btnUnlock.type = "button";
+    btnUnlock.className = "btn btn-sm btn-primary";
+    btnUnlock.textContent = "Desbloquear e inspeccionar";
+    btnUnlock.addEventListener("click", async () => {
+      if (!activeModuleId || !pendingBackupInspectPath) return;
+      const pass = (document.getElementById("backup-passphrase") as HTMLInputElement).value || null;
+      try {
+        const nextInsp = await invoke<BackupInspection>("inspect_backup_path", {
+          moduleId: activeModuleId,
+          backupPath: pendingBackupInspectPath,
+          passphrase: pass,
+        });
+        renderBackupInspectionBox(pendingBackupInspectPath, nextInsp);
+      } catch (e: any) {
+        showToast("error", e?.message ?? String(e));
+      }
+    });
+    box.append(p, btnUnlock);
+    return;
   }
 
-  // Keychain auth_profiles section
+  const lines = [
+    `App: ${insp.module_id ?? "?"} v${insp.module_version ?? "?"} · Perfil original: ${insp.profile_id ?? "?"}`,
+    `Fecha: ${insp.created_at ?? "?"} · Tamaño: ${formatBytes(insp.total_bytes)}`,
+    `Bases SQLite: ${insp.db_files.join(", ") || "ninguna"} · Archivos totales: ${insp.file_count}`,
+    `Integridad SHA-256: ${insp.integrity_ok ? "Verificada ✓" : "DAÑADO ⚠"} · Compatible: ${insp.matches_module ? "Sí ✓" : "No corresponde a esta app ⚠"}`,
+  ];
+  for (const l of lines) {
+    const p = document.createElement("div");
+    p.textContent = l;
+    box.appendChild(p);
+  }
+
+  if (insp.integrity_ok && insp.matches_module) {
+    // #47 Option to restore into a new separate profile
+    const newProfLbl = document.createElement("label");
+    newProfLbl.className = "inline-option";
+    const chkNew = document.createElement("input");
+    chkNew.type = "checkbox";
+    newProfLbl.append(chkNew, document.createTextNode("Restaurar como perfil separado (sin pisar el actual)"));
+
+    const newNameIn = document.createElement("input");
+    newNameIn.type = "text";
+    newNameIn.placeholder = "Nombre del perfil nuevo (ej.: Respaldo dic)";
+    newNameIn.hidden = true;
+    chkNew.addEventListener("change", () => {
+      newNameIn.hidden = !chkNew.checked;
+    });
+
+    const btnConfirm = document.createElement("button");
+    btnConfirm.type = "button";
+    btnConfirm.className = "btn btn-sm btn-primary";
+    btnConfirm.textContent = "Confirmar restauración";
+    btnConfirm.addEventListener("click", async () => {
+      if (!activeModuleId || !pendingBackupInspectPath) return;
+      const modId = activeModuleId;
+      const pass = (document.getElementById("backup-passphrase") as HTMLInputElement).value || null;
+      const newLabel = chkNew.checked ? newNameIn.value.trim() || "Perfil restaurado" : null;
+      try {
+        const res = await invoke<{ profile_id: string }>("restore_backup_from_path", {
+          moduleId: modId,
+          profileId: activeProfileId,
+          backupPath: pendingBackupInspectPath,
+          passphrase: pass,
+          createNewProfileLabel: newLabel,
+        });
+        box.hidden = true;
+        pendingBackupInspectPath = null;
+        await refreshModules();
+        showToast("success", `Respaldo restaurado en el perfil '${res.profile_id}'.`);
+        dlgData.close();
+        await openApp(modId, res.profile_id, false);
+      } catch (e: any) {
+        showToast("error", e?.message ?? String(e));
+      }
+    });
+
+    box.append(newProfLbl, newNameIn, btnConfirm);
+  }
+}
+
+document.getElementById("btn-inspect-backup")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const pass = (document.getElementById("backup-passphrase") as HTMLInputElement).value || null;
+  try {
+    const res = await invoke<[string, BackupInspection] | null>("pick_and_inspect_backup", {
+      moduleId: activeModuleId,
+      passphrase: pass,
+    });
+    if (!res) return;
+    renderBackupInspectionBox(res[0], res[1]);
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// ===== QoL Categories 7 & 8: Enhanced Settings Modal =====
+function renderAuditEntries(filterText: string) {
+  const auditBox = document.getElementById("settings-net-audit") as HTMLElement;
+  auditBox.replaceChildren();
+  const q = filterText.trim().toLowerCase();
+  const filtered = lastAuditSnapshot.filter((item) => {
+    if (!q) return true;
+    const st = item.error_code ?? String(item.status ?? "");
+    return (
+      item.host.toLowerCase().includes(q) ||
+      item.profile_id.toLowerCase().includes(q) ||
+      item.method.toLowerCase().includes(q) ||
+      st.toLowerCase().includes(q) ||
+      (item.from_cache && "cache caché".includes(q))
+    );
+  });
+  if (filtered.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "Sin actividad de red que coincida con el filtro.";
+    auditBox.appendChild(empty);
+    return;
+  }
+  const ul = document.createElement("ul");
+  ul.className = "audit-list";
+  for (const item of filtered.slice(0, 60)) {
+    const li = document.createElement("li");
+    li.className = "audit-item";
+    const st = item.error_code
+      ? `ERROR ${item.error_code}`
+      : `HTTP ${item.status ?? "?"}${item.from_cache ? " (caché)" : ""}`;
+    li.textContent = `[${item.profile_id}] ${item.method} ${item.host} → ${st} (${item.bytes} B)`;
+    ul.appendChild(li);
+  }
+  auditBox.appendChild(ul);
+}
+
+document.getElementById("audit-filter-input")?.addEventListener("input", (e) => {
+  renderAuditEntries((e.target as HTMLInputElement).value);
+});
+
+document.getElementById("btn-copy-audit")?.addEventListener("click", async () => {
+  const lines = lastAuditSnapshot.map(
+    (i) =>
+      `${i.timestamp} [${i.profile_id}] ${i.method} ${i.host} -> ${i.error_code ?? i.status ?? "?"}${i.from_cache ? " (cache)" : ""} (${i.bytes} B)`
+  );
+  try {
+    await navigator.clipboard.writeText(lines.join("\n") || "(sin actividad de red)");
+    showToast("success", "Log de actividad de red copiado al portapapeles.");
+  } catch {
+    showToast("warning", "No se pudo copiar el log.");
+  }
+});
+
+document.getElementById("btn-run-net-diag")?.addEventListener("click", async () => {
+  const out = document.getElementById("settings-net-diag-out") as HTMLElement;
+  out.textContent = "Verificando...";
+  try {
+    const diag = await invoke<{
+      offline_mode: boolean;
+      https_proxy_configured: boolean;
+      dns_ok: boolean;
+      audit_entries: number;
+    }>("get_network_diagnostics");
+    out.textContent = `Offline: ${diag.offline_mode ? "Sí" : "No"} · DNS: ${diag.dns_ok ? "OK ✓" : "Inaccesible"} · HTTPS_PROXY: ${diag.https_proxy_configured ? "Activo" : "No configurado"}`;
+  } catch (e: any) {
+    out.textContent = e?.message ?? String(e);
+  }
+});
+
+async function openSettingsModal() {
+  if (!activeModuleId) return;
+  const modId = activeModuleId;
+  const mod = getActiveModuleRecord();
+
+  // #80 Active + revoked permissions with re-grant support
+  const declaredCaps = await invoke<string[]>("get_module_declared_capabilities", {
+    moduleId: modId,
+  }).catch(() => []);
+  const grantedMap: Record<string, boolean> = {
+    "native.net": Boolean(mod?.granted_scopes.net),
+    "native.files": Boolean(mod?.granted_scopes.files),
+    "native.folders": Boolean(mod?.granted_scopes.folders),
+    "native.typst": Boolean(mod?.granted_scopes.typst?.enabled),
+    "native.sqlite": Object.keys(mod?.granted_scopes.sqlite ?? {}).length > 0,
+    "native.sidecar": Boolean(mod?.granted_scopes.sidecar),
+  };
+
+  const container = document.getElementById("settings-permissions") as HTMLElement;
+  container.replaceChildren();
+  const capsToShow = declaredCaps.length > 0 ? declaredCaps : Object.keys(grantedMap);
+  for (const cap of capsToShow) {
+    const row = document.createElement("div");
+    row.className = "profile-row";
+    const isGranted = Boolean(grantedMap[cap]);
+    const lbl = document.createElement("span");
+    lbl.textContent = isGranted ? `${cap} — Otorgado ✓` : `${cap} — Revocado`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = isGranted ? "btn btn-sm" : "btn btn-sm btn-primary";
+    btn.textContent = isGranted ? "Revocar" : "Re-otorgar";
+    btn.addEventListener("click", async () => {
+      if (isGranted) {
+        await invoke("revoke_module_permissions", { moduleId: modId, capability: cap });
+        showToast("info", `Permiso ${cap} revocado.`);
+      } else {
+        if (!window.confirm(`¿Volver a otorgar el permiso '${cap}' declarado en el manifiesto?`)) {
+          return;
+        }
+        await invoke("restore_module_permission", { moduleId: modId, capability: cap });
+        showToast("success", `Permiso ${cap} re-otorgado.`);
+      }
+      await refreshModules();
+      await openSettingsModal();
+    });
+    row.append(lbl, btn);
+    container.appendChild(row);
+  }
+
+  // #62 Persistent folders manager
+  const foldersList = document.getElementById("settings-folders-list") as HTMLElement;
+  foldersList.replaceChildren();
+  const folders = await invoke<PersistentFolderRecord[]>("list_granted_folders", {
+    moduleId: modId,
+    profileId: activeProfileId,
+  });
+  if (folders.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "Sin carpetas persistentes autorizadas en este perfil.";
+    foldersList.appendChild(li);
+  } else {
+    for (const f of folders) {
+      const li = document.createElement("li");
+      li.className = "profile-row";
+      const txt = document.createElement("span");
+      txt.textContent = `${f.display_name} (${f.read_only ? "solo lectura" : "lectura y escritura"})`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm btn-danger";
+      btn.textContent = "Revocar acceso";
+      btn.addEventListener("click", async () => {
+        await invoke("revoke_granted_folder", {
+          moduleId: modId,
+          profileId: activeProfileId,
+          folderId: f.folder_id,
+        });
+        showToast("info", `Acceso revocado a la carpeta '${f.display_name}'.`);
+        await openSettingsModal();
+      });
+      li.append(txt, btn);
+      foldersList.appendChild(li);
+    }
+  }
+
+  // #76 Granular approved_user_hosts management
+  const hostsSec = document.getElementById("settings-hosts-section") as HTMLElement;
+  const hostsList = document.getElementById("settings-approved-hosts") as HTMLElement;
+  hostsList.replaceChildren();
+  const approvedHosts = mod?.granted_scopes.net?.approved_user_hosts ?? [];
+  if (approvedHosts.length > 0) {
+    hostsSec.hidden = false;
+    for (const host of approvedHosts) {
+      const li = document.createElement("li");
+      li.className = "profile-row";
+      const txt = document.createElement("span");
+      txt.textContent = host;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm btn-danger";
+      btn.textContent = "Revocar dominio";
+      btn.addEventListener("click", async () => {
+        await invoke("revoke_approved_net_host", { moduleId: modId, host });
+        showToast("info", `Dominio '${host}' revocado.`);
+        await refreshModules();
+        await openSettingsModal();
+      });
+      li.append(txt, btn);
+      hostsList.appendChild(li);
+    }
+  } else {
+    hostsSec.hidden = true;
+  }
+
+  // #73 Keychain auth_profiles with configured/unconfigured status check
   const authSection = document.getElementById("settings-auth-section") as HTMLElement;
   const authContainer = document.getElementById("settings-auth-profiles") as HTMLElement;
   authContainer.replaceChildren();
@@ -1535,10 +2308,19 @@ elBtnSettings.addEventListener("click", async () => {
   const authEntries = Object.entries(authProfiles);
   if (authEntries.length > 0) {
     authSection.hidden = false;
+    const statusMap = await invoke<Record<string, boolean>>("check_auth_profile_status", {
+      moduleId: modId,
+      profileId: activeProfileId,
+      authProfiles: authEntries.map(([n]) => n),
+    }).catch(() => ({} as Record<string, boolean>));
+
     for (const [name, cfg] of authEntries) {
       const row = document.createElement("div");
       row.className = "auth-profile-row";
       const lbl = document.createElement("span");
+      const statusBadge = document.createElement("span");
+      statusBadge.className = "badge";
+      statusBadge.textContent = statusMap[name] ? "Configurada ✓" : "Sin configurar";
       lbl.textContent = `${cfg.label ?? name} (${cfg.host} · ${cfg.header})`;
       const inp = document.createElement("input");
       inp.type = "password";
@@ -1549,77 +2331,88 @@ elBtnSettings.addEventListener("click", async () => {
       btnSave.className = "btn btn-sm btn-primary";
       btnSave.textContent = "Guardar";
       btnSave.addEventListener("click", async () => {
-        if (!activeModuleId || !inp.value) return;
+        if (!inp.value) return;
         try {
           await invoke("set_auth_profile_secret", {
-            moduleId: activeModuleId,
+            moduleId: modId,
             profileId: activeProfileId,
             authProfile: name,
             secret: inp.value,
           });
           inp.value = "";
+          statusBadge.textContent = "Configurada ✓";
           showToast("success", `Credencial '${name}' guardada en el llavero.`);
         } catch (e: any) {
           showToast("error", e?.message ?? String(e));
         }
+      });
+      const btnTest = document.createElement("button");
+      btnTest.type = "button";
+      btnTest.className = "btn btn-sm";
+      btnTest.textContent = "Probar";
+      btnTest.addEventListener("click", async () => {
+        const res = await invoke<Record<string, boolean>>("check_auth_profile_status", {
+          moduleId: modId,
+          profileId: activeProfileId,
+          authProfiles: [name],
+        });
+        const ok = Boolean(res[name]);
+        statusBadge.textContent = ok ? "Configurada ✓" : "Sin configurar";
+        showToast(
+          ok ? "success" : "warning",
+          ok
+            ? `La credencial '${name}' existe y es legible desde el llavero.`
+            : `Todavía no hay una credencial guardada para '${name}'.`
+        );
       });
       const btnDel = document.createElement("button");
       btnDel.type = "button";
       btnDel.className = "btn btn-sm";
       btnDel.textContent = "Borrar";
       btnDel.addEventListener("click", async () => {
-        if (!activeModuleId) return;
         try {
           await invoke("delete_auth_profile_secret", {
-            moduleId: activeModuleId,
+            moduleId: modId,
             profileId: activeProfileId,
             authProfile: name,
           });
+          statusBadge.textContent = "Sin configurar";
           showToast("info", `Credencial '${name}' eliminada.`);
         } catch (e: any) {
           showToast("error", e?.message ?? String(e));
         }
       });
-      row.append(lbl, inp, btnSave, btnDel);
+      row.append(lbl, statusBadge, inp, btnSave, btnTest, btnDel);
       authContainer.appendChild(row);
     }
   } else {
     authSection.hidden = true;
   }
 
-  // Network activity audit log
-  const auditBox = document.getElementById("settings-net-audit") as HTMLElement;
-  auditBox.replaceChildren();
-  const audit = await invoke<NetAuditEntry[]>("get_network_audit", {
-    moduleId: activeModuleId,
+  // #74 Network activity audit log with filter
+  lastAuditSnapshot = await invoke<NetAuditEntry[]>("get_network_audit", {
+    moduleId: modId,
   });
-  if (audit.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "muted";
-    empty.textContent = "Sin actividad de red registrada en esta sesión.";
-    auditBox.appendChild(empty);
-  } else {
-    const ul = document.createElement("ul");
-    ul.className = "audit-list";
-    for (const item of audit.slice(0, 30)) {
-      const li = document.createElement("li");
-      li.className = "audit-item";
-      const st = item.error_code
-        ? `ERROR ${item.error_code}`
-        : `HTTP ${item.status ?? "?"}${item.from_cache ? " (caché)" : ""}`;
-      li.textContent = `[${item.profile_id}] ${item.method} ${item.host} → ${st} (${item.bytes} B)`;
-      ul.appendChild(li);
-    }
-    auditBox.appendChild(ul);
-  }
+  const filterEl = document.getElementById("audit-filter-input") as HTMLInputElement;
+  filterEl.value = "";
+  renderAuditEntries("");
 
-  dlgSettings.showModal();
+  if (!dlgSettings.open) dlgSettings.showModal();
+}
+
+elBtnSettings.addEventListener("click", () => {
+  void openSettingsModal();
 });
 
 document.getElementById("btn-create-backup")?.addEventListener("click", async () => {
   if (!activeModuleId) return;
   const passEl = document.getElementById("backup-passphrase") as HTMLInputElement;
+  const confirmEl = document.getElementById("backup-passphrase-confirm") as HTMLInputElement;
   const passphrase = passEl.value || null;
+  if (passphrase && passphrase !== confirmEl.value) {
+    showToast("error", "Las contraseñas de cifrado no coinciden. Revisalas antes de guardar.");
+    return;
+  }
   try {
     const res = await invoke("create_backup_dialog", {
       moduleId: activeModuleId,
@@ -1627,7 +2420,11 @@ document.getElementById("btn-create-backup")?.addEventListener("click", async ()
       passphrase,
     });
     passEl.value = "";
+    confirmEl.value = "";
+    syncBackupStrengthMeter();
     if (res) {
+      await refreshModules();
+      elBackupReminderBanner.hidden = true;
       showToast(
         "success",
         passphrase
@@ -1635,23 +2432,6 @@ document.getElementById("btn-create-backup")?.addEventListener("click", async ()
           : "Copia .appbackup guardada."
       );
     }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
-  }
-});
-
-document.getElementById("btn-restore-backup")?.addEventListener("click", async () => {
-  if (!activeModuleId) return;
-  const passEl = document.getElementById("backup-passphrase") as HTMLInputElement;
-  const passphrase = passEl.value || null;
-  try {
-    const res = await invoke("restore_backup_dialog", {
-      moduleId: activeModuleId,
-      profileId: activeProfileId,
-      passphrase,
-    });
-    passEl.value = "";
-    if (res) showToast("success", "Copia .appbackup restaurada.");
   } catch (e: any) {
     showToast("error", e?.message ?? String(e));
   }
@@ -1731,7 +2511,96 @@ document.getElementById("btn-recovery-safe")?.addEventListener("click", async ()
 });
 
 document.getElementById("btn-recovery-restore")?.addEventListener("click", () => {
-  dlgData.showModal();
+  elBtnMyData.click();
+});
+
+document.getElementById("btn-recovery-diag")?.addEventListener("click", () => {
+  void copyDiagnosticReport();
+});
+document.getElementById("btn-history-diag")?.addEventListener("click", () => {
+  void copyDiagnosticReport();
+});
+document.getElementById("btn-history-logs")?.addEventListener("click", async () => {
+  try {
+    await invoke("open_logs_folder");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #72 Global offline toggle button
+elBtnOfflineToggle.addEventListener("click", async () => {
+  const next = !hostSettings.offline_mode;
+  try {
+    hostSettings = await invoke<GlobalSettings>("set_offline_mode", { offline: next });
+    updateOfflineToggleUi(next);
+    showToast(
+      next ? "warning" : "success",
+      next
+        ? "Modo sin conexión activado: se bloquean peticiones salientes y se usa caché."
+        : "Modo en línea restaurado."
+    );
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #93 Python Dev Console
+elBtnDevConsole.addEventListener("click", () => {
+  elDevConsoleOutput.textContent = devConsoleLines.join("\n") || "(Sin salida Python registrada todavía)";
+  dlgDevConsole.showModal();
+});
+document.getElementById("btn-dev-console-clear")?.addEventListener("click", () => {
+  devConsoleLines.length = 0;
+  elDevConsoleOutput.textContent = "";
+});
+
+// #97 Signed Remote Registry Catalog modal
+elBtnRegistry.addEventListener("click", () => {
+  dlgRegistry.showModal();
+});
+document.getElementById("btn-verify-registry-file")?.addEventListener("click", async () => {
+  const pubkey = (document.getElementById("registry-pubkey-input") as HTMLInputElement).value.trim();
+  if (!pubkey) {
+    showToast("warning", "Pegá primero la clave pública minisign en Base64.");
+    return;
+  }
+  const out = document.getElementById("registry-results") as HTMLElement;
+  out.replaceChildren();
+  try {
+    const idx = await invoke<RegistryIndex | null>("verify_signed_registry_files", {
+      pubkeyBase64: pubkey,
+    });
+    if (!idx) return;
+    const okMsg = document.createElement("p");
+    okMsg.textContent = `Firma minisign verificada ✓ · Publicado: ${idx.published_at} · ${idx.modules.length} aplicación(es).`;
+    out.appendChild(okMsg);
+    for (const m of idx.modules) {
+      const row = document.createElement("div");
+      row.className = "profile-row";
+      const txt = document.createElement("span");
+      txt.textContent = `${m.name} v${m.version} (${m.module_id}) — ${m.summary} · ${formatBytes(m.size_bytes)}`;
+      row.appendChild(txt);
+      out.appendChild(row);
+    }
+    showToast("success", "Catálogo registry.json verificado criptográficamente.");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+async function copyActiveDeepLink() {
+  if (!activeModuleId) return;
+  const uri = `paltaforma://open/${activeModuleId}/${activeProfileId}`;
+  try {
+    await navigator.clipboard.writeText(uri);
+    showToast("success", `Enlace copiado: ${uri}`);
+  } catch {
+    showToast("warning", uri);
+  }
+}
+document.getElementById("btn-copy-deeplink")?.addEventListener("click", () => {
+  void copyActiveDeepLink();
 });
 
 // --- Phase 3: Command Palette (Ctrl+K / Cmd+K), Template Manager, Deep Links & Shortcuts ---
@@ -1792,13 +2661,27 @@ const commandPalette = bindCommandPalette(
           id: "act:backup",
           label: "Mis datos y copias de seguridad (.appbackup)",
           category: "Datos",
-          run: () => dlgData.showModal(),
+          run: () => elBtnMyData.click(),
+        },
+        {
+          id: "act:copy-deeplink",
+          label: "Copiar enlace paltaforma:// de la app y perfil actual",
+          category: "Acceso",
+          keywords: ["deeplink", "enlace", "link", "url"],
+          run: () => copyActiveDeepLink(),
         },
         {
           id: "act:shortcut",
           label: "Crear acceso directo en el escritorio (paltaforma://)",
           category: "Acceso",
           run: () => createShortcutForActive(),
+        },
+        {
+          id: "act:dev-console",
+          label: "Abrir consola Python (stdout/stderr)",
+          category: "Dev",
+          keywords: ["python", "print", "traceback", "console"],
+          run: () => elBtnDevConsole.click(),
         },
         {
           id: "act:safe",
@@ -1816,11 +2699,34 @@ const commandPalette = bindCommandPalette(
     }
     cmds.push(
       {
+        id: "act:offline",
+        label: hostSettings.offline_mode
+          ? "Desactivar modo sin conexión (volver en línea)"
+          : "Activar modo sin conexión global",
+        category: "Red",
+        keywords: ["offline", "sin conexion", "internet"],
+        run: () => elBtnOfflineToggle.click(),
+      },
+      {
+        id: "act:dev-dir",
+        label: "Cargar carpeta local en modo desarrollo (Dev Hot Reload)",
+        category: "Dev",
+        keywords: ["hot reload", "carpeta", "local", "desarrollo"],
+        run: () => loadLocalDevDirectory(),
+      },
+      {
         id: "act:prefs",
-        label: "Preferencias de paltaforma (tema, densidad, tipografía)",
+        label: "Preferencias de paltaforma (tema, rendimiento, bandeja, sidecars)",
         category: "Host",
-        keywords: ["tema", "oscuro", "claro", "compacto", "fuente", "zoom"],
+        keywords: ["tema", "oscuro", "claro", "compacto", "fuente", "zoom", "workers", "logs"],
         run: () => openHostPrefsModal(),
+      },
+      {
+        id: "act:registry",
+        label: "Explorar catálogo firmado (registry.json)",
+        category: "Host",
+        keywords: ["catalogo", "minisign", "registry"],
+        run: () => dlgRegistry.showModal(),
       },
       {
         id: "act:install",
@@ -1845,11 +2751,48 @@ const commandPalette = bindCommandPalette(
   }
 );
 
+async function loadLocalDevDirectory() {
+  try {
+    const res = await invoke<[string, InstalledModule] | null>("pick_and_load_local_dev_dir");
+    if (!res) return;
+    const [dirPath, rec] = res;
+    devDirByModule.set(rec.module_id, dirPath);
+    await refreshModules();
+    await proxy.closeAllProfilesOf(rec.module_id);
+    if (dlgHostPrefs.open) dlgHostPrefs.close();
+    showToast("success", `Carpeta dev cargada: ${rec.name}. Presioná Ctrl+R para recargar.`);
+    await openApp(rec.module_id, "default", false);
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+}
+
+async function reloadActiveLocalDevDir() {
+  if (!activeModuleId) return;
+  const dirPath = devDirByModule.get(activeModuleId);
+  if (!dirPath) return;
+  try {
+    const rec = await invoke<InstalledModule>("reload_local_dev_dir", { dirPath });
+    await proxy.closeModule(rec.module_id, activeProfileId);
+    await refreshModules();
+    await openApp(rec.module_id, activeProfileId, false);
+    showToast("success", `Módulo local '${rec.name}' recargado (Ctrl+R).`);
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+}
+
 elBtnPalette.addEventListener("click", () => commandPalette.open());
 window.addEventListener("keydown", (e: KeyboardEvent) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     commandPalette.open();
+    return;
+  }
+  // #92 Ctrl+R reloads active local development folder without repackaging .palta
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r" && activeModuleId && devDirByModule.has(activeModuleId)) {
+    e.preventDefault();
+    void reloadActiveLocalDevDir();
     return;
   }
   // #4 Tab keyboard shortcuts Alt+1..9
@@ -1862,6 +2805,77 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
   }
 });
 
+async function renderHostPrefsDynamicPanels() {
+  // #82 Active instances monitor with manual "Suspender ahora"
+  const instList = document.getElementById("active-instances-list") as HTMLElement;
+  instList.replaceChildren();
+  const detailed = proxy.getDetailedInstances();
+  if (detailed.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "Ningún Worker Pyodide activo en RAM.";
+    instList.appendChild(li);
+  } else {
+    for (const inst of detailed) {
+      const li = document.createElement("li");
+      li.className = "profile-row";
+      const mins = Math.max(0, Math.round((Date.now() - inst.lastUsedAt) / 60000));
+      const txt = document.createElement("span");
+      txt.textContent = `${activeSourceLabel(inst.moduleId)} (${inst.profileId}) · ${inst.busy ? "ocupado" : `hace ${mins} min`}`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      btn.textContent = "Suspender ahora";
+      btn.addEventListener("click", async () => {
+        await proxy.closeModule(inst.moduleId, inst.profileId);
+        if (activeModuleId === inst.moduleId && activeProfileId === inst.profileId) {
+          elBtnHome.click();
+        }
+        showToast("info", `Instancia ${inst.moduleId} (${inst.profileId}) suspendida.`);
+        await renderHostPrefsDynamicPanels();
+      });
+      li.append(txt, btn);
+      instList.appendChild(li);
+    }
+  }
+
+  // #92 Dev status
+  const devSt = document.getElementById("dev-dir-status") as HTMLElement;
+  devSt.textContent =
+    devDirByModule.size > 0
+      ? `Carpetas dev activas: ${[...devDirByModule.entries()].map(([id, d]) => `${id} → ${d}`).join(" | ")}`
+      : "Elegí una carpeta con module.toml para recargar rápido con Ctrl+R.";
+
+  // #98 Sidecars registry
+  const sidecarsEl = document.getElementById("sidecars-list") as HTMLElement;
+  sidecarsEl.replaceChildren();
+  const sidecars = await invoke<SidecarRegistryEntry[]>("list_sidecars");
+  if (sidecars.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "Sin sidecars registrados en config/sidecars.json.";
+    sidecarsEl.appendChild(li);
+  } else {
+    for (const sc of sidecars) {
+      const li = document.createElement("li");
+      li.className = "profile-row";
+      const txt = document.createElement("span");
+      txt.textContent = `${sc.name} [${sc.trust_level}] · SHA-256: ${sc.sha256.slice(0, 12)}…`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm btn-danger";
+      btn.textContent = "Quitar";
+      btn.addEventListener("click", async () => {
+        await invoke("delete_sidecar_entry", { name: sc.name });
+        showToast("info", `Sidecar '${sc.name}' quitado.`);
+        await renderHostPrefsDynamicPanels();
+      });
+      li.append(txt, btn);
+      sidecarsEl.appendChild(li);
+    }
+  }
+}
+
 function openHostPrefsModal() {
   (document.getElementById("pref-theme") as HTMLSelectElement).value = hostSettings.theme;
   (document.getElementById("pref-density") as HTMLSelectElement).value = hostSettings.density;
@@ -1869,25 +2883,109 @@ function openHostPrefsModal() {
   const scaleOut = document.getElementById("pref-font-scale-out") as HTMLOutputElement;
   scaleIn.value = String(hostSettings.font_scale);
   scaleOut.textContent = `${hostSettings.font_scale}%`;
+  (document.getElementById("pref-minimize-tray") as HTMLInputElement).checked = Boolean(
+    hostSettings.minimize_to_tray
+  );
+  (document.getElementById("pref-idle-minutes") as HTMLInputElement).value = String(
+    hostSettings.idle_suspend_minutes ?? 15
+  );
+  (document.getElementById("pref-max-workers") as HTMLInputElement).value = String(
+    hostSettings.max_warm_workers ?? 3
+  );
+  (document.getElementById("pref-prewarm") as HTMLInputElement).checked = Boolean(
+    hostSettings.prewarm_worker
+  );
+  (document.getElementById("pref-backup-days") as HTMLInputElement).value = String(
+    hostSettings.backup_reminder_days ?? 14
+  );
+  (document.getElementById("pref-mirror-url") as HTMLInputElement).value =
+    hostSettings.bootstrap_mirror_url ?? "";
+  void renderHostPrefsDynamicPanels();
   dlgHostPrefs.showModal();
 }
 
 elBtnHostPrefs.addEventListener("click", () => openHostPrefsModal());
+document.getElementById("btn-load-dev-dir")?.addEventListener("click", () => {
+  void loadLocalDevDirectory();
+});
+document.getElementById("btn-open-dev-console-pref")?.addEventListener("click", () => {
+  dlgHostPrefs.close();
+  elBtnDevConsole.click();
+});
+document.getElementById("btn-open-logs-pref")?.addEventListener("click", async () => {
+  try {
+    await invoke("open_logs_folder");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+document.getElementById("btn-register-sidecar")?.addEventListener("click", async () => {
+  const name = (document.getElementById("sidecar-name-in") as HTMLInputElement).value.trim();
+  const trustLevel = (document.getElementById("sidecar-trust-in") as HTMLSelectElement).value;
+  if (!name) {
+    showToast("warning", "Ingresá un nombre para el sidecar.");
+    return;
+  }
+  try {
+    const added = await invoke<SidecarRegistryEntry | null>("register_sidecar_dialog", {
+      name,
+      trustLevel,
+      description: `Registrado desde Preferencias (${trustLevel})`,
+      args: [],
+    });
+    if (!added) return;
+    (document.getElementById("sidecar-name-in") as HTMLInputElement).value = "";
+    showToast("success", `Sidecar '${added.name}' registrado con SHA-256 verificado.`);
+    await renderHostPrefsDynamicPanels();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+document.getElementById("btn-check-updates")?.addEventListener("click", async () => {
+  const out = document.getElementById("host-update-status") as HTMLElement;
+  try {
+    const info = await invoke<{
+      current_version: string;
+      latest_version: string;
+      update_available: boolean;
+      changelog: string[];
+    }>("check_host_update");
+    out.textContent = info.update_available
+      ? `Nueva versión disponible: v${info.latest_version} (tenés v${info.current_version})`
+      : `Estás al día con paltaforma v${info.current_version}. ${info.changelog[0] ?? ""}`;
+  } catch (e: any) {
+    out.textContent = e?.message ?? String(e);
+  }
+});
+
 document.getElementById("pref-font-scale")?.addEventListener("input", (e) => {
   const val = (e.target as HTMLInputElement).value;
   const out = document.getElementById("pref-font-scale-out");
   if (out) out.textContent = `${val}%`;
 });
 document.getElementById("btn-save-host-prefs")?.addEventListener("click", async () => {
+  const mirrorRaw = (document.getElementById("pref-mirror-url") as HTMLInputElement).value.trim();
   const next: GlobalSettings = {
     ...hostSettings,
     theme: (document.getElementById("pref-theme") as HTMLSelectElement).value as GlobalSettings["theme"],
     density: (document.getElementById("pref-density") as HTMLSelectElement).value as GlobalSettings["density"],
     font_scale: Number((document.getElementById("pref-font-scale") as HTMLInputElement).value) || 100,
+    minimize_to_tray: (document.getElementById("pref-minimize-tray") as HTMLInputElement).checked,
+    idle_suspend_minutes:
+      Number((document.getElementById("pref-idle-minutes") as HTMLInputElement).value) || 15,
+    max_warm_workers:
+      Number((document.getElementById("pref-max-workers") as HTMLInputElement).value) || 3,
+    prewarm_worker: (document.getElementById("pref-prewarm") as HTMLInputElement).checked,
+    backup_reminder_days: Math.max(
+      0,
+      Number((document.getElementById("pref-backup-days") as HTMLInputElement).value) || 0
+    ),
+    bootstrap_mirror_url: mirrorRaw || null,
   };
   try {
     hostSettings = await invoke<GlobalSettings>("save_global_settings", { settings: next });
     applyHostAppearance(hostSettings);
+    if (hostSettings.prewarm_worker) proxy.prewarmIdleWorker();
     dlgHostPrefs.close();
     showToast("success", "Preferencias guardadas.");
   } catch (e: any) {
@@ -2108,6 +3206,33 @@ async function handleDeepLink(dl: ParsedDeepLink) {
     elTaintBanner.hidden = false;
   }
   if (dl.action) {
+    // QoL #18: Preview paltaforma:// link & parameters before executing action
+    const detailsEl = document.getElementById("deeplink-confirm-details") as HTMLElement;
+    detailsEl.replaceChildren();
+    const rows = [
+      `Aplicación: ${activeSourceLabel(dl.module_id)} (${dl.module_id})`,
+      `Perfil: ${dl.profile_id}`,
+      `Acción solicitada: ${dl.action}`,
+      `Parámetros: ${Object.keys(dl.params).length > 0 ? JSON.stringify(dl.params) : "(ninguno)"}`,
+    ];
+    for (const r of rows) {
+      const div = document.createElement("div");
+      div.textContent = r;
+      detailsEl.appendChild(div);
+    }
+    dlgDeepLinkConfirm.returnValue = "";
+    dlgDeepLinkConfirm.showModal();
+    const confirmed = await new Promise<boolean>((resolve) => {
+      dlgDeepLinkConfirm.addEventListener(
+        "close",
+        () => resolve(dlgDeepLinkConfirm.returnValue === "confirm"),
+        { once: true }
+      );
+    });
+    if (!confirmed) {
+      showToast("info", "Enlace abierto sin ejecutar la acción automática.");
+      return;
+    }
     try {
       const res = await executeAction(dl.module_id, dl.action, dl.params);
       await handleActionResponse(res);
@@ -2139,6 +3264,20 @@ async function initShell() {
       showToast(e.payload.level, e.payload.message, activeSourceLabel(e.payload.module_id));
     }
   );
+  // QoL #67: Toast with "Mostrar en el explorador" after exporting PDF, CSV, or backup
+  await listen<{ module_id?: string; label: string; path: string }>(
+    "paltaforma://file-exported",
+    (e) => {
+      showToast("success", e.payload.label, activeSourceLabel(e.payload.module_id), {
+        label: "Mostrar en el explorador",
+        onClick: () => {
+          void invoke("reveal_in_explorer", { path: e.payload.path }).catch((err: any) =>
+            showToast("error", err?.message ?? String(err))
+          );
+        },
+      });
+    }
+  );
   await listen<{ downloaded_bytes: number; total_bytes: number; artifact_id: string }>(
     "paltaforma://bootstrap-progress",
     (e) => {
@@ -2152,9 +3291,48 @@ async function initShell() {
       txt.textContent = `Descargando ${e.payload.artifact_id} (${pct}%)...`;
     }
   );
+  // QoL #61: Visual drop overlay on drag-enter / drag-leave
+  await listen("tauri://drag-enter", () => {
+    if (activeModuleId) {
+      const mod = getActiveModuleRecord();
+      const exts = mod?.granted_scopes.files?.read_extensions ?? [];
+      elDropOverlayTitle.textContent = `Soltá archivos para ${mod?.name ?? "la aplicación"}`;
+      elDropOverlayHint.textContent =
+        exts.length > 0
+          ? `Extensiones permitidas: ${exts.join(", ")}`
+          : "Esta aplicación no acepta archivos arrastrados.";
+    } else {
+      elDropOverlayTitle.textContent = "Soltá un paquete .palta para instalarlo";
+      elDropOverlayHint.textContent = "Se abrirá el modal de inspección y permisos antes de instalar.";
+    }
+    elDropOverlay.hidden = false;
+  });
+  await listen("tauri://drag-leave", () => {
+    elDropOverlay.hidden = true;
+  });
   await listen<{ paths?: string[] }>("tauri://drag-drop", async (e) => {
+    elDropOverlay.hidden = true;
     const paths = e.payload?.paths ?? [];
-    if (!activeModuleId || paths.length === 0) return;
+    if (paths.length === 0) return;
+
+    // QoL #69: Drop .palta directly onto launcher to inspect & install
+    if (!activeModuleId) {
+      const pkg = paths.find((p) => /\.(palta|zip)$/i.test(p));
+      if (!pkg) {
+        showToast("info", "En el lanzador podés soltar paquetes .palta para instalarlos.");
+        return;
+      }
+      try {
+        const [zipPath, insp] = await invoke<[string, InstallInspection]>("inspect_zip_path", {
+          zipPath: pkg,
+        });
+        openInstallConsentModal(zipPath, insp);
+      } catch (err: any) {
+        showToast("error", err?.message ?? String(err));
+      }
+      return;
+    }
+
     try {
       const res = await proxy.handleFileDrop(activeModuleId, paths, activeProfileId);
       await handleActionResponse(res);
@@ -2165,6 +3343,13 @@ async function initShell() {
   await listen("paltaforma://open-palette", () => {
     commandPalette.open();
   });
+  // QoL #16: Jump to active instance from System Tray menu
+  await listen<{ module_id: string; profile_id: string }>(
+    "paltaforma://tray-open-app",
+    async (e) => {
+      await openApp(e.payload.module_id, e.payload.profile_id, false);
+    }
+  );
   await listen<ParsedDeepLink>("paltaforma://deep-link", async (e) => {
     await handleDeepLink(e.payload);
   });
@@ -2176,6 +3361,9 @@ async function initShell() {
   if (!bs.ready) {
     openBootstrapModal(bs);
   } else {
+    if (hostSettings.prewarm_worker) {
+      proxy.prewarmIdleWorker();
+    }
     const pendingDl = await invoke<ParsedDeepLink | null>("take_pending_deeplink");
     if (pendingDl) {
       await handleDeepLink(pendingDl);

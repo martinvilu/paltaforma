@@ -13,6 +13,7 @@
           <img id="brand-icon" src="/icon.png" alt="" class="brand-icon" width="28" height="28" />
           <button id="btn-home" type="button" class="btn btn-ghost">Apps</button>
           <span id="active-app-title" class="app-title">paltaforma</span>
+          <span id="profile-color-dot" class="profile-dot" hidden></span>
           <select
             id="profile-select"
             class="profile-select"
@@ -24,14 +25,29 @@
           <span id="safe-mode-badge" class="badge badge-warn" hidden>Modo seguro (solo lectura)</span>
         </div>
         <div class="topbar-right">
+          <button
+            id="btn-offline-toggle"
+            type="button"
+            class="btn btn-ghost"
+            aria-pressed="false"
+            title="Activar o desactivar modo sin conexión global"
+          >
+            En línea
+          </button>
+          <button id="btn-dev-console" type="button" class="btn btn-ghost" hidden title="Consola Python (stdout/stderr)">
+            Consola Py
+          </button>
           <button id="btn-palette" type="button" class="btn btn-ghost" title="Paleta rápida (Ctrl+K)">
             ⌘/Ctrl+K
           </button>
-          <button id="btn-host-prefs" type="button" class="btn btn-ghost" title="Tema, densidad y tipografía">
+          <button id="btn-host-prefs" type="button" class="btn btn-ghost" title="Preferencias, rendimiento y herramientas">
             Preferencias
           </button>
           <button id="btn-history" type="button" class="btn btn-ghost">
             Mensajes (0)
+          </button>
+          <button id="btn-registry" type="button" class="btn btn-ghost" title="Explorar catálogo firmado (registry.json)">
+            Catálogo
           </button>
           <button id="btn-install-zip" type="button" class="btn btn-primary">
             Instalar paquete (.palta)
@@ -61,6 +77,26 @@
           <button id="btn-recovery-restart" type="button" class="btn btn-primary">Reiniciar app</button>
           <button id="btn-recovery-safe" type="button" class="btn">Abrir en modo seguro</button>
           <button id="btn-recovery-restore" type="button" class="btn">Restaurar respaldo</button>
+          <button id="btn-recovery-diag" type="button" class="btn">Copiar diagnóstico</button>
+        </div>
+      </div>
+
+      <div id="backup-reminder-banner" class="banner" hidden>
+        <span id="backup-reminder-text"></span>
+        <div class="banner-actions">
+          <button id="btn-reminder-backup-now" type="button" class="btn btn-sm btn-primary">
+            Respaldar ahora
+          </button>
+          <button id="btn-reminder-dismiss" type="button" class="btn btn-sm btn-ghost">
+            Recordarme después
+          </button>
+        </div>
+      </div>
+
+      <div id="drop-overlay" class="drop-overlay" hidden aria-hidden="true">
+        <div class="drop-overlay-card">
+          <strong id="drop-overlay-title">Soltá tus archivos acá</strong>
+          <p id="drop-overlay-hint" class="muted"></p>
         </div>
       </div>
 
@@ -259,37 +295,98 @@
       </div>
     </dialog>
 
-    <!-- Data & encrypted backup modal -->
-    <dialog id="data-dialog" aria-labelledby="data-title">
-      <h1 id="data-title">Mis datos</h1>
-      <p>Podés guardar o restaurar una copia completa (.appbackup) del perfil activo.</p>
-      <label class="form-field">
-        <span>Contraseña de cifrado opcional (XChaCha20-Poly1305)</span>
-        <input
-          id="backup-passphrase"
-          type="password"
-          autocomplete="off"
-          placeholder="Dejá vacío para respaldo sin cifrar"
-        />
-      </label>
-      <div class="stack" style="margin-top: 0.75rem">
-        <button id="btn-create-backup" type="button" class="btn btn-primary">
-          Guardar copia de seguridad (.appbackup)
+    <!-- Data, Storage Stats, Private Files & Encrypted Backups modal (QoL #41-#50, #63) -->
+    <dialog id="data-dialog" class="dialog-wide" aria-labelledby="data-title">
+      <h1 id="data-title">Mis datos y respaldos</h1>
+
+      <h2>Uso de disco del perfil activo</h2>
+      <div id="storage-stats-box" class="storage-stats-box"></div>
+      <div class="inline-actions" style="margin-top: 0.5rem">
+        <button id="btn-clear-net-cache" type="button" class="btn btn-sm">
+          Limpiar caché de red y temporales
         </button>
-        <button id="btn-restore-backup" type="button" class="btn">
-          Restaurar copia de seguridad (.appbackup)
+        <button id="btn-optimize-db" type="button" class="btn btn-sm">
+          Optimizar base de datos (VACUUM)
         </button>
       </div>
+
+      <hr />
+      <h2>Copia de seguridad completa (.appbackup)</h2>
+      <div class="stack">
+        <label class="form-field">
+          <span>Contraseña de cifrado opcional (XChaCha20-Poly1305)</span>
+          <input
+            id="backup-passphrase"
+            type="password"
+            autocomplete="off"
+            placeholder="Dejá vacío para respaldo sin cifrar"
+          />
+        </label>
+        <div id="backup-strength-row" class="strength-meter muted">Sin cifrar</div>
+        <label class="form-field" id="backup-confirm-wrap" hidden>
+          <span>Confirmá la contraseña de cifrado</span>
+          <input
+            id="backup-passphrase-confirm"
+            type="password"
+            autocomplete="off"
+            placeholder="Volvé a escribir la contraseña"
+          />
+        </label>
+        <div class="inline-actions">
+          <button id="btn-create-backup" type="button" class="btn btn-primary">
+            Guardar copia de seguridad (.appbackup)
+          </button>
+          <button id="btn-inspect-backup" type="button" class="btn">
+            Inspeccionar y restaurar respaldo (.appbackup)
+          </button>
+        </div>
+        <div id="backup-inspect-box" class="inspect-box" hidden></div>
+      </div>
+
+      <hr />
+      <h2>Respaldo automático rotativo</h2>
+      <div class="stack">
+        <p id="auto-backup-dir-label" class="muted">Sin carpeta automática configurada.</p>
+        <div class="inline-actions">
+          <button id="btn-pick-autobackup-dir" type="button" class="btn btn-sm">
+            Elegir carpeta de respaldos automáticos
+          </button>
+          <button id="btn-run-autobackup-now" type="button" class="btn btn-sm">
+            Ejecutar respaldo automático ahora
+          </button>
+        </div>
+      </div>
+
+      <hr />
+      <h2>Historial de respaldos pre-migración (.db)</h2>
+      <ul id="db-backups-list" class="profiles-list"></ul>
+
+      <hr />
+      <h2>Archivos privados del perfil (files/)</h2>
+      <ul id="private-files-list" class="profiles-list"></ul>
+
       <form method="dialog" class="dialog-actions">
         <button value="close" class="btn" autofocus>Cerrar</button>
       </form>
     </dialog>
 
-    <!-- Settings, permission revocation, credentials & network audit modal -->
+    <!-- Settings, permissions, folders, credentials, approved hosts & network diagnostics modal -->
     <dialog id="settings-dialog" class="dialog-wide" aria-labelledby="settings-title">
       <h1 id="settings-title">Ajustes, permisos y red</h1>
-      <h2>Permisos activos</h2>
+      <h2>Permisos de la aplicación</h2>
       <div id="settings-permissions" class="stack"></div>
+
+      <div id="settings-folders-section">
+        <hr />
+        <h2>Carpetas persistentes autorizadas (folder_id)</h2>
+        <ul id="settings-folders-list" class="profiles-list"></ul>
+      </div>
+
+      <div id="settings-hosts-section" hidden>
+        <hr />
+        <h2>Dominios aprobados por vos (allow_user_urls)</h2>
+        <ul id="settings-approved-hosts" class="profiles-list"></ul>
+      </div>
 
       <div id="settings-auth-section" hidden>
         <hr />
@@ -298,14 +395,40 @@
       </div>
 
       <hr />
-      <h2>Actividad reciente de red</h2>
+      <h2>Diagnóstico de conectividad</h2>
+      <div class="inline-actions" style="margin-bottom: 0.45rem">
+        <button id="btn-run-net-diag" type="button" class="btn btn-sm">
+          Verificar conectividad y proxy
+        </button>
+        <span id="settings-net-diag-out" class="muted"></span>
+      </div>
+
+      <hr />
+      <div class="inline-actions" style="justify-content: space-between; margin-bottom: 0.45rem">
+        <h2 style="margin: 0">Actividad reciente de red</h2>
+        <div class="inline-actions">
+          <input
+            id="audit-filter-input"
+            type="search"
+            class="search-input"
+            style="width: 220px"
+            placeholder="Filtrar por host, perfil o HTTP..."
+          />
+          <button id="btn-copy-audit" type="button" class="btn btn-sm">Copiar log</button>
+        </div>
+      </div>
       <div id="settings-net-audit" class="audit-box"></div>
 
       <hr />
       <div class="stack">
-        <button id="btn-create-shortcut" type="button" class="btn">
-          Crear acceso directo en el escritorio (paltaforma://)
-        </button>
+        <div class="inline-actions">
+          <button id="btn-copy-deeplink" type="button" class="btn">
+            Copiar enlace paltaforma://
+          </button>
+          <button id="btn-create-shortcut" type="button" class="btn">
+            Crear acceso directo en el escritorio
+          </button>
+        </div>
         <button id="btn-uninstall-keep" type="button" class="btn">
           Quitar aplicación y conservar mis datos
         </button>
@@ -318,14 +441,14 @@
       </form>
     </dialog>
 
-    <!-- Command Palette modal (Ctrl+K / Cmd+K — Phase 3) -->
+    <!-- Command Palette modal (Ctrl+K / Cmd+K — Phase 3 + QoL #11–#14) -->
     <dialog id="command-palette-dialog" class="palette-dialog" aria-labelledby="palette-title">
       <h1 id="palette-title" class="sr-only">Paleta rápida de comandos</h1>
       <input
         id="palette-input"
         type="search"
         class="palette-input"
-        placeholder="Buscá una aplicación, perfil, vista o acción... (↑ ↓ Enter Esc)"
+        placeholder="Buscá sin tildes · Prefijos: > acciones, @ perfiles, # vistas (↑ ↓ Enter Esc)"
         aria-label="Buscar comando"
       />
       <ul id="palette-list" class="palette-list" role="listbox" aria-label="Comandos"></ul>
@@ -382,40 +505,175 @@
       <h1 id="history-title">Historial de mensajes</h1>
       <div id="history-container"></div>
       <form method="dialog" class="dialog-actions">
+        <button id="btn-history-diag" type="button" class="btn">Copiar diagnóstico</button>
+        <button id="btn-history-logs" type="button" class="btn">Abrir carpeta de logs</button>
         <button id="btn-history-clear" type="button" class="btn">Limpiar</button>
         <button value="close" class="btn btn-primary" autofocus>Cerrar</button>
       </form>
     </dialog>
 
-    <!-- Host Appearance & UX Preferences modal (QoL #7, #8, #9) -->
-    <dialog id="host-prefs-dialog" aria-labelledby="host-prefs-title">
+    <!-- Host Preferences, Workers Monitor, Sidecars, Dev Tools & Updates modal -->
+    <dialog id="host-prefs-dialog" class="dialog-wide" aria-labelledby="host-prefs-title">
       <h1 id="host-prefs-title">Preferencias de paltaforma</h1>
-      <div class="stack">
-        <label class="form-field">
-          <span>Tema visual</span>
-          <select id="pref-theme">
-            <option value="system">Seguir al sistema</option>
-            <option value="light">Claro</option>
-            <option value="dark">Oscuro</option>
-          </select>
-        </label>
-        <label class="form-field">
-          <span>Densidad de interfaz</span>
-          <select id="pref-density">
-            <option value="comfortable">Cómoda (predeterminada)</option>
-            <option value="compact">Compacta</option>
-          </select>
-        </label>
-        <label class="form-field">
-          <span>Escala tipográfica accesible (<output id="pref-font-scale-out">100%</output>)</span>
-          <input id="pref-font-scale" type="range" min="90" max="125" step="5" value="100" />
-        </label>
+      <div class="templates-grid">
+        <div class="stack">
+          <h2>Apariencia y bandeja</h2>
+          <label class="form-field">
+            <span>Tema visual</span>
+            <select id="pref-theme">
+              <option value="system">Seguir al sistema</option>
+              <option value="light">Claro</option>
+              <option value="dark">Oscuro</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>Densidad de interfaz</span>
+            <select id="pref-density">
+              <option value="comfortable">Cómoda (predeterminada)</option>
+              <option value="compact">Compacta</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>Escala tipográfica accesible (<output id="pref-font-scale-out">100%</output>)</span>
+            <input id="pref-font-scale" type="range" min="90" max="125" step="5" value="100" />
+          </label>
+          <label class="inline-option">
+            <input id="pref-minimize-tray" type="checkbox" />
+            <span>Minimizar a la bandeja del sistema al cerrar</span>
+          </label>
+
+          <h2>Rendimiento y respaldo</h2>
+          <label class="form-field">
+            <span>Suspender Workers inactivos tras (minutos)</span>
+            <input id="pref-idle-minutes" type="number" min="1" max="240" value="15" />
+          </label>
+          <label class="form-field">
+            <span>Máximo de Workers tibios en RAM (1–6)</span>
+            <input id="pref-max-workers" type="number" min="1" max="6" value="3" />
+          </label>
+          <label class="inline-option">
+            <input id="pref-prewarm" type="checkbox" />
+            <span>Precalentar un Worker Pyodide en segundo plano al iniciar</span>
+          </label>
+          <label class="form-field">
+            <span>Recordatorio de respaldo (días, 0 = desactivado)</span>
+            <input id="pref-backup-days" type="number" min="0" max="365" value="14" />
+          </label>
+          <label class="form-field">
+            <span>Espejo alternativo para bootstrap de Pyodide (opcional)</span>
+            <input id="pref-mirror-url" type="url" placeholder="https://mirror.miempresa.ar/static" />
+          </label>
+        </div>
+
+        <div class="stack">
+          <h2>Instancias activas en RAM</h2>
+          <ul id="active-instances-list" class="profiles-list"></ul>
+
+          <h2>Herramientas de desarrollo</h2>
+          <div class="inline-actions">
+            <button id="btn-load-dev-dir" type="button" class="btn btn-sm">
+              Cargar carpeta local (Dev)
+            </button>
+            <button id="btn-open-dev-console-pref" type="button" class="btn btn-sm">
+              Consola Python
+            </button>
+            <button id="btn-open-logs-pref" type="button" class="btn btn-sm">
+              Abrir logs
+            </button>
+          </div>
+          <p id="dev-dir-status" class="muted"></p>
+
+          <h2>Registro de sidecars (sidecars.json)</h2>
+          <ul id="sidecars-list" class="profiles-list"></ul>
+          <div class="inline-actions">
+            <input id="sidecar-name-in" type="text" placeholder="Nombre sidecar" style="width: 130px" />
+            <select id="sidecar-trust-in">
+              <option value="sandboxed">sandboxed</option>
+              <option value="trusted_signed">trusted_signed</option>
+            </select>
+            <button id="btn-register-sidecar" type="button" class="btn btn-sm">
+              Elegir binario y registrar
+            </button>
+          </div>
+
+          <h2>Actualizaciones del host</h2>
+          <div class="inline-actions">
+            <button id="btn-check-updates" type="button" class="btn btn-sm">
+              Buscar actualizaciones
+            </button>
+            <span id="host-update-status" class="muted"></span>
+          </div>
+        </div>
       </div>
+
       <form method="dialog" class="dialog-actions">
         <button value="cancel" class="btn">Cancelar</button>
         <button id="btn-save-host-prefs" type="button" class="btn btn-primary" autofocus>
           Guardar preferencias
         </button>
+      </form>
+    </dialog>
+
+    <!-- Deep-Link preview & confirmation modal (QoL #18) -->
+    <dialog id="deeplink-confirm-dialog" aria-labelledby="deeplink-confirm-title">
+      <h1 id="deeplink-confirm-title">Confirmar enlace externo paltaforma://</h1>
+      <p class="muted">
+        Un enlace externo pidió ejecutar una acción dentro de una aplicación. Revisá los parámetros antes de continuar:
+      </p>
+      <div id="deeplink-confirm-details" class="inspect-box"></div>
+      <form method="dialog" class="dialog-actions">
+        <button value="cancel" class="btn" autofocus>Solo abrir la app (sin ejecutar)</button>
+        <button value="confirm" class="btn btn-primary">Confirmar y ejecutar</button>
+      </form>
+    </dialog>
+
+    <!-- Interactive allow_user_urls approval modal (QoL #71) -->
+    <dialog id="net-approve-dialog" aria-labelledby="net-approve-title">
+      <h1 id="net-approve-title">Aprobar conexión a dominio nuevo</h1>
+      <p id="net-approve-text"></p>
+      <form method="dialog" class="dialog-actions">
+        <button value="deny" class="btn" autofocus>Rechazar</button>
+        <button value="approve" class="btn btn-primary">Aprobar dominio</button>
+      </form>
+    </dialog>
+
+    <!-- Developer Python Console modal (QoL #93) -->
+    <dialog id="dev-console-dialog" class="dialog-wide" aria-labelledby="dev-console-title">
+      <h1 id="dev-console-title">Consola Python (stdout / stderr)</h1>
+      <p class="muted">
+        Salida en vivo de <code>print()</code> y tracebacks del Worker Python. En modo desarrollo local presioná <kbd>Ctrl+R</kbd> para recargar la carpeta.
+      </p>
+      <pre id="dev-console-output" class="dev-console-output"></pre>
+      <form method="dialog" class="dialog-actions">
+        <button id="btn-dev-console-clear" type="button" class="btn">Limpiar</button>
+        <button value="close" class="btn btn-primary" autofocus>Cerrar</button>
+      </form>
+    </dialog>
+
+    <!-- Signed Remote Registry Catalog modal (QoL #97) -->
+    <dialog id="registry-dialog" class="dialog-wide" aria-labelledby="registry-title">
+      <h1 id="registry-title">Catálogo firmado (registry.json)</h1>
+      <p class="muted">
+        Verificá criptográficamente un archivo <code>registry.json</code> acompañado por su firma <code>registry.json.minisig</code> usando la clave pública minisign fijada.
+      </p>
+      <div class="stack">
+        <label class="form-field">
+          <span>Clave pública minisign (Base64)</span>
+          <input
+            id="registry-pubkey-input"
+            type="text"
+            placeholder="RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+          />
+        </label>
+        <div class="inline-actions">
+          <button id="btn-verify-registry-file" type="button" class="btn btn-primary">
+            Abrir y verificar registry.json firmado
+          </button>
+        </div>
+        <div id="registry-results" class="stack"></div>
+      </div>
+      <form method="dialog" class="dialog-actions">
+        <button value="close" class="btn" autofocus>Cerrar</button>
       </form>
     </dialog>
 

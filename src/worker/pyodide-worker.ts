@@ -143,10 +143,13 @@ class _Files:
     async def stat(self, file_handle: str):
         return await _call("native.files", "stat", {"file_handle": file_handle})
 
-    async def read_text(self, file_handle: str, offset: int = 0, max_bytes=None, encoding="utf-8"):
+    async def read_text(self, file_handle: str, offset: int = 0, max_bytes=None, encoding="auto"):
         p = {"file_handle": file_handle, "offset": offset, "encoding": encoding}
         if max_bytes is not None: p["max_bytes"] = max_bytes
         return await _call("native.files", "read_text", p)
+
+    async def preview_csv(self, file_handle: str):
+        return await _call("native.files", "preview_csv", {"file_handle": file_handle})
 
     async def read_bytes(self, file_handle: str, offset: int = 0, length=None):
         p = {"file_handle": file_handle, "offset": offset}
@@ -419,6 +422,22 @@ async function bootModule(payload: {
     indexURL,
     lockFileURL: `${indexURL}pyodide-lock.json`,
   });
+
+  // QoL #93: Stream Python print()/stderr into the Developer Console
+  if (typeof pyodide.setStdout === "function") {
+    pyodide.setStdout({
+      batched: (text: string) => {
+        self.postMessage({ type: "python_console", stream: "stdout", text });
+      },
+    });
+  }
+  if (typeof pyodide.setStderr === "function") {
+    pyodide.setStderr({
+      batched: (text: string) => {
+        self.postMessage({ type: "python_console", stream: "stderr", text });
+      },
+    });
+  }
 
   const deps = payload.dependencies ?? [];
   if (deps.length > 0) {
