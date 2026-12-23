@@ -1,0 +1,965 @@
+use crate::config::{AppPaths, SqliteMode, SqliteScope};
+use crate::error::{HostError, HostResult, E_CANCELLED, E_CONSTRAINT_VIOLATION, E_TIMEOUT};
+use crate::plugins::{save_dialog_atomic, DialogProvider};
+use rusqlite::backup::Backup;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+pub const MAX_QUERY_ROWS: usize = 1000;
+pub const MAX_QUERY_BYTES: usize = 1_500_000; // 1.5 MB
+pub const MAX_TX_STATEMENTS: usize = 500;
+pub const MAX_SQL_LENGTH_BYTES: i32 = 16 * 1024 * 1024; // 16 MB
+pub const STATEMENT_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_BACKUPS_KEPT: usize = 3;
+const SQLITE_PAGE_SIZE: u64 = 4096;
+
+#[derive(Debug, Deserialize)]
+struct QueryParams {
+    db: String,
+    sql: String,
+    #[serde(default)]
+    args: Vec<Value>,
+    #[serde(default)]
+    max_rows: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecuteParams {
+    db: String,
+    sql: String,
+    #[serde(default)]
+    args: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatementItem {
+    sql: String,
+    #[serde(default)]
+    args: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TransactionParams {
+    db: String,
+    statements: Vec<StatementItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MigrationItem {
+    version: u32,
+    sql: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MigrateParams {
+    db: String,
+    target_version: u32,
+    migrations: Vec<MigrationItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportFileParams {
+    db: String,
+    format: String,
+    #[serde(default)]
+    table: Option<String>,
+}
+
+fn json_to_sql_param(v: &Value) -> HostResult<rusqlite::types::Value> {
+    match v {
+        Value::Null => Ok(rusqlite::types::Value::Null),
+        Value::Bool(b) => Ok(rusqlite::types::Value::Integer(if *b { 1 } else { 0 })),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(rusqlite::types::Value::Integer(i))
+            } else if let Some(f) = n.as_f64() {
+                Ok(rusqlite::types::Value::Real(f))
+            } else {
+                Err(HostError::invalid_params(
+                    "Número fuera de rango en args SQL.",
+                ))
+            }
+        }
+        Value::String(s) => Ok(rusqlite::types::Value::Text(s.clone())),
+        _ => Err(HostError::invalid_params(
+            "Los argumentos SQL solo admiten escalares JSON (null, bool, número, texto).",
+        )),
+    }
+}
+
+fn sql_ref_to_json(v: ValueRef<'_>) -> Value {
+    match v {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => json!(i),
+        ValueRef::Real(f) => json!(f),
+        ValueRef::Text(bytes) => Value::String(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => Value::String(base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            bytes,
+        )),
+    }
+}
+
+fn map_sqlite_error(err: rusqlite::Error, cancelled: bool, timed_out: bool) -> HostError {
+    if cancelled {
+        return HostError::new(E_CANCELLED, "Consulta SQL cancelada.", true);
+    }
+    if timed_out {
+        return HostError::new(
+            E_TIMEOUT,
+            "La consulta SQL superó el tiempo máximo permitido (5000 ms).",
+            true,
+        );
+    }
+    match &err {
+        rusqlite::Error::SqliteFailure(ffi_err, msg) => {
+            use rusqlite::ErrorCode;
+            match ffi_err.code {
+                ErrorCode::ConstraintViolation => HostError::new(
+                    E_CONSTRAINT_VIOLATION,
+                    msg.clone().unwrap_or_else(|| {
+                        "Se violó una restricción de integridad SQL.".to_string()
+                    }),
+                    false,
+                )
+                .with_details(json!({ "sqlite_code": ffi_err.extended_code })),
+                ErrorCode::DiskFull | ErrorCode::TooBig => HostError::quota_exceeded(
+                    "La base SQLite superó la cuota máxima de tamaño permitida.",
+                ),
+                ErrorCode::AuthorizationForStatementDenied => HostError::permission_denied(
+                    "Operación SQL prohibida por la política de seguridad del host.",
+                ),
+                ErrorCode::OperationInterrupted => {
+                    HostError::new(E_CANCELLED, "Operación SQL interrumpida.", true)
+                }
+                _ => HostError::backend(format!(
+                    "Error de SQLite (código {}): {}",
+                    ffi_err.extended_code,
+                    msg.as_deref().unwrap_or("error interno")
+                )),
+            }
+        }
+        _ => HostError::backend("Error interno al ejecutar la operación SQLite."),
+    }
+}
+
+fn configure_connection(
+    conn: &Connection,
+    scope: &SqliteScope,
+    allow_internal_pragmas: bool,
+) -> HostResult<()> {
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_LENGTH_BYTES);
+    conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, 100);
+    conn.set_limit(Limit::SQLITE_LIMIT_COMPOUND_SELECT, 50);
+    conn.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 999);
+
+    if scope.mode == SqliteMode::ReadWrite {
+        // Only run WAL and max_page_count on read_write opens (SPEC.md §4.1)
+        let max_pages = ((scope.max_size_mb as u64) * 1024 * 1024) / SQLITE_PAGE_SIZE;
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA trusted_schema = OFF;
+             PRAGMA max_page_count = {max_pages};"
+        ))
+        .map_err(|e| map_sqlite_error(e, false, false))?;
+    } else {
+        // Read-only MUST NOT execute `PRAGMA journal_mode = WAL`
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA trusted_schema = OFF;",
+        )
+        .map_err(|e| map_sqlite_error(e, false, false))?;
+    }
+
+    if !allow_internal_pragmas {
+        install_authorizer(conn);
+    }
+
+    Ok(())
+}
+
+fn install_authorizer(conn: &Connection) {
+    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Attach { .. } | AuthAction::Detach { .. } | AuthAction::Pragma { .. } => {
+            Authorization::Deny
+        }
+        AuthAction::Function { function_name }
+            if function_name.eq_ignore_ascii_case("load_extension") =>
+        {
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }));
+}
+
+fn reject_vacuum_into(sql: &str) -> HostResult<()> {
+    // Defense-in-depth alongside SQLite authorizer (SPEC.md §4.2)
+    let upper = sql.to_ascii_uppercase();
+    if upper.contains("VACUUM") && upper.contains("INTO") {
+        return Err(HostError::permission_denied(
+            "VACUUM INTO está prohibido por la política de seguridad del host.",
+        ));
+    }
+    Ok(())
+}
+
+fn open_db(
+    db_path: &Path,
+    scope: &SqliteScope,
+    allow_internal_pragmas: bool,
+) -> HostResult<Connection> {
+    if scope.mode == SqliteMode::ReadOnly {
+        if !db_path.exists() {
+            return Err(HostError::not_found(
+                "La base de datos de solo lectura todavía no existe.",
+            ));
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| map_sqlite_error(e, false, false))?;
+        configure_connection(&conn, scope, allow_internal_pragmas)?;
+        Ok(conn)
+    } else {
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent).map_err(|_| {
+                HostError::backend("No se pudo crear el directorio de base de datos.")
+            })?;
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| map_sqlite_error(e, false, false))?;
+        configure_connection(&conn, scope, allow_internal_pragmas)?;
+        Ok(conn)
+    }
+}
+
+fn install_progress_guard(
+    conn: &Connection,
+    cancel: CancellationToken,
+    cancelled_flag: Arc<AtomicBool>,
+    timed_out_flag: Arc<AtomicBool>,
+) {
+    let deadline = Instant::now() + Duration::from_millis(STATEMENT_TIMEOUT_MS);
+    conn.progress_handler(
+        1000,
+        Some(move || {
+            if cancel.is_cancelled() {
+                cancelled_flag.store(true, Ordering::SeqCst);
+                return true;
+            }
+            if Instant::now() >= deadline {
+                timed_out_flag.store(true, Ordering::SeqCst);
+                return true;
+            }
+            false
+        }),
+    );
+}
+
+fn check_wal_and_quota(conn: &Connection, db_path: &Path, scope: &SqliteScope) -> HostResult<()> {
+    let limit_bytes = (scope.max_size_mb as u64) * 1024 * 1024;
+    let total = total_db_files_size(db_path);
+    if total > limit_bytes {
+        // Attempt WAL checkpoint before failing quota check (SPEC.md §4.2)
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        install_authorizer(conn);
+        if total_db_files_size(db_path) > limit_bytes {
+            return Err(HostError::quota_exceeded(
+                "La base SQLite (incluyendo -wal/-shm) superó el límite max_size_mb.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn total_db_files_size(db_path: &Path) -> u64 {
+    let mut sum = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+    let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm = PathBuf::from(format!("{}-shm", db_path.display()));
+    sum += fs::metadata(wal).map(|m| m.len()).unwrap_or(0);
+    sum += fs::metadata(shm).map(|m| m.len()).unwrap_or(0);
+    sum
+}
+
+pub fn online_backup_file(src_path: &Path, dst_path: &Path) -> HostResult<()> {
+    if let Some(parent) = dst_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|_| HostError::backend("No se pudo crear el directorio de respaldos."))?;
+    }
+    let src = Connection::open_with_flags(src_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| map_sqlite_error(e, false, false))?;
+    let mut dst = Connection::open(dst_path).map_err(|e| map_sqlite_error(e, false, false))?;
+    let backup = Backup::new(&src, &mut dst).map_err(|e| map_sqlite_error(e, false, false))?;
+    backup
+        .run_to_completion(100, Duration::from_millis(10), None)
+        .map_err(|e| map_sqlite_error(e, false, false))?;
+    Ok(())
+}
+
+fn prune_old_backups(backups_dir: &Path, alias: &str) {
+    let prefix = format!("{alias}_");
+    let mut files: Vec<PathBuf> = fs::read_dir(backups_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".db"))
+        })
+        .collect();
+    files.sort();
+    while files.len() > MAX_BACKUPS_KEPT {
+        if let Some(oldest) = files.first() {
+            let _ = fs::remove_file(oldest);
+        }
+        files.remove(0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch(
+    paths: AppPaths,
+    module_id: String,
+    profile_id: String,
+    scopes: std::collections::BTreeMap<String, SqliteScope>,
+    method: &str,
+    params: Value,
+    cancel: CancellationToken,
+    dialogs: Arc<dyn DialogProvider>,
+) -> HostResult<Value> {
+    let method = method.to_string();
+    tokio::task::spawn_blocking(move || {
+        match method.as_str() {
+            "query" => {
+                let p: QueryParams = serde_json::from_value(params)
+                    .map_err(|_| HostError::invalid_params("Parámetros inválidos para sqlite.query."))?;
+                reject_vacuum_into(&p.sql)?;
+                let scope = scopes.get(&p.db).ok_or_else(|| {
+                    HostError::permission_denied(format!(
+                        "El módulo no tiene permiso sobre la base '{}'.",
+                        p.db
+                    ))
+                })?;
+                let db_path = paths
+                    .profile_db_dir(&module_id, &profile_id)
+                    .join(format!("{}.db", p.db));
+                let conn = open_db(&db_path, scope, false)?;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let timed_out = Arc::new(AtomicBool::new(false));
+                install_progress_guard(&conn, cancel, cancelled.clone(), timed_out.clone());
+
+                let mut stmt = conn
+                    .prepare(&p.sql)
+                    .map_err(|e| map_sqlite_error(e, cancelled.load(Ordering::SeqCst), timed_out.load(Ordering::SeqCst)))?;
+
+                // Mandatory readonly check (SPEC.md §4.2)
+                if !stmt.readonly() {
+                    return Err(HostError::permission_denied(
+                        "sqlite.query solo acepta sentencias de lectura (usá execute para escrituras).",
+                    ));
+                }
+
+                let sql_params: Vec<rusqlite::types::Value> = p
+                    .args
+                    .iter()
+                    .map(json_to_sql_param)
+                    .collect::<HostResult<_>>()?;
+
+                let columns: Vec<String> = stmt
+                    .column_names()
+                    .into_iter()
+                    .map(String::from)
+                    .collect();
+                let col_count = columns.len();
+                let max_rows = p.max_rows.unwrap_or(MAX_QUERY_ROWS).min(MAX_QUERY_ROWS);
+
+                let mut rows_iter = stmt
+                    .query(rusqlite::params_from_iter(sql_params.iter()))
+                    .map_err(|e| map_sqlite_error(e, cancelled.load(Ordering::SeqCst), timed_out.load(Ordering::SeqCst)))?;
+
+                let mut rows_out: Vec<Vec<Value>> = Vec::new();
+                let mut total_bytes: usize = 0;
+                let mut truncated = false;
+
+                while let Some(row) = rows_iter
+                    .next()
+                    .map_err(|e| map_sqlite_error(e, cancelled.load(Ordering::SeqCst), timed_out.load(Ordering::SeqCst)))?
+                {
+                    if rows_out.len() >= max_rows {
+                        truncated = true;
+                        break;
+                    }
+                    let mut vals = Vec::with_capacity(col_count);
+                    for idx in 0..col_count {
+                        let vref = row
+                            .get_ref(idx)
+                            .map_err(|e| map_sqlite_error(e, false, false))?;
+                        vals.push(sql_ref_to_json(vref));
+                    }
+                    let row_bytes = serde_json::to_vec(&vals).map(|b| b.len()).unwrap_or(0);
+                    if total_bytes + row_bytes > MAX_QUERY_BYTES {
+                        truncated = true;
+                        break;
+                    }
+                    total_bytes += row_bytes;
+                    rows_out.push(vals);
+                }
+
+                Ok(json!({
+                    "columns": columns,
+                    "rows": rows_out,
+                    "truncated": truncated,
+                }))
+            }
+            "execute" => {
+                let p: ExecuteParams = serde_json::from_value(params)
+                    .map_err(|_| HostError::invalid_params("Parámetros inválidos para sqlite.execute."))?;
+                reject_vacuum_into(&p.sql)?;
+                let scope = scopes.get(&p.db).ok_or_else(|| {
+                    HostError::permission_denied(format!(
+                        "El módulo no tiene permiso sobre la base '{}'.",
+                        p.db
+                    ))
+                })?;
+                if scope.mode != SqliteMode::ReadWrite {
+                    return Err(HostError::permission_denied(format!(
+                        "El módulo no tiene permiso de escritura sobre la base '{}'.",
+                        p.db
+                    )));
+                }
+                let db_path = paths
+                    .profile_db_dir(&module_id, &profile_id)
+                    .join(format!("{}.db", p.db));
+                let conn = open_db(&db_path, scope, false)?;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let timed_out = Arc::new(AtomicBool::new(false));
+                install_progress_guard(&conn, cancel, cancelled.clone(), timed_out.clone());
+
+                let sql_params: Vec<rusqlite::types::Value> = p
+                    .args
+                    .iter()
+                    .map(json_to_sql_param)
+                    .collect::<HostResult<_>>()?;
+                let changes = conn
+                    .execute(&p.sql, rusqlite::params_from_iter(sql_params.iter()))
+                    .map_err(|e| map_sqlite_error(e, cancelled.load(Ordering::SeqCst), timed_out.load(Ordering::SeqCst)))?;
+                let last_insert_rowid = conn.last_insert_rowid();
+                check_wal_and_quota(&conn, &db_path, scope)?;
+
+                Ok(json!({
+                    "changes": changes,
+                    "last_insert_rowid": last_insert_rowid,
+                }))
+            }
+            "transaction" => {
+                let p: TransactionParams = serde_json::from_value(params).map_err(|_| {
+                    HostError::invalid_params("Parámetros inválidos para sqlite.transaction.")
+                })?;
+                if p.statements.len() > MAX_TX_STATEMENTS {
+                    return Err(HostError::quota_exceeded(format!(
+                        "Una transacción admite como máximo {MAX_TX_STATEMENTS} sentencias."
+                    )));
+                }
+                for st in &p.statements {
+                    reject_vacuum_into(&st.sql)?;
+                }
+                let scope = scopes.get(&p.db).ok_or_else(|| {
+                    HostError::permission_denied(format!(
+                        "El módulo no tiene permiso sobre la base '{}'.",
+                        p.db
+                    ))
+                })?;
+                if scope.mode != SqliteMode::ReadWrite {
+                    return Err(HostError::permission_denied(format!(
+                        "El módulo no tiene permiso de escritura sobre la base '{}'.",
+                        p.db
+                    )));
+                }
+                let db_path = paths
+                    .profile_db_dir(&module_id, &profile_id)
+                    .join(format!("{}.db", p.db));
+                let mut conn = open_db(&db_path, scope, false)?;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let timed_out = Arc::new(AtomicBool::new(false));
+                install_progress_guard(&conn, cancel, cancelled.clone(), timed_out.clone());
+
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| map_sqlite_error(e, false, false))?;
+                let mut results = Vec::with_capacity(p.statements.len());
+                for st in &p.statements {
+                    let sql_params: Vec<rusqlite::types::Value> = st
+                        .args
+                        .iter()
+                        .map(json_to_sql_param)
+                        .collect::<HostResult<_>>()?;
+                    let changes = tx
+                        .execute(&st.sql, rusqlite::params_from_iter(sql_params.iter()))
+                        .map_err(|e| {
+                            map_sqlite_error(
+                                e,
+                                cancelled.load(Ordering::SeqCst),
+                                timed_out.load(Ordering::SeqCst),
+                            )
+                        })?;
+                    results.push(json!({
+                        "changes": changes,
+                        "last_insert_rowid": tx.last_insert_rowid(),
+                    }));
+                }
+                tx.commit().map_err(|e| map_sqlite_error(e, false, false))?;
+                check_wal_and_quota(&conn, &db_path, scope)?;
+
+                Ok(json!({ "results": results }))
+            }
+            "migrate" => {
+                let p: MigrateParams = serde_json::from_value(params)
+                    .map_err(|_| HostError::invalid_params("Parámetros inválidos para sqlite.migrate."))?;
+                let scope = scopes.get(&p.db).ok_or_else(|| {
+                    HostError::permission_denied(format!(
+                        "El módulo no tiene permiso sobre la base '{}'.",
+                        p.db
+                    ))
+                })?;
+                if scope.mode != SqliteMode::ReadWrite {
+                    return Err(HostError::permission_denied(format!(
+                        "El módulo no tiene permiso de escritura sobre la base '{}'.",
+                        p.db
+                    )));
+                }
+                // Validate strict ascending unique versions
+                let mut prev_ver = 0u32;
+                for m in &p.migrations {
+                    if m.version == 0 || m.version <= prev_ver {
+                        return Err(HostError::invalid_params(
+                            "Las migraciones deben tener versiones positivas, únicas y en orden ascendente.",
+                        ));
+                    }
+                    reject_vacuum_into(&m.sql)?;
+                    prev_ver = m.version;
+                }
+
+                let db_path = paths
+                    .profile_db_dir(&module_id, &profile_id)
+                    .join(format!("{}.db", p.db));
+                let mut conn = open_db(&db_path, scope, true)?;
+
+                let current_version: u32 = conn
+                    .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error(e, false, false))?;
+
+                if p.target_version < current_version {
+                    return Err(HostError::invalid_params(format!(
+                        "No se permiten downgrades de esquema (actual: {current_version}, solicitado: {}).",
+                        p.target_version
+                    )));
+                }
+
+                let pending: Vec<&MigrationItem> = p
+                    .migrations
+                    .iter()
+                    .filter(|m| m.version > current_version && m.version <= p.target_version)
+                    .collect();
+
+                if pending.is_empty() {
+                    return Ok(json!({
+                        "applied_versions": [],
+                        "current_version": current_version,
+                    }));
+                }
+
+                // Online backup prior to running migrations (SPEC.md §4.3)
+                if db_path.exists() {
+                    let backups_dir = paths.profile_backups_dir(&module_id, &profile_id);
+                    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+                    let backup_path = backups_dir.join(format!("{}_{stamp}.db", p.db));
+                    online_backup_file(&db_path, &backup_path)?;
+                    prune_old_backups(&backups_dir, &p.db);
+                }
+
+                // Install authorizer before running user migration SQL
+                install_authorizer(&conn);
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| map_sqlite_error(e, false, false))?;
+
+                let mut applied = Vec::new();
+                for m in &pending {
+                    tx.execute_batch(&m.sql)
+                        .map_err(|e| map_sqlite_error(e, false, false))?;
+                    applied.push(m.version);
+                }
+                tx.commit().map_err(|e| map_sqlite_error(e, false, false))?;
+
+                // Update PRAGMA user_version internally in Rust
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                let new_version = *applied.last().unwrap_or(&current_version);
+                conn.execute_batch(&format!("PRAGMA user_version = {new_version};"))
+                    .map_err(|e| map_sqlite_error(e, false, false))?;
+                install_authorizer(&conn);
+                check_wal_and_quota(&conn, &db_path, scope)?;
+
+                Ok(json!({
+                    "applied_versions": applied,
+                    "current_version": new_version,
+                }))
+            }
+            "export_file" => {
+                let p: ExportFileParams = serde_json::from_value(params).map_err(|_| {
+                    HostError::invalid_params("Parámetros inválidos para sqlite.export_file.")
+                })?;
+                let scope = scopes.get(&p.db).ok_or_else(|| {
+                    HostError::permission_denied(format!(
+                        "El módulo no tiene permiso sobre la base '{}'.",
+                        p.db
+                    ))
+                })?;
+                let db_path = paths
+                    .profile_db_dir(&module_id, &profile_id)
+                    .join(format!("{}.db", p.db));
+
+                match p.format.as_str() {
+                    "sqlite" => {
+                        if !db_path.exists() {
+                            return Err(HostError::not_found("La base de datos no existe."));
+                        }
+                        let tmp_snap = paths
+                            .temp_files_dir()
+                            .join(format!("export_{}_{}.db", module_id, p.db));
+                        online_backup_file(&db_path, &tmp_snap)?;
+                        let bytes = fs::read(&tmp_snap)
+                            .map_err(|_| HostError::backend("No se pudo leer el respaldo temporal."))?;
+                        let _ = fs::remove_file(&tmp_snap);
+
+                        let saved = save_dialog_atomic(
+                            dialogs.as_ref(),
+                            "Exportar base SQLite",
+                            &format!("{}.db", p.db),
+                            "base.db",
+                            &[".db".to_string()],
+                            &bytes,
+                        )?;
+                        Ok(json!({
+                            "exported": saved.is_some(),
+                            "cancelled": saved.is_none(),
+                        }))
+                    }
+                    "csv" => {
+                        let table = p.table.as_deref().ok_or_else(|| {
+                            HostError::invalid_params(
+                                "Para exportar en formato 'csv' tenés que especificar el parámetro 'table'.",
+                            )
+                        })?;
+                        let conn = open_db(&db_path, scope, false)?;
+                        // Validate table exists in sqlite_master (SPEC.md §4.3)
+                        let exists: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1)",
+                                [table],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| map_sqlite_error(e, false, false))?;
+                        if !exists {
+                            return Err(HostError::not_found(format!(
+                                "La tabla '{table}' no existe en la base '{}'.",
+                                p.db
+                            )));
+                        }
+                        let escaped_ident = format!("\"{}\"", table.replace('"', "\"\""));
+                        let mut stmt = conn
+                            .prepare(&format!("SELECT * FROM {escaped_ident}"))
+                            .map_err(|e| map_sqlite_error(e, false, false))?;
+                        let headers: Vec<String> =
+                            stmt.column_names().into_iter().map(String::from).collect();
+                        let col_count = headers.len();
+
+                        let mut csv = String::new();
+                        csv.push_str(&format_csv_row(&headers));
+                        let mut rows = stmt.query([]).map_err(|e| map_sqlite_error(e, false, false))?;
+                        while let Some(row) = rows.next().map_err(|e| map_sqlite_error(e, false, false))? {
+                            let mut fields = Vec::with_capacity(col_count);
+                            for i in 0..col_count {
+                                let v = row.get_ref(i).map_err(|e| map_sqlite_error(e, false, false))?;
+                                let s = match v {
+                                    ValueRef::Null => String::new(),
+                                    ValueRef::Integer(n) => n.to_string(),
+                                    ValueRef::Real(f) => f.to_string(),
+                                    ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned(),
+                                    ValueRef::Blob(b) => base64::Engine::encode(
+                                        &base64::engine::general_purpose::STANDARD,
+                                        b,
+                                    ),
+                                };
+                                fields.push(s);
+                            }
+                            csv.push_str(&format_csv_row(&fields));
+                        }
+
+                        let saved = save_dialog_atomic(
+                            dialogs.as_ref(),
+                            "Exportar tabla a CSV",
+                            &format!("{table}.csv"),
+                            "export.csv",
+                            &[".csv".to_string()],
+                            csv.as_bytes(),
+                        )?;
+                        Ok(json!({
+                            "exported": saved.is_some(),
+                            "cancelled": saved.is_none(),
+                        }))
+                    }
+                    _ => Err(HostError::invalid_params(
+                        "Formato inválido en export_file (Fase 1 admite 'sqlite' o 'csv').",
+                    )),
+                }
+            }
+            _ => Err(HostError::not_found(format!(
+                "Método desconocido en native.sqlite: '{method}'."
+            ))),
+        }
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al ejecutar hilo de SQLite."))?
+}
+
+fn format_csv_row(fields: &[String]) -> String {
+    let mut line = String::new();
+    for (idx, f) in fields.iter().enumerate() {
+        if idx > 0 {
+            line.push(',');
+        }
+        if f.contains(',') || f.contains('"') || f.contains('\n') || f.contains('\r') {
+            line.push('"');
+            line.push_str(&f.replace('"', "\"\""));
+            line.push('"');
+        } else {
+            line.push_str(f);
+        }
+    }
+    line.push('\n');
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use tempfile::tempdir;
+
+    struct MockDialog(Option<PathBuf>);
+    impl DialogProvider for MockDialog {
+        fn pick_open(
+            &self,
+            _: Option<&str>,
+            _: &[String],
+            _: bool,
+        ) -> HostResult<Option<Vec<PathBuf>>> {
+            Ok(None)
+        }
+        fn pick_save(&self, _: Option<&str>, _: &str, _: &[String]) -> HostResult<Option<PathBuf>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn rw_scopes() -> BTreeMap<String, SqliteScope> {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "principal".to_string(),
+            SqliteScope {
+                mode: SqliteMode::ReadWrite,
+                max_size_mb: 10,
+            },
+        );
+        m
+    }
+
+    #[tokio::test]
+    async fn blocks_vacuum_into_attach_pragma_and_writes_in_query() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+        let dialogs = Arc::new(MockDialog(None));
+
+        // Migrate v1
+        let res = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "migrate",
+            json!({
+                "db": "principal",
+                "target_version": 1,
+                "migrations": [{"version": 1, "sql": "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT UNIQUE);"}]
+            }),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["current_version"], 1);
+
+        // Downgrade rejected
+        let downgrade = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "migrate",
+            json!({"db": "principal", "target_version": 0, "migrations": []}),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await;
+        assert!(downgrade.is_err());
+
+        // VACUUM INTO blocked
+        let vac = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "execute",
+            json!({"db": "principal", "sql": "VACUUM INTO '/tmp/pwn.db'"}),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await;
+        assert_eq!(vac.unwrap_err().code, crate::error::E_PERMISSION_DENIED);
+
+        // ATTACH blocked
+        let att = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "execute",
+            json!({"db": "principal", "sql": "ATTACH DATABASE ':memory:' AS x"}),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await;
+        assert_eq!(att.unwrap_err().code, crate::error::E_PERMISSION_DENIED);
+
+        // INSERT ... RETURNING rejected in query (sqlite3_stmt_readonly)
+        let write_in_query = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "query",
+            json!({"db": "principal", "sql": "INSERT INTO items (name) VALUES ('a') RETURNING id"}),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await;
+        assert_eq!(
+            write_in_query.unwrap_err().code,
+            crate::error::E_PERMISSION_DENIED
+        );
+
+        // UNIQUE constraint maps to E_CONSTRAINT_VIOLATION
+        dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "execute",
+            json!({"db": "principal", "sql": "INSERT INTO items (name) VALUES (?1)", "args": ["cafe"]}),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await
+        .unwrap();
+        let dup = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "execute",
+            json!({"db": "principal", "sql": "INSERT INTO items (name) VALUES (?1)", "args": ["cafe"]}),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await;
+        assert_eq!(dup.unwrap_err().code, E_CONSTRAINT_VIOLATION);
+
+        // Read-only open works without attempting PRAGMA journal_mode = WAL
+        let mut ro = BTreeMap::new();
+        ro.insert(
+            "principal".to_string(),
+            SqliteScope {
+                mode: SqliteMode::ReadOnly,
+                max_size_mb: 10,
+            },
+        );
+        let q = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            ro,
+            "query",
+            json!({"db": "principal", "sql": "SELECT name FROM items"}),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(q["rows"][0][0], "cafe");
+
+        // CSV export validates table against sqlite_master
+        let bad_export = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "export_file",
+            json!({"db": "principal", "format": "csv", "table": "items; DROP TABLE items"}),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await;
+        assert_eq!(bad_export.unwrap_err().code, crate::error::E_NOT_FOUND);
+
+        let csv_dest = dir.path().join("out.csv");
+        let ok_export = dispatch(
+            paths,
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "export_file",
+            json!({"db": "principal", "format": "csv", "table": "items"}),
+            CancellationToken::new(),
+            Arc::new(MockDialog(Some(csv_dest.clone()))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_export["exported"], true);
+        assert!(fs::read_to_string(csv_dest).unwrap().contains("cafe"));
+    }
+}
