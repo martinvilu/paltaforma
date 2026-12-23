@@ -1,23 +1,23 @@
 # Especificación Técnica: `paltaforma` — Plataforma Modular de Aplicaciones Python (Tauri v2 + Pyodide)
 
-**Versión:** 1.6
+**Versión del documento:** 1.7 (revisión del RFC; el versionado SemVer del binario host arranca en `0.1.0` y es independiente del número de revisión de este documento)
 
-**Estado:** Borrador de Arquitectura (RFC)
+**Estado:** Borrador de Arquitectura (RFC) — Fase 1 lista para implementar
 
 **Nombre oficial / binario:** `paltaforma`
 
 **Audiencia objetivo (usuarios finales):** Personas sin conocimientos técnicos que necesitan ejecutar aplicaciones de productividad locales sin instalar Python, gestionar entornos virtuales ni usar la terminal.
 
-**Audiencia objetivo (desarrolladores):** Creadores de módulos Python, autores de plantillas Typst y mantenedores de capacidades nativas en Rust.
+**Audiencia objetivo (desarrolladores):** Creadores de módulos Python y mantenedores del host nativo en Rust.
 
 ## Convenciones Normativas
 
-Las palabras clave en mayúsculas siguen el significado operativo descrito aquí:
+Las palabras clave en mayúsculas siguen este significado operativo:
 
-- **DEBE** / **NO DEBE**: requisito obligatorio para aprobar la especificación o una implementación compatible.
+- **DEBE** / **NO DEBE**: requisito obligatorio para la Fase 1.
 - **PUEDE**: capacidad opcional cuya ausencia no invalida la conformidad.
 
-Este documento usa español neutro (*tú*) de forma uniforme y define términos técnicos en inglés en su primera aparición.
+Este documento usa **español argentino rioplatense con voseo** de forma uniforme (`vos`, `tenés`, `podés`, `guardá`, `usá`, `revisá`) y define los términos técnicos y siglas la primera vez que aparecen.
 
 ---
 
@@ -25,59 +25,58 @@ Este documento usa español neutro (*tú*) de forma uniforme y define términos 
 
 ### 1.1 Propósito y Alcance por Fases
 
-**`paltaforma`** es una aplicación de escritorio multiplataforma (Windows, macOS y Linux) que ejecuta aplicaciones escritas en Python —orientadas a productividad local, procesamiento de archivos elegidos por el usuario, persistencia en SQLite, generación de informes PDF con Typst y consumo controlado de APIs HTTPS— dentro de un entorno aislado en WebAssembly (Pyodide).
+**`paltaforma`** es una aplicación de escritorio multiplataforma (Windows, macOS y Linux) que ejecuta aplicaciones escritas en Python —orientadas a productividad local, importación de archivos elegidos por el usuario, persistencia en SQLite, exportación de informes PDF con **Typst** (motor de maquetación tipográfica) y consumo controlado de APIs HTTPS— dentro de un entorno aislado en **Pyodide** (CPython compilado a WebAssembly).
 
-Para evitar construir una plataforma completa antes de validar una primera aplicación real, esta especificación se divide en **tres fases**:
+Esta especificación se organiza en tres fases:
 
-- **Fase 1 (Núcleo v1 — alcance normativo de este documento):** Un único host Tauri v2, perfil `"default"` por aplicación, un *Dedicated Web Worker* por aplicación abierta, proxy IPC en el hilo principal con `instance_token`, `native.sqlite`, `native.typst` básico (PDF 1.7, `a4`/`us-letter`, exportación al visor del SO), `native.net` (HTTPS con lista blanca y anti-SSRF completo), `native.files` (*Powerbox* efímero con escritura atómica), interfaz declarativa, instalación desde `.zip` local con aviso de confianza, respaldo `.appbackup` en ZIP plano y un único flujo de CI/CD del host.
-- **Fase 2 (Expansión — Apéndice A):** Perfiles múltiples concurrentes, suspensión por inactividad, *watchdog*, `render_from_sqlite`, `print_profile.json`, PDF/A y PDF/UA, `print_native`, `net_cache`, `auth_profiles`, `allow_user_urls`, `private_storage_mb`, arrastrar y soltar (*Drag & Drop*), `.appbackup` cifrado, registro remoto `registry.json` firmado y actualizador automático.
-- **Fase 3 (Ecosistema — Apéndice A):** Enlaces `paltaforma://`, accesos directos de escritorio, paleta `Ctrl+K`, bandeja del sistema (*System Tray*), `sandboxed_iframe`, carpetas persistentes (`folder_id`), paquetes Typst `@preview/*` cacheados, *sidecars* nativos y acceso opcional a hosts locales (`allowed_local_hosts`).
+- **Fase 1 (Núcleo mínimo — alcance normativo de este documento):** Un único host Tauri v2, perfil `"default"` (mostrado en UI como *"Principal"*), un máximo acotado de *Dedicated Web Workers* (hilos aislados del navegador sin acceso al DOM), aprovisionamiento inicial (*one-time bootstrap*) de Pyodide y *wheels* verificados por SHA-256, proxy IPC (*Inter-Process Communication*) en el hilo principal con `instance_token`, y cinco módulos nativos *in-tree* despachados por un `enum` tipado en Rust: `native.sqlite`, `native.typst` (solo plantillas integradas `@platform/table:1.0` y `@platform/report:1.0` a PDF 1.7 en `a4`/`us-letter`), `native.net` (HTTPS con lista blanca de hosts exactos y bloqueo anti-SSRF), `native.files` (patrón *Powerbox* de solo lectura + helper interno de guardado atómico) y `native.host` (progreso, notificaciones y preferencias básicas). Incluye interfaz declarativa, instalación desde `.zip` local con aviso de confianza, respaldo `.appbackup` en ZIP plano y un único flujo de CI/CD del host.
+- **Fase 2 (Expansión — Apéndice A):** Perfiles múltiples concurrentes, suspensión por inactividad, *watchdog*, `render_from_sqlite`, plantillas Typst personalizadas (`templates/*.typ`), vista previa SVG, `print_profile.json`, PDF/A, PDF/UA, impresión nativa, `write_handle`, `capability_call_binary`, `net_cache`, `auth_profiles`, `allow_user_urls`, arrastrar y soltar (*Drag & Drop*), `.appbackup` cifrado y registro remoto firmado.
+- **Fase 3 (Ecosistema — Apéndice A):** Enlaces `paltaforma://`, paleta `Ctrl+K`, bandeja del sistema (*System Tray*), `sandboxed_iframe`, carpetas persistentes (`folder_id`), paquetes Typst `@preview/*`, *sidecars* (procesos nativos externos) y acceso opcional a hosts locales (`allowed_local_hosts`).
 
-**Aplicación piloto objetivo (por confirmar en el repositorio):** El caso de referencia de este documento es `org.ejemplo.gestor-gastos` (*Gestor de Gastos*), limitado en Fase 1 a tres vistas declarativas (`registrar`, `importar`, `historial`), SQLite local, consulta HTTPS de cotización e informe PDF en `a4`. Los subsistemas de Fase 1 se justifican por este caso concreto; antes de iniciar Fase 2, el equipo **DEBE** confirmar las 1–2 aplicaciones reales que motiven cada extensión.
+**Aplicación piloto:** El caso de referencia de Fase 1 es `org.ejemplo.gestor-gastos` (*Gestor de Gastos*), cuyo código completo vive en [examples/gestor-gastos/main.py](file:///home/mrtin/dev/paltaforma/examples/gestor-gastos/main.py). Antes de iniciar Fase 2 se documentarán las aplicaciones concretas que justifiquen cada extensión.
 
 **Fuera de alcance:** `paltaforma` no incluye subsistema de IA integrado (`native.llm`) ni módulo genérico `native.crypto` expuesto a Python.
 
 ### 1.2 Decisiones Arquitectónicas No Negociables
 
-1. **Aislamiento por defecto:** El código Python se ejecuta en WebAssembly (Pyodide) dentro de un *Dedicated Web Worker*, sin acceso directo al sistema de archivos, red externa, variables de entorno ni secretos del SO.
-2. **Frontera de seguridad real:** La única frontera de confianza es el `CapabilityBroker` en Rust autenticado por un `instance_token` emitido por el host. Las verificaciones estáticas en CI (como `ruff`) ayudan a detectar errores tempranos, pero **NO DEBEN** tratarse como barreras de seguridad.
+1. **Aislamiento por defecto:** El código Python corre en WebAssembly (Pyodide) dentro de un *Dedicated Web Worker*, sin acceso directo al sistema de archivos, red externa, variables de entorno ni secretos del SO.
+2. **Base de Cómputo Confiable (TCB) explícita:** La frontera de seguridad se apoya en dos componentes del host: (a) el `CapabilityBroker` en Rust autenticado por `instance_token` y (b) el **WebView principal** (shell + renderizador declarativo), que **forma parte de la TCB**. Por eso, cualquier vector XSS (*Cross-Site Scripting*) en el renderizador declarativo **DEBE** tratarse como vulnerabilidad crítica. Las validaciones estáticas en CI (como `ruff`) ayudan a detectar errores tempranos, pero **NO DEBEN** tratarse como barreras de seguridad.
 3. **Prohibición de carga dinámica *in-process* de terceros (`.dll`/`.so`/`.dylib`):** Ningún módulo externo puede cargar librerías dinámicas dentro del proceso del host.
-4. **Persistencia fuera del WebView:** Los datos duraderos residen en archivos SQLite nativos gestionados por Rust, nunca en memoria volátil del navegador embebido (`MEMFS`/`IDBFS`).
-5. **IPC asíncrono:** Todas las llamadas entre Python y el host son asíncronas (`async`/`await`) para mantener compatibilidad entre WebView2 (Windows), WKWebView (macOS) y WebKitGTK (Linux) sin depender de `SharedArrayBuffer`.
-6. **Portabilidad sin dependencia propietaria:** Todo dato duradero de una aplicación **DEBE** poder respaldarse en `.appbackup` y exportarse en formatos abiertos (`.db`, `.csv`, `.jsonl`, `.pdf`).
-7. **Generación de PDF con Typst *in-tree*:** El host compila Typst directamente en Rust (sin Chromium *headless*, LibreOffice ni LaTeX) para producir PDF deterministas y sin dependencias externas de maquetación.
-8. **Acceso a red y archivos mediado por el host (Patrón *Powerbox*):** Toda petición externa pasa por `native.net` (solo HTTPS, lista blanca explícita y bloqueo anti-SSRF) y todo acceso a archivos locales nace de una selección explícita del usuario mediante `native.files`, entregando solo *handles* (identificadores opacos).
+4. **Persistencia fuera del WebView:** Los datos duraderos viven en archivos SQLite nativos gestionados por Rust, nunca en los sistemas de archivos virtuales del navegador (`MEMFS`/`IDBFS`, volátiles o sujetos a cuotas del WebView).
+5. **IPC asíncrono:** Todas las llamadas entre Python y el host son asíncronas (`async`/`await`) para funcionar igual en WebView2 (Windows), WKWebView (macOS) y WebKitGTK (Linux) sin requerir `SharedArrayBuffer` (memoria compartida entre hilos que exige cabeceras COOP/COEP).
+6. **Portabilidad:** Todo dato duradero de una aplicación **DEBE** poder respaldarse en `.appbackup` y exportarse en formatos abiertos (`.db`, `.csv`, `.pdf`).
+7. **Generación de PDF con Typst *in-tree*:** El host compila Typst directamente en Rust (sin Chromium *headless*, LibreOffice ni LaTeX) para generar PDF reproducibles cuando se fijan versión exacta de Typst, fuentes estáticas embebidas y `options.fixed_date`.
+8. **Acceso mediado por el host (Patrón *Powerbox*):** En *Powerbox*, una app no recibe permisos globales; solo accede a los recursos que vos elegís explícitamente en un diálogo del sistema. Toda salida a Internet pasa por `native.net` (solo HTTPS, lista blanca y anti-SSRF —*Server-Side Request Forgery*—) y toda lectura local nace de `native.files` entregando solo *handles* (identificadores opacos).
 
 ### 1.3 Alternativas Consideradas y Compromisos
 
 | Alternativa | Ventaja principal | Motivo de descarte o compromiso |
 | --- | --- | --- |
-| **Tauri v2 + Pyodide (elegida)** | Un único instalador liviano, aislamiento WASM nativo y ausencia de procesos Python por aplicación. | Restringe dependencias a paquetes puros o compilados para el *lockfile* de Pyodide; exige gestionar memoria de 32 bits (`wasm32`) y arranque en frío de Pyodide. |
-| **CPython nativo empaquetado (PyInstaller / Briefcase / sidecar)** | Compatibilidad con extensiones C arbitrarias y menor latencia de arranque. | Multiplica el tamaño por app, complica el firmado/notarización y carece de aislamiento WASM por defecto. |
-| **Aplicación web / PWA** | Despliegue sin instalador de escritorio. | Sin SQLite nativo confiable fuera de cuotas del navegador, sujeta a CORS y sin acceso controlado a archivos/TLS desde Rust. |
+| **Tauri v2 + Pyodide (elegida)** | Un único instalador (sin empaquetar un proceso Python por app) y aislamiento mediante WebAssembly. | Restringe dependencias a *wheels* puros (`py3-none-any`) o compilados para el *lockfile* de Pyodide; exige gestionar memoria `wasm32` y descarga inicial (*bootstrap*). |
+| **CPython nativo empaquetado (PyInstaller / Briefcase / *sidecar*)** | Soporta extensiones C arbitrarias y arranque más rápido. | Aumenta el tamaño por app, complica firmado/notarización y no provee aislamiento WebAssembly por defecto. |
+| **Aplicación web / PWA (*Progressive Web App*)** | Despliegue sin instalador de escritorio. | Sin archivo SQLite nativo (sujeta a cuotas y evicción del navegador), limitada por CORS (*Cross-Origin Resource Sharing*) y sin acceso controlado a archivos/TLS desde Rust. |
 
 ---
 
-## 2. Arquitectura del Sistema (Fase 1)
+## 2. Arquitectura del Sistema
 
 ### 2.1 Diagrama de Capas e IPC
 
-En Tauri v2, las primitivas IPC (`invoke`) existen únicamente en el contexto de la ventana principal del WebView, **no** dentro de un `DedicatedWorkerGlobalScope`. Por ello, todo tráfico entre el Worker y Rust **DEBE** pasar por un proxy en el hilo principal del WebView usando `postMessage`.
+En Tauri v2, las primitivas IPC (`invoke`) existen solo en el contexto de la ventana principal del WebView, **no** dentro de un `DedicatedWorkerGlobalScope`. Todo tráfico entre el Worker y Rust **DEBE** pasar por un proxy `postMessage` en el hilo principal del WebView.
 
 ```text
 +-------------------------------------------------------------------------+
 |                    HOST NATIVO `paltaforma` (Rust / Tauri v2)           |
 |                                                                         |
 |  +-------------------------------------------------------------------+  |
-|  |  WebView Principal (UI Shell + Proxy IPC)                         |  |
-|  |  - Lanzador simple con búsqueda                                   |  |
-|  |  - Renderizador UI Declarativa (incl. selector de archivos)       |  |
-|  |  - Visor/modal de vista previa PDF (SVG + "Guardar PDF")          |  |
+|  |  WebView Principal (TCB: UI Shell + Proxy IPC)                    |  |
+|  |  - Lanzador simple con búsqueda y estado de bootstrap             |  |
+|  |  - Renderizador UI Declarativa (HTML crudo prohibido; PNG only)   |  |
 |  |  - Proxy `postMessage` <-> Tauri `invoke` (inyecta instance_token)|  |
 |  +-------------------------------+-----------------------------------+  |
-|                                  | postMessage (transferables)          |
+|                                  | postMessage (sin instance_token)     |
 |  +-------------------------------v-----------------------------------+  |
-|  |  Dedicated Web Worker (1 por app abierta; perfil "default")       |  |
+|  |  Dedicated Web Worker (máx. 1 en primer plano + 1 en espera)      |  |
 |  |  - Runtime Pyodide (CPython WASM)                                 |  |
 |  |  - Paquete inyectado `host_sdk` (importado como `host`)           |  |
 |  |  - Código y dependencias del Módulo Python                        |  |
@@ -86,69 +85,95 @@ En Tauri v2, las primitivas IPC (`invoke`) existen únicamente en el contexto de
 |                                  |  el proxy del WebView Principal)     |
 |                                  v                                      |
 |  +-------------------------------------------------------------------+  |
-|  |  Capability Broker (Rust)                                         |  |
+|  |  CapabilityBroker (Rust)                                          |  |
 |  |  - Emite y valida `instance_token` (CSPRNG) -> (module_id,perfil) |  |
 |  |  - Verifica permisos (`GrantedScopes`) y cuotas por llamada       |  |
 |  |  - Resuelve handles opacos (`db_alias`, `file_handle`)            |  |
-|  |  - Registra logs rotativos saneados                               |  |
+|  |  - Despacha por `enum NativeCapability` (sin trait dinámico)      |  |
 |  +-------------------------------+-----------------------------------+  |
 |                                  |                                      |
 |  +-------------------------------v-----------------------------------+  |
 |  |  Módulos Nativos In-Tree (Rust)                                   |  |
-|  |  - `native.sqlite` (rusqlite bundled, FTS5, JSON1)                |  |
-|  |  - `native.typst`  (Typst >= 0.14, PlatformWorld aislado)         |  |
-|  |  - `native.net`    (reqwest + rustls, anti-SSRF, DNS pinning)     |  |
-|  |  - `native.files`  (tauri-plugin-dialog, Powerbox, atomic save)   |  |
-|  |  - `native.host`   (ui.progress/notify, app.settings/ui_state)    |  |
+|  |  - `native.sqlite` (rusqlite bundled)                             |  |
+|  |  - `native.typst`  (Typst exacto, plantillas @platform/*)         |  |
+|  |  - `native.net`    (reqwest + rustls, anti-SSRF)                  |  |
+|  |  - `native.files`  (tauri-plugin-dialog, Powerbox lectura)        |  |
+|  |  - `native.host`   (ui.*, app.profile_name / settings_*)          |  |
 |  +-------------------------------------------------------------------+  |
 +-------------------------------------------------------------------------+
 ```
 
-**Prevención de suplantación de identidad (`instance_token`):** Al lanzar una instancia de aplicación, Rust genera un `instance_token` aleatorio criptográfico (CSPRNG, 256 bits) y lo vincula internamente a la tupla `(module_id, profile_id)`. El Worker **NO DEBE** enviar `module_id` ni `profile_id` como campos autoritativos. El proxy del hilo principal adjunta el `instance_token` asignado al canal `Worker` correspondiente; el `CapabilityBroker` resuelve `(module_id, profile_id)` exclusivamente del lado de Rust.
+**Prevención de suplantación (`instance_token`) y aislamiento del proxy:**
 
-### 2.2 Estructura de Directorios en Disco del Usuario
+- Al abrir una aplicación, Rust genera un `instance_token` aleatorio con **CSPRNG** (*Cryptographically Secure Pseudo-Random Number Generator*, 256 bits) vinculado internamente a `(module_id, "default")`.
+- El mensaje `Worker -> Proxy` **NO DEBE** incluir `instance_token`, `module_id` ni `profile_id`.
+- El proxy del hilo principal guarda el mapeo `Worker -> instance_token` dentro de un `Map` privado en clausura JS (no expuesto en `window`), **elimina/sobrescribe** cualquier campo `instance_token` enviado por el Worker y adjunta el token verdadero al invocar Tauri (`capability_call`).
+- El `CapabilityBroker` resuelve `(module_id, profile_id)` exclusivamente del lado de Rust.
 
-Todos los datos se almacenan bajo `app_data_dir` del SO (resuelto por Tauri):
+**Límite de Workers activos:** En Fase 1 el host mantiene como máximo **1 Worker en primer plano** y **1 Worker tibio en segundo plano** (total máximo 2). Al abrir una tercera aplicación, el host ejecuta `on_unload()` (timeout **2 s**), cierra conexiones SQLite, invalida *handles* efímeros y llama a `worker.terminate()`.
+
+### 2.2 Aprovisionamiento Inicial (*One-Time Bootstrap*)
+
+Para mantener el instalador de `paltaforma` chico sin perder operación offline posterior, Fase 1 usa **descarga inicial única (*one-time bootstrap*)** controlada por el host en Rust:
+
+1. El binario `paltaforma` embebe un **manifiesto fijado** (`runtime-lock.json`) con URLs HTTPS exactas, tamaños esperados y hashes SHA-256 de:
+   - La distribución core de Pyodide (`pyodide.asm.wasm`, `pyodide.js`, stdlib).
+   - El *lockfile* de *wheels* base (`pydantic`, `pydantic-core` compilado para `wasm32`, `python-dateutil`, etc.).
+2. En el primer arranque (o si falta algún archivo / falla su SHA-256), el shell muestra una pantalla simple de preparación inicial (*"Descargando entorno Python por única vez..."*) con progreso en bytes y botón **Cancelar**.
+3. Rust descarga cada artefacto por HTTPS (TLS 1.2+, validación anti-SSRF), verifica el **SHA-256** en *streaming* antes de moverlo atómicamente a `runtime/pyodide/` o `runtime/wheels_cache/`. Si falla la red o el hash no coincide, borra el archivo temporal, muestra un error claro y ofrece **Reintentar** (ninguna app Python arranca hasta completar el *bootstrap*).
+4. **Presupuesto de disco:** Aprox. **60–120 MB** en `app_data_dir/runtime/`. Una vez completado, toda apertura de aplicaciones funciona **100% offline**.
+5. **Dependencias de un módulo `.zip`:** En Fase 1, un módulo solo puede declarar paquetes ya presentes en el *lockfile* del host (`runtime/wheels_cache/`). Si declara un paquete no incluido, la instalación se rechaza con un aviso claro.
+
+### 2.3 Estructura de Directorios en Disco
+
+Todos los datos residen bajo `app_data_dir` del SO (resuelto por Tauri):
 
 ```text
 <app_data_dir>/
 ├── config/
 │   ├── settings.json               # Preferencias globales no secretas (tema, idioma, papel por defecto)
-│   └── permissions.db              # Base interna del host (permisos aprobados, lista de apps instaladas)
+│   └── permissions.json            # Apps instaladas y permisos aprobados (escritura atómica)
 ├── runtime/
-│   ├── pyodide/                    # Distribución core fijada de Pyodide (verificada por SHA-256)
-│   ├── wheels_cache/               # Caché global de wheels verificados por SHA-256
-│   └── typst/
-│       └── fonts/                  # Fuentes estáticas OFL embebidas o cacheadas
+│   ├── pyodide/                    # Distribución core de Pyodide verificada por SHA-256
+│   └── wheels_cache/               # Wheels verificados por SHA-256 (lockfile del host)
 ├── temp/
-│   └── handles/                    # Staging efímero; se limpia al cerrar cada instancia y al iniciar el host
+│   └── files/                      # Archivos temporales del host; se limpian al cerrar e iniciar
 ├── modules/
 │   └── <module_id>/
 │       ├── versions/
-│       │   └── <version>/          # Código extraído y templates/
+│       │   └── <version>/          # Código extraído (src/, main.py, assets/icon.png)
 │       ├── manifest.toml           # Copia verificada de module.toml activo
 │       └── profiles/
-│           └── default/            # Fase 1 usa únicamente "default"
+│           └── default/            # Fase 1 usa únicamente "default" (etiqueta visible: "Principal")
 │               ├── db/             # Archivos SQLite (<alias>.db)
-│               ├── backups/        # Respaldos previos a migraciones
-│               ├── app_settings.json # Configuración funcional propia de la aplicación
-│               └── ui_state.json   # Preferencias básicas de vista/filtros
+│               ├── backups/        # Respaldos previos a migraciones (máx. últimos 3)
+│               └── app_settings.json # Preferencias propias de la app (escritura atómica, máx. 256 KB)
 └── logs/
     └── host.log                    # Logs rotativos saneados (sin secretos ni rutas sensibles en UI)
 ```
 
 `config/settings.json` **NO DEBE** almacenar claves secretas, tokens ni contraseñas.
 
-### 2.3 Protocolo de Comunicación (Envelope IPC)
+### 2.4 Protocolo de Comunicación (`capability_call`)
 
-Todas las llamadas del Worker pasan por el proxy del hilo principal hacia dos comandos Tauri:
+Fase 1 utiliza un único comando Tauri JSON: `capability_call` (con tope de **2 MB** por mensaje). No se incluye `capability_call_binary` ni *framing* binario propio en Fase 1 (se reservan `tauri::ipc::Response` e `InvokeBody::Raw` para Fase 2 si alguna app los necesita).
 
-1. `capability_call` (JSON UTF-8 para llamadas estructuradas).
-2. `capability_call_binary` (canal binario con transferencia de `ArrayBuffer`).
+**Mensaje `Worker -> Proxy` (sin identidad):**
 
-#### 2.3.1 Canal JSON (`capability_call`)
+```json
+{
+  "request_id": "req_01J9X8Z7Y6W5V4",
+  "capability": "native.sqlite",
+  "method": "query",
+  "params": {
+    "db": "principal",
+    "sql": "SELECT id, concepto, monto FROM gastos WHERE mes = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+    "args": ["2026-12", 51, 0]
+  }
+}
+```
 
-**Petición enviada del proxy a Rust (`CapabilityRequest`):**
+**Mensaje `Proxy -> Rust` (`CapabilityRequest`, el proxy inyecta `instance_token`):**
 
 ```json
 {
@@ -159,7 +184,7 @@ Todas las llamadas del Worker pasan por el proxy del hilo principal hacia dos co
   "params": {
     "db": "principal",
     "sql": "SELECT id, concepto, monto FROM gastos WHERE mes = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
-    "args": ["2026-12", 50, 0]
+    "args": ["2026-12", 51, 0]
   }
 }
 ```
@@ -193,62 +218,60 @@ Todas las llamadas del Worker pasan por el proxy del hilo principal hacia dos co
 }
 ```
 
-#### 2.3.2 Canal Binario (`capability_call_binary`)
+**Excepción en Python (`host_sdk`):** Cuando `ok` es `false`, `host_sdk` **DEBE** lanzar `host.HostError(code, message, recoverable, details)` para que el módulo pueda capturar códigos específicos (por ejemplo `except host.HostError as exc: if exc.code == "E_OFFLINE": ...`).
 
-Para evitar codificar bytes en Base64 y reducir copias entre hilos, `capability_call_binary` **DEBE** usar un encabezado de longitud fija en *little-endian* seguido de JSON UTF-8 y el cuerpo binario crudo:
+**Códigos de error estándar:**
 
-```text
-[ 4 bytes: uint32 LE = header_len ] [ header_len bytes: JSON UTF-8 ] [ resto: bytes crudos ]
-```
-
-- **En la petición:** el JSON del encabezado tiene la misma estructura que `CapabilityRequest` (`request_id`, `instance_token`, `capability`, `method`, `params`); el cuerpo binario es opcional (0 bytes para lecturas como `read_bytes`).
-- **En la respuesta:** el JSON del encabezado contiene `{ "request_id", "ok", "meta" }` si tiene éxito (con los bytes crudos a continuación), o `{ "request_id", "ok": false, "error": { ... } }` con 0 bytes de cuerpo si falla.
-- **Transferencia entre Worker e hilo principal:** ambos sentidos **DEBEN** pasar el `ArrayBuffer` en la lista `transfer` de `postMessage` para evitar duplicar el buffer en memoria.
-- **Tamaño máximo de fragmento por defecto:** **2 MB** por llamada en operaciones de streaming (`read_bytes`/`write_bytes`). Operaciones completas de pequeño tamaño (`export_snapshot`, `render_pdf`) aceptan hasta **15 MB** por defecto.
-
-#### 2.3.3 Códigos de Error Estándar del Host
-
-- `E_PERMISSION_DENIED`: El módulo intentó usar una capacidad, host o recurso no autorizado.
+- `E_PERMISSION_DENIED`: Capacidad, método HTTP, host o recurso no autorizado.
 - `E_INVALID_PARAMS`: Esquema de parámetros inválido o `instance_token` desconocido.
-- `E_NOT_FOUND`: Recurso, plantilla, método o capacidad inexistente.
+- `E_NOT_FOUND`: Recurso, método o capacidad inexistente.
 - `E_QUOTA_EXCEEDED`: Se superó un límite de disco, filas, páginas PDF o tamaño de payload.
 - `E_TIMEOUT`: La operación excedió el tiempo máximo permitido.
 - `E_CANCELLED`: Cancelada por el usuario o por cierre de la instancia.
-- `E_RENDER_ERROR`: Error de sintaxis o maquetación en Typst (línea y mensaje saneado).
-- `E_HOST_NOT_ALLOWED`: La URL solicitada no coincide con `[permissions.net].allowed_hosts`.
+- `E_RENDER_ERROR`: Error al compilar o exportar el PDF con Typst (mensaje saneado).
+- `E_HOST_NOT_ALLOWED`: La URL no coincide con `[permissions.net].allowed_hosts`.
 - `E_SSRF_BLOCKED`: El host resolvió hacia una dirección IP no global, privada, *loopback*, *link-local* o reservada.
 - `E_UNSUPPORTED_SCHEME`: Protocolo distinto de `https://`.
-- `E_REDIRECT_BLOCKED`: Redirección a dominio no autorizado, degradación a HTTP o exceso de saltos.
-- `E_OFFLINE`: No hay conectividad disponible para completar la petición externa.
-- `E_FILE_HANDLE_EXPIRED`: El *handle* expiró, ya fue consumido (`write_handle`) o se cerró la instancia.
+- `E_REDIRECT_BLOCKED`: Redirección a host no autorizado, degradación a HTTP o exceso de saltos.
+- `E_OFFLINE`: No hay conectividad disponible.
+- `E_FILE_HANDLE_EXPIRED`: El `file_handle` venció o se cerró la instancia.
 - `E_FILE_TYPE_NOT_ALLOWED`: La extensión o firma binaria (*magic bytes*) no coinciden con lo permitido.
-- `E_BACKEND_ERROR`: Fallo interno del motor nativo (error SQL, TLS o restricción `UNIQUE`).
+- `E_CONSTRAINT_VIOLATION`: Restricción de integridad SQL (por ejemplo `UNIQUE` o `FOREIGN KEY`), con `details.sqlite_code`.
+- `E_BACKEND_ERROR`: Fallo del motor nativo o de E/S subyacente (error de sintaxis SQL, fallo TLS, error de disco).
 
 ---
 
-## 3. Modelo de Seguridad, CSP y Permisos
+## 3. Modelo de Seguridad, CSP y Plataforma
 
-1. **Handles opacos (cero rutas reales):** Ningún módulo Python ni plantilla Typst recibe rutas absolutas del SO. Solo manipulan alias declarados (por ejemplo `"principal"`) o tokens efímeros (`file_handle`, `write_handle`).
-2. **Políticas CSP explícitas por contexto:** Las respuestas de recursos del host **DEBEN** emitir cabeceras HTTP `Content-Security-Policy` por superficie (los Workers no heredan de forma consistente la CSP del documento padre en todos los motores WebView):
-   - **WebView principal (shell):**
-     ```http
-     Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' <local-runtime-scheme>:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost <local-runtime-scheme>:; object-src 'none'; frame-ancestors 'none';
-     ```
-   - **Dedicated Web Worker (Pyodide):**
-     ```http
-     Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval' <local-runtime-scheme>:; connect-src 'self' <local-runtime-scheme>:; object-src 'none';
-     ```
-     El esquema local personalizado (`<local-runtime-scheme>`, por ejemplo `paltaforma-rt://`) sirve únicamente archivos inmutables de `runtime/pyodide/`, `runtime/wheels_cache/` y el código del módulo activo. Esta regla permite que Pyodide cargue `pyodide.asm.wasm` y la librería estándar con `fetch()` mientras bloquea toda conexión externa (`http:`, `https:`, `ws:`, `wss:`).
-3. **Consentimiento comprensible:** Al instalar un módulo, el host traduce los bloques de `[permissions.*]` a frases claras antes de aceptar:
+1. **Handles opacos (cero rutas reales):** Ningún módulo Python recibe rutas absolutas del SO. Solo manipula alias declarados (por ejemplo `"principal"`) o `file_handle` efímeros.
+2. **Esquema local concreto y CSP por contexto:**
+   - El host registra el esquema personalizado **`paltaforma-rt`**, cuyo origen efectivo depende del motor WebView en Tauri v2:
+     - **Windows (WebView2):** `http://paltaforma-rt.localhost`
+     - **macOS (WKWebView) y Linux (WebKitGTK):** `paltaforma-rt://localhost`
+   - **Aislamiento por instancia en el esquema:** Toda ruta de código de módulo bajo `paltaforma-rt` **DEBE** incluir un prefijo efímero aleatorio de sesión (`/inst/<ephemeral_prefix>/...`) validado en Rust, para que el Worker de la app A no pueda leer con `fetch()` archivos de la app B.
+   - **Cabeceras HTTP `Content-Security-Policy` por superficie** (los Workers no heredan de forma consistente la CSP del documento padre):
+     - **WebView principal (shell):**
+       ```http
+       Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob: http://paltaforma-rt.localhost paltaforma-rt://localhost; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://paltaforma-rt.localhost paltaforma-rt://localhost; object-src 'none'; frame-ancestors 'none';
+       ```
+     - **Dedicated Web Worker (Pyodide):**
+       ```http
+       Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval' http://paltaforma-rt.localhost paltaforma-rt://localhost; connect-src 'self' http://paltaforma-rt.localhost paltaforma-rt://localhost; object-src 'none';
+       ```
+   - El esquema `paltaforma-rt` bloquea `http:`, `https:`, `ws:` y `wss:` externos dentro del Worker, pero permite cargar `pyodide.asm.wasm` y los *wheels* locales mediante `fetch()`.
+3. **Mitigación XSS en el WebView principal (TCB):**
+   - El renderizador de `markdown` **DEBE** deshabilitar HTML crudo y aplicar lista blanca de esquemas de enlace (solo `https://` y `mailto:`, bloqueando `javascript:` y `data:`).
+   - En Fase 1 los íconos de módulo **DEBEN** ser únicamente **PNG** (`<= 128 KB`, validado por *magic bytes*). No se admiten íconos SVG ni SVG inline controlado por módulos.
+4. **Resumen de permisos en lenguaje claro:** Al instalar un módulo, el host genera las frases de consentimiento desde `GrantedScopes` (el campo `description` del manifiesto se muestra como contexto adicional, nunca reemplaza el texto generado por el host):
    - `[permissions.sqlite.principal]` -> *"Guardar datos propios en tu equipo (hasta 200 MB)."*
    - `[permissions.typst]` -> *"Generar informes en PDF con tus datos (sin acceso a Internet ni a otros archivos)."*
-   - `[permissions.net]` -> *"Consultar datos por HTTPS únicamente en: `api.dolarapi.com`."* (Si declara métodos de escritura, agrega: *"y enviar datos hacia..."*.)
-   - `[permissions.files]` -> *"Abrir únicamente los archivos CSV, TXT o PDF que elijas con el selector (hasta 25 MB) y guardar archivos cuando lo indiques."*
-4. **Revocación inmediata:** El usuario **PUEDE** revocar permisos de un módulo en cualquier momento desde Ajustes. El `CapabilityBroker` verifica `GrantedScopes` en cada `dispatch` e invalida *handles* afectados.
-5. **Paridad de plataforma en Fase 1:**
-   - **Linux:** El host **DEBE** declarar compatibilidad con `libwebkit2gtk-4.1-dev` (no mezclar con 4.0) en CI y documentación de empaquetado.
-   - **macOS:** Fase 1 define explícitamente si se distribuye **sin** *App Sandbox* (solo *Hardened Runtime* para notarización) o **con** *App Sandbox*; los *entitlements* finales **DEBEN** fijarse antes de publicar instaladores.
-   - **Windows:** Las peticiones HTTPS de `native.net` en Fase 1 respetan `HTTPS_PROXY`/`ALL_PROXY`; la integración con proxies WinINET/PAC/WPAD queda documentada como limitación conocida hasta Fase 2.
+   - `[permissions.net]` -> *"Consultar datos por HTTPS únicamente en: `api.dolarapi.com`."*
+   - `[permissions.files]` -> *"Abrir únicamente los archivos CSV o TXT que elijas con el selector (hasta 25 MB)."*
+5. **Revocación inmediata:** Podés revocar permisos en cualquier momento desde Ajustes. El `CapabilityBroker` verifica `GrantedScopes` en cada llamada e invalida *handles* afectados.
+6. **Paridad de plataforma:**
+   - **Linux:** El host **DEBE** compilar contra `libwebkit2gtk-4.1-dev` (no mezclar con `4.0`).
+   - **macOS (TBD antes de publicar instaladores):** Elegir distribución sin *App Sandbox* (solo *Hardened Runtime*, entorno endurecido requerido para notarización) o con *App Sandbox*, y fijar los *entitlements* finales en esta sección antes del primer release público.
+   - **Windows:** En Fase 1, `native.net` soporta proxies configurados por `HTTPS_PROXY`/`ALL_PROXY` (ver §6.1). La integración con proxies del sistema WinINET/PAC/WPAD queda diferida a Fase 2.
 
 ---
 
@@ -256,265 +279,191 @@ Para evitar codificar bytes en Base64 y reducir copias entre hilos, `capability_
 
 ### 4.1 Justificación y Arquitectura
 
-El módulo `sqlite3` compilado dentro de Pyodide utiliza `MEMFS`/`IDBFS`, sujeto a volatilidad, cuotas del WebView y el límite de direccionamiento de 32 bits (`wasm32`). Por ello, `sqlite3` interno **PUEDE** usarse solo para cachés efímeras en memoria; toda persistencia real **DEBE** usar `native.sqlite`.
+El módulo `sqlite3` de Pyodide usa `MEMFS`/`IDBFS`, por lo que **PUEDE** usarse solo para cachés en memoria; toda persistencia duradera **DEBE** usar `native.sqlite`.
 
-- **Motor:** `rusqlite` con característica `bundled`, extensiones `FTS5` y `JSON1` activadas.
-- **Concurrencia (Fase 1):** Una conexión serializada por base de datos abierta dentro de `tokio::task::spawn_blocking`. (Un pool `r2d2` lector/escritor queda diferido a Fase 2 solo si se mide contención real.)
-- **Configuración obligatoria al abrir cada `.db`:**
-  - `PRAGMA journal_mode = WAL;`
-  - `PRAGMA synchronous = NORMAL;`
-  - `PRAGMA foreign_keys = ON;`
-  - `PRAGMA busy_timeout = 5000;`
-  - `PRAGMA trusted_schema = OFF;`
-  - `PRAGMA max_page_count = <cuota_en_paginas>;` (calculado desde `max_size_mb` antes de cada apertura).
+- **Motor:** `rusqlite` compilado con `bundled` (sin librerías externas del SO).
+- **Concurrencia:** Una conexión serializada por base de datos abierta dentro de `tokio::task::spawn_blocking`.
+- **Configuración al abrir:**
+  - En aperturas `read_write`: ejecutar `PRAGMA journal_mode = WAL;`, `PRAGMA synchronous = NORMAL;`, `PRAGMA foreign_keys = ON;`, `PRAGMA busy_timeout = 5000;`, `PRAGMA trusted_schema = OFF;` y `PRAGMA max_page_count = <cuota_en_paginas>;`.
+  - En aperturas `read_only` (`OpenFlags::SQLITE_OPEN_READ_ONLY`): **NO DEBE** ejecutarse `PRAGMA journal_mode = WAL;` (fallaría con `SQLITE_READONLY`). Si la base todavía no existe, devuelve `E_NOT_FOUND`. Se aplican `foreign_keys = ON`, `busy_timeout = 5000` y `trusted_schema = OFF`.
 
-### 4.2 Restricciones de Seguridad y Límites de Recursos
+### 4.2 Restricciones de Seguridad y Límites
 
-- **Parámetros enlazados obligatorios:** La API acepta `sql` y `args` por separado. Los módulos **NO DEBEN** interpolar entradas no confiables dentro de la cadena `sql`.
-- **Bloqueos en `Connection::authorizer`:** El *authorizer* nativo de SQLite **DEBE** rechazar:
-  - `ATTACH DATABASE` y `DETACH DATABASE`.
-  - Carga de extensiones (`load_extension`).
-  - `VACUUM INTO` (evita escritura arbitraria de archivos en disco).
-  - `PRAGMA` no incluidos en lista blanca interna (solo `user_version` es actualizado internamente por el método `migrate()` en Rust).
+- **Parámetros enlazados obligatorios:** La API recibe `sql` y `args` separados. Los módulos **NO DEBEN** interpolar entradas no confiables en `sql`.
+- **Solo lectura verificada en `query`:** `query` **DEBE** verificar `sqlite3_stmt_readonly()` y rechazar cualquier sentencia que modifique datos (incluyendo `INSERT`/`UPDATE`/`DELETE ... RETURNING`). Para escrituras **DEBE** usarse `execute`.
+- **Bloqueos en `Connection::authorizer`:** Rechaza `ATTACH DATABASE`, `DETACH DATABASE`, `load_extension`, `VACUUM INTO` y cualquier `PRAGMA` fuera de lista blanca interna (solo `migrate()` actualiza `PRAGMA user_version` internamente en Rust).
 - **Límites de ejecución y memoria:**
-  - `SQLITE_LIMIT_LENGTH` acotado (por defecto 16 MB por valor/sentencia).
-  - `progress_handler` conectado al `CancellationToken` y a un *timeout* por sentencia (por defecto 5.000 ms), llamando a `sqlite3_interrupt` si se excede.
-- **Modo solo lectura:** Si el permiso es `read_only`, la conexión **DEBE** abrirse con `OpenFlags::SQLITE_OPEN_READ_ONLY`.
-- **Límite IPC en `query`:** Máximo por defecto de **1.000 filas** o **2 MB serializados** por respuesta, devolviendo `"truncated": true` para paginar (`LIMIT`/`OFFSET` o *keyset*).
-- **`query` con `RETURNING`:** Se rechaza salvo que la conexión tenga permiso `read_write` y la operación sea una lectura/escritura controlada; en general se recomienda usar `execute` para sentencias de escritura.
+  - `SQLITE_LIMIT_ATTACHED = 0`
+  - `SQLITE_LIMIT_LENGTH = 16 MB`
+  - `SQLITE_LIMIT_EXPR_DEPTH = 100`
+  - `SQLITE_LIMIT_COMPOUND_SELECT = 50`
+  - `SQLITE_LIMIT_VARIABLE_NUMBER = 999`
+  - `progress_handler` conectado al `CancellationToken` de la petición y a un timeout de **5.000 ms** por sentencia (llama a `sqlite3_interrupt` si vence).
+- **Control de cuotas en `-wal` y `backups/`:** Además de `max_page_count`, tras cada escritura masiva o migración el host verifica que `<alias>.db + -wal + -shm <= max_size_mb` (ejecutando *checkpoint* WAL si hace falta) y conserva como máximo las últimas **3 copias** en `backups/`.
+- **Límite IPC en `query`:** Máximo **1.000 filas** o **1,5 MB serializados** por respuesta, devolviendo `"truncated": true`.
 
 ### 4.3 Contrato de Métodos de `native.sqlite`
 
 | Método IPC (`native.sqlite`) | Método `host_sdk` | Parámetros | Respuesta | Descripción |
 | --- | --- | --- | --- | --- |
-| `open` | `host.sqlite(alias).open()` | `{ db }` | `{ version, size_bytes, mode }` | Abre/crea la base asignada al alias y devuelve `PRAGMA user_version`. (Opcional: los demás métodos también abren la base automáticamente.) |
-| `query` | `.query(sql, args?, max_rows?)` | `{ db, sql, args?, max_rows? }` | `{ columns, rows, truncated }` | Ejecuta `SELECT` parametrizado. |
+| `query` | `host.sqlite(alias).query(sql, args?, max_rows?)` | `{ db, sql, args?, max_rows? }` | `{ columns, rows, truncated }` | Ejecuta `SELECT` parametrizado (`sqlite3_stmt_readonly()`). Abre la base automáticamente si no estaba abierta. |
 | `execute` | `.execute(sql, args?)` | `{ db, sql, args? }` | `{ changes, last_insert_rowid }` | Ejecuta `INSERT`, `UPDATE` o `DELETE`. |
-| `transaction` | `.transaction(statements)` | `{ db, statements: [{ sql, args? }] }` | `{ results: [...] }` | Ejecuta un lote atómico en `BEGIN IMMEDIATE ... COMMIT` sin mantener transacciones abiertas entre turnos IPC. |
-| `migrate` | `.migrate(target_version, migrations)` | `{ db, target_version, migrations: [{ version, sql }] }` | `{ applied_versions, current_version }` | Respalda el `.db` en `backups/`, aplica migraciones ordenadas en transacción y actualiza `PRAGMA user_version`. |
-| `backup` | `.backup(label?)` | `{ db, label? }` | `{ backup_id, created_at, size_bytes }` | Crea copia consistente usando la API online backup de SQLite. |
-| `export_file` | `.export_file(format, table?)` | `{ db, format: "sqlite" \| "csv" \| "jsonl", table? }` | `{ exported: true, cancelled? }` | Usa el helper interno de diálogo "Guardar como..." + escritura atómica. Para `"csv"`/`"jsonl"`, `table` **DEBE** especificarse (si falta devuelve `E_INVALID_PARAMS`). |
-| `export_snapshot` | `.export_snapshot()` | `{ db }` (canal binario) | `ArrayBuffer` (bytes `.db`) | Opcional para bases menores a 15 MB que requieran lectura síncrona temporal en Pyodide. |
+| `transaction` | `.transaction(statements)` | `{ db, statements: [{ sql, args? }] }` | `{ results: [...] }` | Lote atómico (máx. **500 sentencias**) dentro de `BEGIN IMMEDIATE ... COMMIT`. |
+| `migrate` | `.migrate(target_version, migrations)` | `{ db, target_version, migrations: [{ version, sql }] }` | `{ applied_versions, current_version }` | Rechaza *downgrade* (`target_version < current_version`), versiones duplicadas o desordenadas con `E_INVALID_PARAMS`. Respalda el `.db` en `backups/` (API online backup), aplica en transacción y actualiza `PRAGMA user_version`. Si falla, hace *rollback* automático. |
+| `export_file` | `.export_file(format, table?)` | `{ db, format: "sqlite" \| "csv", table? }` | `{ exported: true, cancelled? }` | Reutiliza el helper interno `save_dialog_atomic`. Para `"csv"`, `table` **DEBE** existir en `sqlite_master` y su identificador se escapa entre comillas dobles. |
+
+*(En Fase 1 no se exponen `open()`, `backup()`, `jsonl`, `export_snapshot`, `FTS5` ni `JSON1`.)*
 
 ---
 
-## 5. Subsistema Nativo de Informes PDF: `native.typst` (Fase 1)
+## 5. Subsistema Nativo de Informes PDF: `native.typst`
 
-### 5.1 Alcance y Compilación Aislada (`PlatformWorld`)
+### 5.1 Alcance y Compilación Aislada
 
-En Fase 1, `native.typst` utiliza la familia oficial de crates Typst con versión fijada **`>= 0.14`** (`typst`, `typst-layout`, `typst-pdf`, `typst-svg`, `typst-render`, `typst-kit`) ejecutada dentro de `tokio::task::spawn_blocking` con `CancellationToken`.
+En Fase 1, `native.typst` usa únicamente los crates `typst`, `typst-layout`, `typst-pdf` y `typst-kit` fijados a una **versión exacta** en `Cargo.lock` (por ejemplo `=0.14.2`, no un rango `>=`). La compilación corre en `tokio::task::spawn_blocking` con un `CancellationToken` por petición.
 
-- **Estándar PDF de Fase 1:** `"1.7"` (valor único garantizado con `tagged: true` por defecto). Los estándares PDF/A (`a-2b`, `a-3b`, `a-4`), PDF/UA-1 y tickets térmicos (`ticket-80mm`, `ticket-58mm`) quedan diferidos a Fase 2.
-- **Tamaños de papel de Fase 1:** `a4`, `a4-landscape`, `us-letter`, `us-letter-landscape`.
-- **Fuentes estáticas OFL embebidas:** Solo archivos de fuente estáticos por peso (`Regular`, `Bold`, `Italic`, `BoldItalic`), evitando fuentes variables.
-- **`PlatformWorld` (implementando `typst::World`):** Sin acceso a disco ni red. Resuelve únicamente:
-  - `/_ctx/data.json`: buffer en memoria con `params.data`.
-  - `/_ctx/meta.json`: perfil (`"default"`), fecha, idioma y tamaño de papel efectivo.
-  - `@platform/...`: plantillas base embebidas en el binario del host.
-  - `/` (raíz del módulo): `modules/<module_id>/versions/<version>/templates/` (rechaza `..` y enlaces simbólicos externos con `E_PERMISSION_DENIED`).
-- **Límites operativos por defecto:** JSON de entrada **10 MB**, **250 páginas** por documento, **512 KB** por página SVG en `render_preview` (si una página supera ese límite, se degrada a PNG vía `typst-render`) y `timeout_ms = 10000`.
-- **Fecha reproducible:** `options.fixed_date` (ISO `YYYY-MM-DD`) permite fijar `today()`.
+- **Plantillas permitidas en Fase 1:** Solo las plantillas integradas del host **`@platform/table:1.0`** y **`@platform/report:1.0`**. Las plantillas personalizadas de módulos (`templates/*.typ`), la vista previa SVG (`typst-svg`/`typst-render`/`render_preview`) y `render_pdf` quedan diferidas a Fase 2 para evitar ejecutar código Typst arbitrario Turing-completo dentro del proceso del host.
+- **Estándar PDF:** `"1.7"` (`tagged: true` por defecto).
+- **Tamaños de papel:** `"a4"` y `"us-letter"` (vertical).
+- **Fuentes estáticas OFL (*SIL Open Font License*) embebidas:** Solo archivos estáticos por peso (`Regular`, `Bold`, `Italic`, `BoldItalic`).
+- **Límites operativos:** JSON de entrada máximo **2 MB** (alineado con `native.sqlite::query`), máximo **250 páginas** por PDF y `timeout_ms = 10000`.
+- **Fecha reproducible:** `options.fixed_date` (ISO `YYYY-MM-DD`, interpretada en zona local o UTC según `options.tz`, por defecto UTC) fija el valor de **`datetime.today()`**.
+- **Flujo de impresión en Fase 1:** `export_pdf` guarda el PDF mediante `save_dialog_atomic` y ofrece abrirlo en el visor PDF predeterminado del SO para imprimirlo desde ahí.
 
-### 5.2 Plantillas Estándar de Fase 1 (`@platform/*`)
+### 5.2 Esquemas JSON de Plantillas `@platform/*`
 
-Todas las referencias de plantilla usan identificador con versión explícita (por ejemplo `"@platform/report:1.0"`):
+Ambos esquemas aceptan escalares JSON (`string`, `number`, `boolean`, `null`) en las celdas de fila y los formatean de forma segura como texto:
 
-1. **`@platform/report:1.0` — Esquema JSON esperado:**
+1. **`@platform/table:1.0`:**
    ```json
    {
-     "title": "Resumen Mensual",
+     "title": "Historial de gastos",
+     "columns": ["Fecha", "Concepto", "Categoría", "Monto"],
+     "align": ["left", "left", "left", "right"],
+     "rows": [["2026-12-01", "Internet", "Servicios", 42.5]]
+   }
+   ```
+2. **`@platform/report:1.0`:**
+   ```json
+   {
+     "title": "Resumen mensual",
      "subtitle": "Diciembre 2026",
      "kpis": [{ "label": "Total", "value": "$ 42.50" }],
      "sections": [
-       { "heading": "Detalle", "body": "Texto opcional.", "table": { "columns": ["Fecha", "Concepto"], "rows": [["2026-12-01", "Internet"]] } }
+       {
+         "heading": "Detalle",
+         "body": "Texto plano opcional.",
+         "table": { "columns": ["Fecha", "Concepto"], "rows": [["2026-12-01", "Internet"]] }
+       }
      ]
    }
    ```
-2. **`@platform/table:1.0` — Esquema JSON esperado:**
-   ```json
-   {
-     "title": "Historial de Gastos",
-     "columns": ["Fecha", "Concepto", "Categoría", "Monto"],
-     "align": ["left", "left", "left", "right"],
-     "rows": [["2026-12-01", "Internet", "Servicios", "42.50"]]
-   }
-   ```
-
-Las plantillas `@platform/receipt:1.0` y `@platform/letter:1.0` y la personalización `print_profile.json` pasan a Fase 2.
 
 ### 5.3 Contrato de Métodos de `native.typst`
 
 | Método IPC (`native.typst`) | Método `host_sdk` | Parámetros | Respuesta | Descripción |
 | --- | --- | --- | --- | --- |
-| `list_templates` | `host.reports.list_templates()` | `{}` | `{ platform: [...], module: [...] }` | Lista plantillas `@platform/*` y `templates/*.typ` del módulo. |
-| `render_preview` | `.preview(template, data, options?, page_range?)` | `{ template, data, options?, page_range? }` | `{ page_count, pages: [{ index, format: "svg" \| "png", content }], warnings: [...] }` | Compila y devuelve páginas para vista previa paginada (ej. `page_range: [1, 10]`). |
-| `render_pdf` | `.render_pdf(template, data, options?)` | `{ template, data, options? }` (canal binario) | `ArrayBuffer` (bytes PDF) | Devuelve bytes PDF (solo hasta 15 MB). |
-| `export_pdf` | `.export_pdf(template, data, suggested_name, options?)` | `{ template, data, suggested_name, options? }` | `{ exported: true, cancelled?, page_count?, size_bytes? }` | Compila y guarda mediante el helper interno "Guardar como..." con escritura atómica. |
+| `export_pdf` | `host.reports.export_pdf(template, data, suggested_name, options?)` | `{ template, data, suggested_name, options? }` | `{ exported: true, cancelled?, page_count?, size_bytes? }` | Compila una plantilla `@platform/*` y guarda el PDF con `save_dialog_atomic`. |
 
-**Estructura de `options` (Fase 1):**
+**Estructura de `options`:**
 
 ```json
 {
-  "title": "Resumen Mensual de Gastos",
+  "title": "Historial de gastos",
   "paper": "a4",
-  "standard": "1.7",
-  "tagged": true,
   "fixed_date": null,
-  "locale": "es-419"
+  "tz": "UTC",
+  "locale": "es-AR"
 }
 ```
 
-**Impresión en Fase 1:** El modal uniforme de vista previa ofrece **Guardar PDF** (`export_pdf`) y **Abrir en visor del sistema** (para imprimir usando el diálogo nativo del lector PDF del SO). Un backend propio `print_native` (`PrintTransport`) queda diferido a Fase 2 porque Tauri v2 no ofrece una API multiplataforma de impresión de PDF.
-
 ---
 
-## 6. Subsistemas Nativos Aislados: `native.net` y `native.files` (Fase 1)
+## 6. Subsistemas Nativos Aislados: `native.net` y `native.files`
 
 ### 6.1 `native.net` — Acceso HTTPS Aislado
 
-- **Motor:** `reqwest` compilado con `rustls-tls` y verificación de certificados raíz del SO (`rustls-platform-verifier`). Prohibido deshabilitar validación TLS.
-- **Esquema permitido:** Únicamente `https://` con TLS 1.2 o superior. Cualquier otro esquema (`http://`, `file://`, `ftp://`, `data://`) devuelve `E_UNSUPPORTED_SCHEME`.
-- **Lista blanca de hosts (`allowed_hosts`):**
-  - Acepta dominios exactos (`"api.dolarapi.com"`) o comodines de **un solo nivel de subdominio** (`"*.servicios-ejemplo.org"`, que coincide con `a.servicios-ejemplo.org` pero no con `servicios-ejemplo.org` ni con `a.b.servicios-ejemplo.org`).
-  - El comodín global `"*"` y los comodines sobre sufijos públicos (`"*.com"`, `"*.org"`, `"*.github.io"`, validados contra la *Public Suffix List*) **DEBEN** rechazarse al validar `module.toml`.
-- **Defensa anti-SSRF y *DNS Rebinding*:** Antes de abrir el socket TCP, Rust resuelve el dominio, normaliza direcciones IPv6 mapeadas a IPv4 (`::ffff:a.b.c.d`) y bloquea **todos** los rangos RFC 6890 no globales, incluyendo:
-  - IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4`.
-  - IPv6: `::/128`, `::1/128`, `::ffff:0:0/96`, `64:ff9b::/96`, `fc00::/7`, `fe80::/10`, `ff00::/8`.
-  - La IP validada se fija en el resolver para esa conexión.
-- **Control de redirecciones:** Máximo **5 saltos** con `redirect::Policy::custom`. Cada destino se re-valida contra esquema `https://`, `allowed_hosts` y anti-SSRF. Si cambia el origen (`scheme + host + port`), Rust **DEBE** eliminar `Authorization`, `Proxy-Authorization`, `Cookie` y cualquier cabecera inyectada por perfiles de autenticación (Fase 2).
-- **Límites operativos (Fase 1):**
-  - `max_request_bytes`: **2 MB**.
-  - `max_response_bytes`: **5 MB** (configurable en manifiesto hasta **10 MB**).
-  - `timeout_ms`: **15.000 ms** por defecto (máximo **60.000 ms**).
-  - Concurrencia global acotada por módulo (por defecto 4 peticiones simultáneas en vuelo) y a nivel host (16 en vuelo).
-  - `User-Agent: paltaforma/<host_version> (<module_id>)`; sin almacén de cookies compartido.
+- **Motor:** `reqwest` con `rustls-tls` y verificación de certificados raíz del SO (`rustls-platform-verifier`). Prohibido deshabilitar validación TLS.
+- **Esquema y métodos:** Solo `https://` (TLS 1.2 o superior). Si el módulo intenta otro esquema, devuelve `E_UNSUPPORTED_SCHEME`. Si intenta un método HTTP no incluido en `[permissions.net].allowed_methods`, devuelve `E_PERMISSION_DENIED`.
+- **Lista blanca de hosts exactos (`allowed_hosts`):** En Fase 1 solo se aceptan **dominios exactos en minúsculas** (sin punto final, sin comodines `*`, sin literales IP y normalizados con Punycode/IDNA). Solo se permite puerto implícito `443`.
+- **Dos rutas explícitas para anti-SSRF y *DNS Rebinding*:**
+  - **Ruta directa (sin proxy configurado):** Antes de abrir TCP, Rust resuelve DNS, normaliza direcciones IPv6 mapeadas a IPv4 (`::ffff:a.b.c.d`) y bloquea los rangos RFC 6890 no globales (como mínimo):
+    - IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4`.
+    - IPv6: `::/128`, `::/96`, `::1/128`, `::ffff:0:0/96`, `64:ff9b::/96`, `64:ff9b:1::/48`, `100::/64`, `2001::/32`, `2001:db8::/32`, `2002::/16`, `fc00::/7`, `fe80::/10`, `ff00::/8`.
+    - Aplica **DNS *pinning*** (fija la IP validada para esa conexión) para evitar ataques de *DNS Rebinding* (cambiar la IP entre verificación y conexión).
+  - **Ruta con proxy (solo `HTTPS_PROXY`/`ALL_PROXY` del entorno del SO, nunca provisto por el módulo):** Permite abrir TCP hacia la dirección del proxy confiable del usuario/SO (que puede ser loopback o LAN) y sigue aplicando `https://`, `allowed_hosts`, validación TLS 1.2+ y control de redirecciones sobre la URL destino lógica. *(Nota: en modo proxy, la validación de IP destino queda delegada al proxy.)*
+- **Redirecciones explícitas (sin `Policy::custom`):** `reqwest` **DEBE** configurarse con `redirect::Policy::none()`. Rust ejecuta un bucle manual de hasta **5 saltos** que re-valida cada destino (`https://`, `allowed_hosts`, ruta directa/proxy) y construye cabeceras limpias eliminando `Authorization`, `Proxy-Authorization` y `Cookie` si cambia el origen (`scheme + host + port`).
+- **Cabeceras y respuestas:**
+  - Bloquea que el módulo envíe cabeceras *hop-by-hop* o falsificadas (`Host`, `Content-Length`, `Transfer-Encoding`, `Proxy-Authorization`). Impone `User-Agent: paltaforma/<host_version> (<module_id>)`.
+  - Respuestas HTTP `4xx`/`5xx` devuelven `ok: true` con `{ status, headers, data, final_url }` (solo fallos de red/TLS/política devuelven `ok: false`).
+  - `body` en `POST`/`PUT`/`PATCH` acepta objeto JSON (serializado automáticamente con `Content-Type: application/json`) o cadena UTF-8.
+- **Límites fijos de Fase 1:** `max_request_bytes = 2 MB`, `max_response_bytes = 2 MB` (alineado con `capability_call`), `timeout_ms = 15.000` (tope `60.000`), concurrencia **4** por módulo / **16** global.
+
+#### 6.1.1 Contrato de Métodos de `native.net`
 
 | Método IPC (`native.net`) | Método `host_sdk` | Parámetros | Respuesta | Descripción |
 | --- | --- | --- | --- | --- |
-| `request` | `host.net.request(method, url, ...)` (alias `.get()`, `.post()`) | `{ method, url, headers?, query?, body?, response_type: "json" \| "text" \| "bytes", timeout_ms? }` | `{ status, headers, data, final_url }` | Ejecuta petición HTTPS validada. Si `response_type = "bytes"`, usa `capability_call_binary`. |
-| `download_and_save` | `.download_and_save(url, suggested_name, ...)` | `{ url, suggested_name, allowed_extensions?, timeout_ms? }` | `{ saved: true, cancelled?, size_bytes? }` | Abre el helper "Guardar como..." y descarga por *streaming* con escritura atómica sin cargar el archivo en Pyodide (tope por defecto 50 MB). |
-| `check_host` | `.check_host(url)` | `{ url }` | `{ allowed, offline }` | Evalúa la política local sin iniciar conexión de red. |
+| `request` | `host.net.request(method, url, ...)` (alias `.get()`, `.post()`) | `{ method, url, headers?, query?, body?, response_type: "json" \| "text", timeout_ms? }` | `{ status, headers, data, final_url }` | Ejecuta una petición HTTPS validada. |
 
-*(La caché condicional `net_cache`, `allow_user_urls`, `auth_profiles`, `download_temp` y el rate limiting token-bucket pasan a Fase 2.)*
+*(En Fase 1 se omiten `allowed_hosts` con comodines, `download_and_save`, `check_host`, `net_cache`, `allow_user_urls`, `auth_profiles` y respuestas `bytes`.)*
 
 ### 6.2 `native.files` — Acceso Local por Patrón *Powerbox*
 
-`native.files` usa `tauri-plugin-dialog` y un registro en memoria `FileHandleStore` aislado por `(module_id, profile_id)`.
+En Fase 1, `native.files` usa `tauri-plugin-dialog` y un `FileHandleStore` en memoria aislado por `(module_id, "default")`.
 
-- **Solo *handles* efímeros en Fase 1:** Ningún método acepta rutas absolutas desde Python. Los tokens `file_handle` (`fh_...`) y `write_handle` (`wh_...`) tienen un TTL de **30 minutos** renovable por uso y se revocan al cerrar la instancia o revocar el permiso.
-- **Validación en doble capa (diálogo + Rust):** Al elegir un archivo, Rust verifica:
-  1. Extensión permitida en `[permissions.files].read_extensions` / `write_extensions`.
-  2. Rechazo de archivos especiales/dispositivos y enlaces simbólicos que apunten fuera de la selección esperada.
+- **Solo lectura por *handle* efímero:** `file_handle` (`fh_...`) tiene un TTL de **30 minutos** renovable por uso y se invalida al cerrar la instancia o al revocar el permiso. El ciclo de vida del `file_handle` en formularios declarativos lo gestiona el componente `file-picker` del shell (invoca `release` automáticamente al quitar/reemplazar el archivo o cerrar la vista, sin depender de `try/finally` en Python).
+- **Validación en doble capa (diálogo + Rust):**
+  1. `extensions` y `max_bytes` pasados en tiempo de llamada solo pueden **restringir** (nunca ampliar) lo declarado en `[permissions.files]`.
+  2. Rechazo de archivos especiales/dispositivos y enlaces simbólicos (resolución con `O_NOFOLLOW` cuando el SO lo soporta).
   3. Tamaño `<= max_file_size_mb` (por defecto **25 MB**).
-  4. Firma binaria (*magic bytes*) para PDF (`%PDF-`), PNG, JPEG y ZIP/XLSX. Si un archivo SVG fuera permitido en un futuro recurso, **DEBE** pasar por un sanitizador con lista blanca (prohibiendo `<script>`, atributos `on*`, `<foreignObject>`, DTD/XXE y referencias `href` externas).
-- **Cuotas y escritura atómica (`write_handle`):**
-  - `write_text` y `write_bytes` **DEBEN** validar que el tamaño acumulado no supere `max_file_size_mb` (devolviendo `E_QUOTA_EXCEEDED`).
-  - `commit_save` escribe a un archivo temporal **en el mismo directorio destino**, ejecuta `sync_all()` y realiza `rename` atómico. Si por restricciones del sistema el staging se originó en otro filesystem y `rename` falla con `EXDEV`, Rust realiza copia verificada a temporal en destino + `sync_all()` + `rename` atómico antes de borrar el temporal de origen.
-- **Truncado UTF-8 en `read_text`:** Si `max_bytes` cae en medio de una secuencia UTF-8 multibyte, Rust **DEBE** retroceder al último límite válido de *codepoint* y devolver `"truncated": true`.
-- **Helper interno compartido de "Guardar como...":** `native.sqlite::export_file`, `native.typst::export_pdf` y `native.net::download_and_save` reutilizan una única función interna en Rust (`save_dialog_atomic`).
+  4. Validación de *magic bytes* para formatos binarios soportados; para `.csv`/`.txt` en Fase 1, validación de UTF-8 (rechaza bytes NUL `\0` binarios).
+- **`suggested_name` saneado (usado por `save_dialog_atomic`):** Antes de abrir "Guardar como...", Rust elimina separadores de ruta (`/`, `\`), `..` y caracteres de control/reservados en Windows (`<>:"|?*`). Si queda vacío, usa `"informe.pdf"` / `"export.csv"`.
+- **Escritura atómica interna (`save_dialog_atomic`):** `native.sqlite::export_file` y `native.typst::export_pdf` comparten un único helper en Rust que escribe a un archivo temporal en el **mismo directorio destino**, llama a `sync_all()` y ejecuta `rename`. Ante fallo o cancelación, borra el archivo temporal.
+- **`read_text` paginable por bytes:** Solo soporta `encoding = "utf-8"` en Fase 1 (otro valor devuelve `E_INVALID_PARAMS`). Acepta `offset` (byte inicial, por defecto `0`) y retrocede al último límite válido de *codepoint* UTF-8 cuando `max_bytes` corta un carácter multibyte, devolviendo `next_offset` para permitir leer archivos grandes (hasta 25 MB) por bloques.
+
+#### 6.2.1 Contrato de Métodos de `native.files`
 
 | Método IPC (`native.files`) | Método `host_sdk` | Parámetros | Respuesta | Descripción |
 | --- | --- | --- | --- | --- |
 | `pick_open` | `host.files.pick_open(...)` | `{ multiple?, extensions?, title?, max_bytes? }` | `{ cancelled, files: [{ file_handle, display_name, extension, size_bytes, mime_guess }] }` | Abre selector nativo de lectura y devuelve *handles* validados. |
-| `pick_save` | `.pick_save(suggested_name, ...)` | `{ suggested_name, extensions?, title? }` | `{ cancelled, write_handle?, display_name? }` | Abre diálogo "Guardar como..." y devuelve un `write_handle` de un solo commit. |
-| `stat` | `.stat(file_handle)` | `{ file_handle }` | `{ display_name, extension, size_bytes, mime_guess, mode, expires_at }` | Metadatos seguros (nunca rutas físicas). |
-| `read_text` | `.read_text(file_handle, ...)` | `{ file_handle, encoding?, max_bytes? }` | `{ text, truncated }` | Lee texto acotado por `max_bytes` respetando límites UTF-8. |
-| `read_bytes` | `.read_bytes(file_handle, ...)` | `{ file_handle, offset?, length? }` (canal binario) | `ArrayBuffer` | Lee un bloque binario (fragmento máximo por defecto 2 MB). |
-| `write_text` | `.write_text(write_handle, text, ...)` | `{ write_handle, text, append? }` | `{ written_bytes }` | Escribe texto al archivo temporal del `write_handle` respetando la cuota. |
-| `write_bytes` | `.write_bytes(write_handle, data, ...)` | `{ write_handle, data, offset? }` (canal binario) | `{ written_bytes }` | Escribe bytes binarios al staging del `write_handle`. |
-| `commit_save` | `.commit_save(write_handle)` | `{ write_handle }` | `{ saved: true, size_bytes }` | Aplica `sync_all()` + `rename` atómico y consume el `write_handle`. |
-| `release` | `.release(file_handle)` | `{ file_handle }` (o `write_handle`) | `{ released: true }` | Libera anticipadamente el *handle* y elimina su archivo temporal si existe. |
+| `stat` | `.stat(file_handle)` | `{ file_handle }` | `{ display_name, extension, size_bytes, mime_guess, expires_at }` | Metadatos seguros (nunca rutas físicas). |
+| `read_text` | `.read_text(file_handle, offset?, max_bytes?)` | `{ file_handle, offset?, max_bytes? }` | `{ text, truncated, next_offset }` | Lee texto UTF-8 por bloques (máx. **1,5 MB** por llamada) sin cortar *codepoints*. |
+| `release` | `.release(file_handle)` | `{ file_handle }` | `{ released: true }` | Libera el `file_handle` antes de que venza su TTL. |
 
-*(Las carpetas persistentes `folder_id` con `cap-std`/bookmarks, el espacio privado `private_storage_mb`, `copy_to_profile_asset` y *Drag & Drop* pasan a Fases 2 y 3.)*
+*(La API `write_handle`, carpetas persistentes `folder_id`, `private_storage_mb` y *Drag & Drop* pasan a Fases 2 y 3.)*
 
 ---
 
-## 7. Módulos Nativos *In-Tree* (`NativePlugin`)
+## 7. Módulos Nativos *In-Tree*
 
-### 7.1.1 Interfaz Rust Obligatoria
+### 7.1 Despacho Tipado (`enum NativeCapability`) y Tipos de Permiso
 
-Los módulos nativos de Fase 1 son `native.sqlite`, `native.typst`, `native.net`, `native.files` y `native.host` (utilidades de UI/configuración del host).
+En Fase 1 existen exactamente cinco módulos *in-tree* fijos (`native.sqlite`, `native.typst`, `native.net`, `native.files`, `native.host`). El `CapabilityBroker` despacha directamente mediante un `enum` tipado de Rust (sin `#[async_trait] pub trait NativePlugin` dinámico hasta que existan plugins externos):
 
-```rust
-use async_trait::async_trait;
-use serde_json::Value;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use tokio_util::sync::CancellationToken;
+- **`GrantedScopes`** (leído de `config/permissions.json`):
+  - `sqlite: BTreeMap<String, SqliteScope>` (`mode: ReadOnly | ReadWrite`, `max_size_mb: u32`)
+  - `typst: Option<TypstScope>` (`enabled: bool`, `allowed_templates: Vec<String>`)
+  - `net: Option<NetScope>` (`allowed_hosts: Vec<String>`, `allowed_methods: Vec<String>`)
+  - `files: Option<FilesScope>` (`read_extensions: Vec<String>`, `write_extensions: Vec<String>`, `max_file_size_mb: u32`)
+- **`CancellationToken` (alcance):** Se crea **un token por cada `request_id`** en curso. Se cancela si: (a) el usuario pulsa **Cancelar** (comando Tauri `capability_cancel { request_id }`), (b) vence el timeout de la operación o (c) se cierra la instancia de la aplicación.
 
-/// Permisos efectivos concedidos a (module_id, profile_id), leídos de permissions.db.
-pub struct GrantedScopes {
-    pub sqlite: BTreeMap<String, SqliteScope>,
-    pub typst: Option<TypstScope>,
-    pub net: Option<NetScope>,
-    pub files: Option<FilesScope>,
-}
+### 7.2 Requisitos para Módulos *In-Tree*
 
-/// Representación legible para el diálogo de consentimiento al instalar un módulo.
-pub struct HumanReadablePermission {
-    pub capability_id: String,
-    pub summary: String,
-}
+1. Todo I/O bloqueante o cómputo CPU intensivo **DEBE** correr en `tokio::task::spawn_blocking`.
+2. Los permisos **DEBEN** validarse al instalar el módulo y en cada llamada.
+3. Operaciones de más de 500 ms **DEBEN** respetar el `CancellationToken` de la petición.
+4. Los mensajes de error **NO DEBEN** exponer rutas absolutas del SO, cabeceras de autorización ni trazas internas.
+5. Las pruebas unitarias **DEBEN** cubrir: denegación de permisos, cuotas excedidas y cancelación; bloqueo de `VACUUM INTO` y `sqlite3_stmt_readonly()` (`native.sqlite`); límites y saneamiento de `suggested_name` (`native.typst`); rutas Direct vs. Proxied, anti-SSRF IPv4/IPv6 y bucle de redirecciones (`native.net`); *magic bytes*, UTF-8 `offset`/`next_offset` y TTL (`native.files`); y cuota/atomicidad de `app_settings.json` (`native.host`).
 
-/// Error estructurado devuelto al CapabilityBroker (nunca expone rutas absolutas ni secretos).
-pub struct PluginError {
-    pub code: &'static str,
-    pub message: String,
-    pub recoverable: bool,
-    pub details: Option<Value>,
-}
-
-pub struct CallContext {
-    pub request_id: String,
-    pub module_id: String,
-    pub profile_id: String,
-    pub module_version_dir: PathBuf,
-    pub profile_data_dir: PathBuf,
-    pub granted_scopes: GrantedScopes,
-    pub cancellation_token: CancellationToken,
-}
-
-#[async_trait]
-pub trait NativePlugin: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn api_version(&self) -> &'static str;
-    fn validate_permission_schema(
-        &self,
-        raw_permissions: &toml::Value,
-    ) -> Result<Vec<HumanReadablePermission>, PluginError>;
-    async fn dispatch(
-        &self,
-        ctx: &CallContext,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, PluginError>;
-    async fn on_instance_unload(
-        &self,
-        module_id: &str,
-        profile_id: &str,
-    ) -> Result<(), PluginError>;
-}
-```
-
-### 7.1.2 Requisitos para Módulos *In-Tree*
-
-1. Operaciones de I/O bloqueante o intensivas en CPU **DEBEN** ejecutarse en `tokio::task::spawn_blocking`.
-2. Los permisos **DEBEN** validarse al instalar (`validate_permission_schema`) y en cada `dispatch`.
-3. Las operaciones que puedan superar 500 ms **DEBEN** respetar `ctx.cancellation_token`.
-4. Los mensajes de error **NO DEBEN** filtrar rutas absolutas del SO, cabeceras de autorización ni trazas internas.
-5. Las pruebas unitarias **DEBEN** cubrir denegación de permisos, cuotas excedidas, cancelación, anti-SSRF/DNS *rebinding* (`native.net`), *magic bytes*/TTL/cuotas de escritura (`native.files`) y bloqueo de `VACUUM INTO` (`native.sqlite`).
-
-### 7.1.3 Contrato de `native.host` (`host.ui` y `host.app`)
+### 7.3 Contrato de `native.host` (`host.ui` y `host.app`)
 
 | Método IPC (`native.host`) | Método `host_sdk` | Parámetros | Respuesta | Descripción |
 | --- | --- | --- | --- | --- |
 | `ui_progress` | `host.ui.progress(fraction, message)` | `{ fraction: 0.0..1.0, message }` | `{ ok: true }` | Actualiza la barra de progreso de la tarea activa. |
 | `ui_notify` | `host.ui.notify(level, message)` | `{ level: "info" \| "success" \| "warning" \| "error", message }` | `{ ok: true }` | Muestra una notificación no bloqueante en el marco del host. |
-| `app_profile_name` | `host.app.profile_name()` | `{}` | `{ profile_id, label }` | Devuelve el perfil activo (`"default"` / `"Principal"` en Fase 1). |
-| `app_settings_get` | `host.app.settings_get(key, default?)` | `{ key, default? }` | `{ value }` | Lee una preferencia de `app_settings.json`. |
-| `app_settings_set` | `host.app.settings_set(key, value)` | `{ key, value }` | `{ ok: true }` | Escribe una preferencia validada en `app_settings.json`. |
-| `app_ui_state_get` | `host.app.ui_state_get(key, default?)` | `{ key, default? }` | `{ value }` | Lee estado de interfaz de `ui_state.json`. |
-| `app_ui_state_set` | `host.app.ui_state_set(key, value)` | `{ key, value }` | `{ ok: true }` | Persiste filtros/vista básica en `ui_state.json`. |
+| `app_profile_name` | `host.app.profile_name()` | `{}` | `{ profile_id, label }` | Devuelve `{ profile_id: "default", label: "Principal" }` en Fase 1. |
+| `app_settings_get` | `host.app.settings_get(key, default?)` | `{ key, default? }` | `{ value }` | Lee una clave de `app_settings.json`. |
+| `app_settings_set` | `host.app.settings_set(key, value)` | `{ key, value }` | `{ ok: true }` | Escribe una clave en `app_settings.json` de forma atómica (máx. **256 KB** totales, profundidad JSON máx. **8**, máx. **100 claves**). |
 
 ---
 
@@ -526,43 +475,43 @@ pub trait NativePlugin: Send + Sync {
 org.ejemplo.gestor-gastos-1.0.0.zip
 ├── module.toml              # Manifiesto obligatorio
 ├── main.py                  # Punto de entrada declarado en `entry`
-├── templates/               # Opcional: plantillas Typst propias (*.typ)
-│   └── detalle_gastos.typ
-├── assets/                  # Opcional: ícono PNG (o SVG sanitizado) <= 128 KB
-│   └── icon.png
+├── assets/
+│   └── icon.png             # Opcional: únicamente PNG <= 128 KB (sin SVG en Fase 1)
 └── src/                     # Opcional: submódulos Python adicionales
     └── logic.py
 ```
 
-**Protección al extraer `.zip`:** El instalador en Rust **DEBE** rechazar archivos que superen **10 MB** comprimidos, **50 MB** descomprimidos, **1.000 entradas**, relación de compresión superior a `100:1`, entradas con `..`/rutas absolutas (*zip-slip*) o enlaces simbólicos. En Fase 1, al instalar un `.zip` local sin firma, el host **DEBE** mostrar una advertencia explícita antes de solicitar permisos.
+**Protección al extraer `.zip` y actualización:**
 
-### 8.2 Manifiesto `module.toml` (Esquema Fase 1)
+- El instalador mide **bytes descomprimidos reales en *streaming*** (no confía en la cabecera del directorio central) y rechaza paquetes que superen **10 MB** comprimidos, **50 MB** descomprimidos, **1.000 entradas**, relación `> 100:1`, entradas con `..`/rutas absolutas (*zip-slip*) o enlaces simbólicos.
+- Todo `.zip` local sin firma muestra un aviso de confianza explícito antes del diálogo de permisos.
+- **Actualización / reinstalación:** Si `module_id` ya está instalado con una versión menor, el host vuelve a pedir consentimiento si los permisos crecen, respalda las bases en `backups/` y reemplaza el código activo en `versions/<nueva>/`. Los *downgrades* de versión se rechazan salvo que vos desinstales primero.
+
+### 8.2 Manifiesto `module.toml`
 
 ```toml
 [module]
-id = "org.ejemplo.gestor-gastos"      # Obligatorio. Reverse-domain ASCII [a-z0-9.-]
+id = "org.ejemplo.gestor-gastos"      # [a-z0-9.-], máx. 100 chars; sin "..", ni punto inicial/final, ni segmentos vacíos
 name = "Gestor de Gastos"
-summary = "Registra gastos, importa CSV, consulta cotizaciones e imprime PDF."
+summary = "Registra gastos, importa CSV, consulta cotizaciones y genera informes PDF."
 category = "Finanzas personales"
 keywords = ["gastos", "csv", "pdf"]
 version = "1.0.0"                     # SemVer estricto
 author = "Equipo Ejemplo"
 license = "MIT"
-min_host_version = "1.6.0"            # Alineado con esta especificación
+min_host_version = "0.1.0"            # SemVer mínima del binario host (independiente de la revisión del RFC)
 entry = "main.py"
 icon = "assets/icon.png"
 
 [runtime]
 python_api = "3.12"
-# Wheels puros `py3-none-any` o paquetes incluidos en el lockfile exacto de Pyodide del host
-# (ej. pydantic v2 incluye pydantic-core compilado para wasm32 en el lockfile fijado)
+# Solo paquetes presentes en runtime-lock.json del host (pydantic v2 incluye pydantic-core wasm32)
 dependencies = [
     "pydantic>=2.7,<3.0",
     "python-dateutil>=2.9"
 ]
 
 [typst]
-platform_core_version = "1.0"
 default_paper = "a4"                  # "a4" | "us-letter"
 
 [ui]
@@ -570,27 +519,24 @@ mode = "declarative"
 
 [permissions.sqlite.principal]
 mode = "read_write"                   # "read_only" | "read_write"
-max_size_mb = 200                     # Rango permitido: 1..2048 MB
-description = "Almacena tus gastos y categorías de forma local."
+max_size_mb = 200                     # Rango: 1..2048 MB
+description = "Almacena tus gastos y categorías en tu equipo."
 
 [permissions.typst]
 enabled = true
-allow_custom_templates = true
-allowed_standards = ["1.7"]
-description = "Genera informes en PDF listos para imprimir."
+allowed_templates = ["@platform/table:1.0"]
+description = "Genera informes en PDF."
 
 [permissions.net]
-allowed_hosts = ["api.dolarapi.com"]  # Exacto o *.subdominio (sin "*" ni sufijos públicos)
+allowed_hosts = ["api.dolarapi.com"]  # Dominios exactos (sin comodines ni IPs)
 allowed_methods = ["GET"]
-max_response_mb = 5                   # Tope <= 10 MB
-max_download_mb = 50                  # Tope <= 100 MB
 description = "Consulta cotizaciones por HTTPS."
 
 [permissions.files]
 read_extensions = [".csv", ".txt"]
-write_extensions = [".csv", ".md", ".pdf"]
+write_extensions = [".csv", ".pdf"]
 max_file_size_mb = 25
-description = "Permite elegir extractos para importar y guardar reportes."
+description = "Permite elegir archivos CSV o TXT para importar y guardar informes."
 ```
 
 ### 8.3 Tabla Canónica de Mapeo (`module.toml` -> Rust -> Python)
@@ -603,235 +549,57 @@ description = "Permite elegir extractos para importar y guardar reportes."
 | `[permissions.files]` | `native.files` | `host.files` |
 | *(siempre disponible)* | `native.host` | `host.ui`, `host.app` |
 
-### 8.4 Requisitos de Módulos Python y `main.py`
+### 8.4 Contrato del Módulo Python
 
-1. **Dependencias compatibles con Pyodide:** Solo paquetes `py3-none-any` puros o paquetes compilados incluidos exactamente en el *lockfile* de Pyodide del host (por ejemplo `pydantic` v2, que depende de `pydantic-core` compilado a `wasm32`). **NO DEBEN** usarse librerías HTTP directas (`requests`, `httpx`, `urllib.request`, `pyfetch`), `subprocess`, `multiprocessing`, `ctypes` ni `socket`.
-2. **Funciones exportadas (`async def`):** Un módulo **PUEDE** implementar y exportar únicamente funciones `async def` de la siguiente lista: `init`, `get_ui_schema`, `run_action`, `get_settings_schema`, `on_settings_changed`, `on_unload`. En bucles largos **DEBE** ceder control con `await asyncio.sleep(0)`.
+1. **Dependencias:** Solo paquetes incluidos en `runtime-lock.json` del host. **NO DEBEN** usarse `requests`, `httpx`, `urllib.request`, `pyfetch`, `subprocess`, `multiprocessing`, `ctypes` ni `socket`.
+2. **Funciones exportadas (`async def`):** Cada una de las siguientes funciones es opcional (**PUEDE** omitirse), pero si existe **DEBE** declararse como `async def` y el módulo **NO DEBE** exportar otros puntos de entrada de ciclo de vida: `init`, `get_ui_schema`, `run_action`, `on_unload`. En bucles largos **DEBE** ceder control con `await asyncio.sleep(0)`.
 3. **Esquema SQLite versionado:** Todo cambio de esquema **DEBE** ejecutarse mediante `host.sqlite(alias).migrate(...)` dentro de `init()`.
-4. **Identificador de archivo consistente:** El campo del token de archivo **DEBE** llamarse `file_handle` en todo contrato (tanto en `pick_open` como en `x-ui: "file-picker"`).
-5. **Rendimiento y memoria:** Objetivo de memoria del Worker `< 256 MB` y arranque en frío `< 4 s` en equipo de referencia (CPU x86_64/ARM64 de 4 núcleos, 8 GB RAM, SSD, con Pyodide y *wheels* ya en caché local). Se recomienda cachear el módulo WebAssembly compilado en el shell para reducir arranques subsecuentes.
-
-```python
-import host
-from pydantic import BaseModel, Field
-
-class NuevoGastoInput(BaseModel):
-    concepto: str = Field(title="Concepto", min_length=1, max_length=120)
-    monto: float = Field(title="Monto", gt=0)
-    categoria: str = Field(title="Categoría", default="General")
-
-class ImportarCsvInput(BaseModel):
-    archivo: dict = Field(
-        title="Archivo CSV de extracto",
-        json_schema_extra={
-            "x-ui": "file-picker",
-            "x-accept": [".csv", ".txt"],
-        },
-    )
-
-async def init() -> None:
-    db = host.sqlite("principal")
-    await db.migrate(
-        target_version=1,
-        migrations=[
-            {
-                "version": 1,
-                "sql": """
-                    CREATE TABLE IF NOT EXISTS gastos (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        concepto TEXT NOT NULL,
-                        monto REAL NOT NULL,
-                        categoria TEXT NOT NULL,
-                        fecha TEXT NOT NULL DEFAULT (date('now')),
-                        creado_en TEXT DEFAULT CURRENT_TIMESTAMP
-                    );
-                """,
-            }
-        ],
-    )
-
-async def get_ui_schema() -> dict:
-    return {
-        "views": [
-            {
-                "id": "registrar",
-                "title": "Registrar Gasto",
-                "type": "form",
-                "input_schema": NuevoGastoInput.model_json_schema(),
-                "action": "agregar_gasto",
-                "submit_label": "Guardar gasto",
-            },
-            {
-                "id": "importar",
-                "title": "Importar CSV",
-                "type": "form",
-                "input_schema": ImportarCsvInput.model_json_schema(),
-                "action": "importar_csv",
-                "submit_label": "Leer archivo",
-            },
-            {
-                "id": "historial",
-                "title": "Historial",
-                "type": "data_table",
-                "data_action": "listar_gastos",
-                "printable": True,
-                "header_actions": [
-                    {"id": "ver_cotizacion", "label": "Cotización USD", "action": "consultar_usd"},
-                    {"id": "emitir_informe", "label": "Informe PDF", "action": "generar_informe_pdf"},
-                ],
-            },
-        ]
-    }
-
-async def run_action(action: str, payload: dict) -> dict:
-    db = host.sqlite("principal")
-
-    if action == "agregar_gasto":
-        data = NuevoGastoInput.model_validate(payload)
-        await host.ui.progress(0.5, "Guardando registro...")
-        res = await db.execute(
-            "INSERT INTO gastos (concepto, monto, categoria) VALUES (?1, ?2, ?3)",
-            [data.concepto, data.monto, data.categoria],
-        )
-        return {
-            "type": "notification",
-            "level": "success",
-            "message": f"Gasto guardado (#{res['last_insert_rowid']}).",
-            "refresh_views": ["historial"],
-        }
-
-    if action == "importar_csv":
-        file_handle = payload["archivo"]["file_handle"]
-        try:
-            content = await host.files.read_text(file_handle, max_bytes=2_000_000)
-            lineas = max(0, len(content["text"].splitlines()) - 1)
-            return {
-                "type": "notification",
-                "level": "info",
-                "message": f"Archivo leído ({lineas} filas detectadas).",
-            }
-        finally:
-            await host.files.release(file_handle)
-
-    if action == "consultar_usd":
-        resp = await host.net.get(
-            "https://api.dolarapi.com/v1/dolares/oficial",
-            response_type="json",
-        )
-        return {
-            "type": "notification",
-            "level": "info",
-            "message": f"USD Oficial venta: {resp['data']['venta']}",
-        }
-
-    if action == "listar_gastos":
-        page = max(1, int(payload.get("page", 1)))
-        limit = 50
-        offset = (page - 1) * limit
-        result = await db.query(
-            "SELECT id, fecha, concepto, monto, categoria FROM gastos ORDER BY id DESC LIMIT ?1 OFFSET ?2",
-            [limit, offset],
-        )
-        return {
-            "type": "table",
-            "columns": result["columns"],
-            "rows": result["rows"],
-            "has_more": result["truncated"],
-        }
-
-    if action == "generar_informe_pdf":
-        result = await db.query(
-            "SELECT fecha, concepto, categoria, monto FROM gastos ORDER BY fecha DESC LIMIT 200",
-        )
-        return {
-            "type": "document_preview",
-            "template": "@platform/table:1.0",
-            "suggested_name": "gastos.pdf",
-            "data": {
-                "title": "Historial de Gastos",
-                "columns": result["columns"],
-                "align": ["left", "left", "left", "right"],
-                "rows": result["rows"],
-            },
-            "options": {"title": "Historial de Gastos", "paper": "a4"},
-        }
-
-    raise ValueError(f"Acción desconocida: {action}")
-
-async def get_settings_schema() -> dict | None:
-    return None
-
-async def on_settings_changed(settings: dict) -> None:
-    pass
-
-async def on_unload() -> None:
-    pass
-```
+4. **Identificador de archivo:** El token de archivo se llama siempre `file_handle`.
+5. **Rendimiento y memoria:** Objetivo de memoria del Worker **`< 256 MB`** y arranque de instancia **`< 4 s`** en equipo de referencia (4 núcleos, 8 GB RAM, SSD, con *bootstrap* ya en caché local). El shell **PUEDE** cachear el módulo WebAssembly compilado si el WebView de la plataforma lo soporta de forma persistente (se verificará en pruebas por SO).
+6. **Código de referencia:** Ver la implementación completa de la aplicación piloto en [examples/gestor-gastos/main.py](file:///home/mrtin/dev/paltaforma/examples/gestor-gastos/main.py) (incluye paginación correcta con `LIMIT 51` y manejo de `HostError` / `truncated`).
 
 ---
 
-## 9. Aplicaciones Individuales, UI Declarativa y Respaldos (Fase 1)
+## 9. Aplicaciones Individuales, UI Declarativa y Respaldos
 
-### 9.1 Ciclo de Vida, Lanzador y Marco del Host
+### 9.1 Ciclo de Vida, Lanzador y Recuperación
 
-- **Identidad en Fase 1:** Cada aplicación instalada corre con una única instancia activa para `(module_id, "default")`.
-- **Lanzador:** Vista inicial con tarjetas (ícono, nombre, resumen, estado `Activa`/`Cerrada`), buscador por texto y botón *"Instalar paquete (.zip)"*.
-- **Marco del host por aplicación abierta:**
-  - Botón **Apps** (volver al lanzador).
-  - Indicador simple de permisos (local / dominios HTTPS autorizados).
-  - Menú **Mis datos** (crear respaldo `.appbackup`, restaurar, exportar `.db`/`.csv`/`.jsonl`/`.pdf`).
-  - Menú **Ajustes** (preferencias propias de la app y revocación de permisos).
-  - Barra de progreso y botón **Cancelar** enlazados a `host.ui.progress()` y `CancellationToken`.
-- **Resiliencia básica:** Si un Worker no responde al *heartbeat* o falla al iniciar (incluido OOM detectado como terminación inesperada del Worker), el host marca la instancia con error y ofrece **Reintentar**, **Restaurar respaldo** o **Exportar datos desde Rust**.
-- **Desinstalación guiada:** Ofrece *"Quitar aplicación y conservar mis datos"* (opción predeterminada) o *"Borrar aplicación y todos sus datos"*, revocando siempre los permisos asociados.
+- **Lanzador:** Vista inicial con tarjetas (ícono PNG, nombre, resumen, estado `Activa`/`Cerrada`), buscador por texto y botón *"Instalar paquete (.zip)"*.
+- **Marco del host por aplicación abierta:** Botón **Apps**, indicador de permisos (local / dominios HTTPS), menú **Mis datos** (respaldar `.appbackup`, restaurar, exportar `.db`/`.csv`), menú **Ajustes** (revocar permisos), barra de progreso y botón **Cancelar**.
+- **Heartbeat y recuperación ante fallos:** El shell envía `ping` al Worker cada **5 s**; si no responde en **15 s** (o termina de forma inesperada por OOM —*Out Of Memory*—), el marco muestra un aviso con **Esperar** (para bucles síncronos largos en Python), **Reiniciar app**, **Restaurar respaldo** o **Exportar datos desde Rust**. Al cerrar una instancia, el host espera `on_unload()` hasta **2 s** antes de terminar el Worker.
+- **Opciones de desinstalación:** *"Quitar aplicación y conservar mis datos"* (opción predeterminada) o *"Borrar aplicación y todos sus datos"*, revocando siempre los permisos asociados.
 
-### 9.2 Respaldo Portable `.appbackup` (Fase 1 — ZIP Plano)
+### 9.2 Respaldo Portable `.appbackup` (ZIP Plano)
 
 ```text
 gestor-gastos-default-2026-12-23.appbackup (archivo ZIP)
 ├── backup.json              # module_id, module_version, schema_versions, created_at, host_version, sha256
-├── manifest.toml            # Copia de module.toml
+├── manifest.toml            # Copia informativa de module.toml (NO altera permisos efectivos al restaurar)
 ├── app_settings.json        # Preferencias propias de la aplicación
-├── ui_state.json            # Estado de interfaz
 └── db/
     └── <alias>.db           # Copias consistentes vía API online backup de SQLite
 ```
 
-El campo identificador en `backup.json` **DEBE** ser `module_id` (no `app_id`). Al restaurar, el host valida `module_id`, hashes SHA-256 y crea una copia automática del estado previo antes de reemplazar archivos.
+El identificador en `backup.json` **DEBE** ser `module_id`. Al restaurar, el host:
+1. Aplica límites anti *zip-slip* y anti *zip-bomb* en *streaming* (tope **2 GB** descomprimidos según `max_size_mb`).
+2. Verifica `module_id` y hashes SHA-256.
+3. Ejecuta `PRAGMA integrity_check` en cada `.db` antes de reemplazar el archivo activo (previa copia automática del estado actual).
+4. **No** amplía permisos efectivos a partir de `manifest.toml` dentro del respaldo.
 
-### 9.3 Interfaz Declarativa y `document_preview`
+### 9.3 Interfaz Declarativa
 
-Controles de entrada soportados sobre JSON Schema: texto, número, fecha, selector simple/múltiple, área de texto, booleano y `x-ui: "file-picker"` (entrega `{ file_handle, display_name, extension, size_bytes, mime_guess }`, mostrando solo nombre base, extensión y tamaño).
-
-Componentes de salida soportados: `markdown`, `table` (búsqueda, ordenación, paginación y botón *"Imprimir tabla"* vía `@platform/table:1.0`), `cards`, `key_value`, `notification` y `document_preview`:
-
-```json
-{
-  "type": "document_preview",
-  "template": "@platform/table:1.0",
-  "suggested_name": "gastos.pdf",
-  "data": { "title": "Historial", "columns": [], "rows": [] },
-  "options": { "title": "Historial", "paper": "a4", "standard": "1.7", "tagged": true }
-}
-```
-
-### 9.4 Resumen de Referencia: `org.ejemplo.gestor-gastos`
-
-- **Identidad:** `module_id`: `org.ejemplo.gestor-gastos` · Categoría: *Finanzas personales*.
-- **Permisos Fase 1:** `sqlite.principal` (`read_write`, 200 MB), `typst` (`@platform/table:1.0` y `templates/`), `net` (`GET` a `api.dolarapi.com`), `files` (lectura `.csv`, `.txt` hasta 25 MB; escritura `.csv`, `.md`, `.pdf`).
-- **Vistas Fase 1:** `registrar` (formulario), `importar` (`file-picker` CSV) e `historial` (tabla paginada con acciones *"Cotización USD"* e *"Informe PDF"*).
-- **Modo offline:** Todas las operaciones locales (alta, lectura, importación CSV y exportación PDF) siguen disponibles sin conexión.
-- **Respaldo:** `gestor-gastos-default-YYYY-MM-DD.appbackup` y exportación a `.csv`/`.jsonl`/`.pdf`.
+- **Controles de entrada (JSON Schema):** texto, número, fecha, selector simple/múltiple, área de texto, booleano y `x-ui: "file-picker"` (entrega `{ file_handle, display_name, extension, size_bytes, mime_guess }`, mostrando solo nombre base, extensión y tamaño; el widget libera el `file_handle` al quitar o cerrar la vista).
+- **Componentes de salida:** `markdown` (sin HTML crudo; solo enlaces `https://` y `mailto:`), `table` (búsqueda, ordenación, paginación y botón *"Exportar PDF"* vía `@platform/table:1.0`), `cards`, `key_value` y `notification`.
 
 ---
 
 ## 10. CI/CD de Fase 1
 
-En Fase 1 existe **un único flujo de GitHub Actions** (`ci-host.yml`), propiedad del mantenedor del repositorio `paltaforma`:
+En Fase 1 hay **un único flujo de GitHub Actions** (`ci-host.yml`), mantenido por el equipo de `paltaforma`:
 
-1. **Matriz:** `windows-latest` (`x86_64`), `macos-latest` (`aarch64`, `x86_64`) y `ubuntu-22.04` (`x86_64` con `libwebkit2gtk-4.1-dev`).
-2. **Checks:** `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` (incluyendo suite de `CapabilityBroker`, `instance_token`, `native.sqlite` `VACUUM INTO`/cuotas, `native.net` anti-SSRF IPv4/IPv6/redirecciones y `native.files` cuotas/*magic bytes*/UTF-8/atomic save) y tests del frontend/proxy `postMessage`.
-3. **Empaquetado de prueba:** Compilación de artefactos de host sin automatizar todavía certificados de firma ni registros remotos (ver Fase 2).
+- **Matriz:** Windows (`x86_64`), macOS (`aarch64` y `x86_64`) y Linux (`x86_64`, con `libwebkit2gtk-4.1-dev`).
+- **Verificaciones:** formato y lint de Rust, tests unitarios de los cinco módulos *in-tree* y `CapabilityBroker`, tests del proxy `postMessage` y un *smoke test* real de WebView/Worker/CSP en cada SO (para detectar incompatibilidades de `paltaforma-rt` entre WebView2, WKWebView y WebKitGTK).
+- Los detalles exactos de runners y flags viven en el archivo `.github/workflows/ci-host.yml`.
 
 ---
 
@@ -839,46 +607,49 @@ En Fase 1 existe **un único flujo de GitHub Actions** (`ci-host.yml`), propieda
 
 ### 11.1 Host y Subsistemas Nativos
 
-- [ ] El Worker no invoca Tauri `invoke` directo; todo IPC pasa por el proxy `postMessage` con `instance_token` emitido en Rust.
-- [ ] `capability_call_binary` implementa el encabezado `[uint32 LE len][JSON][bytes]` con `ArrayBuffer` transferible y tope por defecto de 2 MB en streaming.
-- [ ] Cabeceras HTTP `Content-Security-Policy` emitidas por superficie (shell y Worker), permitiendo carga local de Pyodide y bloqueando red externa.
-- [ ] `config/settings.json` no almacena claves ni secretos.
-- [ ] `native.sqlite` bloquea `VACUUM INTO`, `ATTACH`, `DETACH` y `load_extension`; aplica `max_page_count`, `SQLITE_LIMIT_LENGTH`, `progress_handler`/`interrupt` y consultas parametrizadas obligatorias.
-- [ ] `native.net` aplica solo HTTPS (TLS 1.2+), lista blanca sin `*` ni sufijos públicos, bloqueo RFC 6890 IPv4/IPv6 completo (incluido `::ffff:0:0/96`), DNS *pinning* y eliminación de cabeceras de autenticación en redirecciones cross-origin.
-- [ ] `native.files` aplica *handles* opacos `file_handle`/`write_handle`, TTL de 30 min, cuota en escritura, *magic bytes*, truncado UTF-8 seguro y `commit_save` atómico (incluyendo fallback `EXDEV`).
-- [ ] `native.typst` (`>= 0.14`) compila en `PlatformWorld` aislado en PDF 1.7 (`a4`/`us-letter`), con tope por página SVG y degradación a PNG.
+- [ ] *Bootstrap* inicial descarga Pyodide y *wheels* fijados con verificación SHA-256, progreso, cancelación y modo offline posterior (§2.2).
+- [ ] El proxy `postMessage` guarda `instance_token` en un `Map` privado, sobrescribe cualquier token entrante y el WebView principal bloquea HTML crudo en `markdown` e íconos SVG (§2.1, §3.2–§3.3).
+- [ ] Esquema `paltaforma-rt` aislado por prefijo de sesión y CSP emitida por superficie según matriz por SO (§3.2).
+- [ ] `config/settings.json` no almacena claves ni secretos (§2.3).
+- [ ] `native.sqlite` cumple las reglas de `WAL` solo en `read_write`, `sqlite3_stmt_readonly()`, bloqueos del *authorizer* (incl. `VACUUM INTO`), cuotas de `-wal`/`backups/` y validación de `table` en `export_file` (§4.1–§4.3).
+- [ ] `native.typst` usa versión exacta en `Cargo.lock`, compila solo `@platform/table:1.0` y `@platform/report:1.0` en PDF 1.7 (`a4`/`us-letter`), sanea `suggested_name` y respeta `datetime.today()` (§5.1–§5.3).
+- [ ] `native.net` aplica dominios exactos, rutas Direct vs. Proxied, rangos RFC 6890 IPv4/IPv6, DNS *pinning* y bucle manual de redirecciones con `Policy::none()` (§6.1).
+- [ ] `native.files` aplica solo lectura con `file_handle` (TTL 30 min, *magic bytes*/UTF-8, `offset`/`next_offset`) y `save_dialog_atomic` compartido (§6.2).
+- [ ] `native.host` acota y escribe atómicamente `app_settings.json` (§7.3).
+- [ ] Decisión sobre *App Sandbox* en macOS documentada antes del primer instalador público (§3.6).
 
 ### 11.2 Módulos Python y Aplicación Piloto
 
-- [ ] `module.toml` válido con `min_host_version = "1.6.0"` y dependencias verificadas contra el *lockfile* de Pyodide o *wheels* `py3-none-any`.
-- [ ] La extracción de `.zip` aplica límites anti *zip-bomb* / *zip-slip* y muestra aviso de confianza para paquetes locales sin firma.
-- [ ] `file_handle` y `module_id` usados de forma consistente en API, UI declarativa y `.appbackup`.
-- [ ] Esquema SQLite gestionado con `migrate()` y `run_action` 100% asíncrono.
-- [ ] Respaldo/restauración `.appbackup` (ZIP plano con SHA-256), exportación abierta (`.db`/`.csv`/`.jsonl`/`.pdf`) y modo offline verificados.
-- [ ] Arranque `< 4 s` en equipo de referencia con caché local.
+- [ ] `module.toml` válido (`module.id` sin `..`, `min_host_version = "0.1.0"`) y dependencias presentes en `runtime-lock.json` (§8.2, §8.4).
+- [ ] Extracción `.zip` validada en *streaming* contra *zip-bomb*/*zip-slip*, con aviso para paquetes locales sin firma (§8.1).
+- [ ] `file_handle` y `module_id` consistentes en API, UI declarativa y `.appbackup` (§8.4, §9.2).
+- [ ] `examples/gestor-gastos/main.py` pagina correctamente (`LIMIT 51`), maneja `E_OFFLINE`/`truncated` y exporta PDF en `a4` (§8.4).
+- [ ] Respaldo/restauración `.appbackup` con `PRAGMA integrity_check` y modo offline verificados (§9.2).
+- [ ] Arranque `< 4 s` y memoria del Worker `< 256 MB` en equipo de referencia con *bootstrap* en caché local (§8.4).
 
 ---
 
-## Apéndice A: Roadmap por Fases (Fase 2 y Fase 3 — No Normativo)
+## Apéndice A: Roadmap por Fases (No Normativo)
 
-Las capacidades siguientes quedan **diferidas fuera de Fase 1**. Antes de implementar cualquiera de ellas **DEBE** redactarse su sección o RFC específico con contratos y criterios de prueba propios.
+Las capacidades siguientes quedan fuera de Fase 1 y tendrán su propio RFC antes de implementarse.
 
 ### Fase 2: Expansión
 
-- **Perfiles múltiples concurrentes y ciclo de vida avanzado:** Múltiples `profile_id` simultáneos por `module_id`, límite de *warm workers*, suspensión por inactividad (desacoplando el TTL de `file_handle` de formulario de la suspensión del Worker), *watchdog* con modo seguro y actualización con rollback atómico por perfil (incluyendo `manifest.toml` y `app_settings.json`).
-- **`native.sqlite`:** Pool `r2d2` (solo si se mide contención).
-- **`native.typst`:** `render_from_sqlite` (forzando `SQLITE_OPEN_READ_ONLY` + topes de filas/bytes y `allow_sqlite_direct`), `print_profile.json` (membrete/logo), plantillas `@platform/receipt:1.0` y `@platform/letter:1.0`, estándares PDF/A (`a-2b`, `a-3b`, `a-4`) y PDF/UA-1 (con validación `standard`/`tagged`), tickets térmicos (`ticket-80mm`, `ticket-58mm`) y abstracción `PrintTransport` para impresión nativa.
-- **`native.net`:** `auth_profiles` respaldados en llavero del SO (`keyring` con manejo de fallo si falta Secret Service en Linux), eliminación de cualquier cabecera custom inyectada al redirigir cross-origin, `net_cache` con enum explícito `cache_mode` (`"default" | "prefer_cache_offline" | "no_cache"`), `allow_user_urls` (con código de error explícito al rechazar), `download_temp`, *rate limiting* token-bucket y soporte WinINET/PAC/WPAD en Windows.
-- **`native.files`:** `private_storage_mb` (`private_put`/`private_get`/`private_delete` con contratos separados y `E_QUOTA_EXCEEDED`), `copy_to_profile_asset` (con sanitizador SVG de lista blanca) y *Drag & Drop* (considerando diferencias Wayland/X11 en Linux).
-- **Respaldos cifrados `.appbackup`:** `XChaCha20-Poly1305` + `Argon2id` definiendo parámetros KDF, *salt*, *nonce*, encabezado versionado, AAD y flujo de contraseña antes de implementarse.
-- **Distribución y firmado:** Esquema de `registry.json` firmado con `minisign` (con política de *pinning*, rotación y revocación de claves), `tauri-plugin-updater`, firmado de SO (Authenticode / Developer ID + notarización) y dueño operativo declarado.
+- Perfiles múltiples concurrentes (`profile_id`), suspensión por inactividad y *watchdog* con modo seguro.
+- Canal binario nativo (`tauri::ipc::Response` / `InvokeBody::Raw`) y `write_handle` para escritura por bloques.
+- `native.typst` ampliado: `render_from_sqlite`, plantillas personalizadas (`templates/*.typ`) en subproceso cancelable, vista previa SVG/PNG, `print_profile.json`, PDF/A, PDF/UA, papel apaisado/térmico e impresión nativa (`PrintTransport`).
+- `native.net` ampliado: comodines de subdominio, `auth_profiles` con llavero del SO (`keyring`), `net_cache` offline, `allow_user_urls`, `download_and_save`, *rate limiting* token-bucket y soporte WinINET/PAC/WPAD en Windows.
+- `native.files` ampliado: `private_storage_mb`, `copy_to_profile_asset` (con sanitizador SVG) y *Drag & Drop*.
+- `native.sqlite` ampliado: pool `r2d2` (solo si se mide contención), `FTS5` y `JSON1`.
+- Respaldos `.appbackup` cifrados (`XChaCha20-Poly1305` + `Argon2id` con encabezado versionado y AAD —*Additional Authenticated Data*—).
+- Distribución: `registry.json` firmado con `minisign` (con política de rotación), `tauri-plugin-updater`, firmado de SO (Authenticode / Developer ID + notarización) y flujos CI separados.
 
 ### Fase 3: Ecosistema
 
-- **Enlaces externos `paltaforma://`:** Registro en Windows (`HKCU`), macOS (`CFBundleURLTypes`) y Linux (`.desktop` + registro en caliente para AppImage), `single-instance`, cola de `on_launch_params` durante estado `iniciando`, accesos directos de escritorio, gramática normalizada con `&` (por ejemplo: `paltaforma://<slug_o_module_id>[/<view>]?[param1=valor1&param2=valor2]` y `paltaforma://app/<slug_o_module_id>[/<view>]?[param1=valor1&param2=valor2]`). En lugar de validar estáticamente `require_confirmation = false` (indecidible en Python), el `CapabilityBroker` **DEBE** aplicar *tainting* en tiempo de ejecución durante el turno de `on_launch_params`, exigiendo confirmación para escrituras o red saliente.
-- **Productividad del shell:** Paleta `Ctrl+K`/`Cmd+K` y menú de bandeja del sistema (*System Tray*).
-- **`sandboxed_iframe`:** Vista HTML/JS aislada con `sandbox="allow-scripts"` (origen opaco `'null'`), comunicada exclusivamente por `window.parent.postMessage` (validando `event.source`, IDs de correlación, cuotas de payload y cancelación), nunca por inyección directa de `window.hostBridge`.
-- **Carpetas persistentes (`folder_id`):** Con `cap-std` / `O_NOFOLLOW` obligatorio (evitando carreras TOCTOU de `canonicalize()`) y *security-scoped bookmarks* si se habilita *App Sandbox* en macOS.
-- **Paquetes Typst `@preview/*`:** Espejo curado y firmado en índice propio del host con verificación SHA-256.
-- **Extensiones nativas *out-of-process* (*sidecars*):** Protocolo NDJSON JSON-RPC 2.0 sobre `stdio` con límite estricto de bytes por línea, `sidecars-registry.json`, `sidecar-conformance-cli` y clasificación explícita: o se implementan controles de sandbox del SO (Job Objects/AppContainer, Seatbelt, seccomp/Landlock) o se declaran *binarios firmados de confianza* (no sandboxed).
-- **Red local opcional (`allowed_local_hosts`):** Alcance separado con consentimiento explícito para herramientas LAN/intranet (manteniendo bloqueado `169.254.169.254`).
+- Enlaces externos `paltaforma://` con registro por SO (incluyendo registro en tiempo de ejecución para AppImage), `single-instance`, accesos directos y *tainting* en tiempo de ejecución dentro de `CapabilityBroker`.
+- Paleta rápida `Ctrl+K` / `Cmd+K` y bandeja del sistema (*System Tray*).
+- `sandboxed_iframe` comunicado por `window.parent.postMessage` (sin inyección directa de `window.hostBridge`).
+- Carpetas persistentes (`folder_id`) con `cap-std`/`O_NOFOLLOW` (evitando carreras TOCTOU —*Time-of-Check to Time-of-Use*—) y *security-scoped bookmarks* en macOS.
+- Paquetes Typst `@preview/*` espejados y verificados por SHA-256.
+- *Sidecars* (procesos nativos externos por NDJSON JSON-RPC 2.0 sobre `stdio`), clasificados explícitamente como binarios firmados de confianza o con sandbox del SO.
+- Alcance opcional `allowed_local_hosts` para herramientas LAN/intranet (manteniendo bloqueado `169.254.169.254`).
