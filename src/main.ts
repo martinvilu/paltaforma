@@ -15,6 +15,20 @@ import {
   type PickedFilePayload,
 } from "./declarative";
 import { createMessageHistory, renderHistoryList } from "./history";
+import { createSafeSvgPreviewHost, type PreviewPage } from "./print-preview";
+
+interface ProfileRecord {
+  profile_id: string;
+  label: string;
+  created_at: string;
+}
+
+interface AuthProfileConfig {
+  host: string;
+  header: string;
+  scheme?: string;
+  label?: string;
+}
 
 interface InstalledModule {
   module_id: string;
@@ -24,12 +38,44 @@ interface InstalledModule {
   keywords: string[];
   version: string;
   entry: string;
+  supports_profiles?: boolean;
+  profiles?: Record<string, ProfileRecord>;
   granted_scopes: {
     sqlite: Record<string, unknown>;
-    typst?: { enabled: boolean };
-    net?: { allowed_hosts: string[] };
+    typst?: {
+      enabled: boolean;
+      allowed_templates?: string[];
+      allowed_standards?: string[];
+    };
+    net?: {
+      allowed_hosts: string[];
+      allow_user_urls?: boolean;
+      approved_user_hosts?: string[];
+      auth_profiles?: Record<string, AuthProfileConfig>;
+    };
     files?: { read_extensions: string[] };
   };
+}
+
+interface PrintProfile {
+  organization: string;
+  subtitle: string;
+  footer: string;
+  paper: string;
+  logo_slot: string | null;
+  include_branding: boolean;
+}
+
+interface NetAuditEntry {
+  timestamp: string;
+  module_id: string;
+  profile_id: string;
+  method: string;
+  host: string;
+  status: number | null;
+  from_cache: boolean;
+  bytes: number;
+  error_code: string | null;
 }
 
 interface BootstrapStatus {
@@ -52,15 +98,28 @@ interface InstallInspection {
   permissions_summary: string[];
 }
 
+interface ActivePrintJob {
+  template: string;
+  data: unknown;
+  suggested_name: string;
+  title: string;
+  startPage: number;
+  totalPages: number;
+}
+
 const elLauncherView = document.getElementById("launcher-view") as HTMLElement;
 const elAppView = document.getElementById("app-view") as HTMLElement;
 const elLauncherGrid = document.getElementById("launcher-grid") as HTMLElement;
 const elSearch = document.getElementById("launcher-search") as HTMLInputElement;
 const elActiveTitle = document.getElementById("active-app-title") as HTMLElement;
+const elProfileSelect = document.getElementById("profile-select") as HTMLSelectElement;
+const elBtnProfiles = document.getElementById("btn-profiles") as HTMLButtonElement;
 const elPrivacyBadge = document.getElementById("privacy-badge") as HTMLElement;
+const elSafeModeBadge = document.getElementById("safe-mode-badge") as HTMLElement;
 const elBtnHome = document.getElementById("btn-home") as HTMLButtonElement;
 const elBtnHistory = document.getElementById("btn-history") as HTMLButtonElement;
 const elBtnInstallZip = document.getElementById("btn-install-zip") as HTMLButtonElement;
+const elBtnPrintSettings = document.getElementById("btn-print-settings") as HTMLButtonElement;
 const elBtnMyData = document.getElementById("btn-my-data") as HTMLButtonElement;
 const elBtnSettings = document.getElementById("btn-app-settings") as HTMLButtonElement;
 const elAppTabs = document.getElementById("app-tabs") as HTMLElement;
@@ -75,17 +134,24 @@ const elRecoveryText = document.getElementById("recovery-text") as HTMLElement;
 
 const dlgBootstrap = document.getElementById("bootstrap-dialog") as HTMLDialogElement;
 const dlgInstall = document.getElementById("install-dialog") as HTMLDialogElement;
+const dlgProfiles = document.getElementById("profiles-dialog") as HTMLDialogElement;
+const dlgPrintPreview = document.getElementById("print-preview-dialog") as HTMLDialogElement;
 const dlgData = document.getElementById("data-dialog") as HTMLDialogElement;
 const dlgSettings = document.getElementById("settings-dialog") as HTMLDialogElement;
 const dlgHistory = document.getElementById("history-dialog") as HTMLDialogElement;
 const elHistoryContainer = document.getElementById("history-container") as HTMLElement;
+const elPreviewPagesContainer = document.getElementById("preview-pages-container") as HTMLElement;
 
+const previewRenderer = createSafeSvgPreviewHost(document, elPreviewPagesContainer);
 const messageHistory = createMessageHistory();
+
 let modules: InstalledModule[] = [];
 let activeModuleId: string | null = null;
+let activeProfileId = "default";
 let currentViewId: string | null = null;
 let currentViewCleanup: (() => Promise<void>) | null = null;
 let activeSchema: { views: any[] } = { views: [] };
+let activePrintJob: ActivePrintJob | null = null;
 
 function activeSourceLabel(moduleId?: string | null): string {
   const target = moduleId ?? activeModuleId;
@@ -127,22 +193,26 @@ const proxy = createWorkerProxyManager({
   bridge: {
     invokeCapability: (request) =>
       invoke<CapabilityResponse>("capability_call", { request }),
+    invokeCapabilityBinary: (frame) =>
+      invoke<ArrayBuffer>("capability_call_binary", frame),
     readRuntimeAsset: (path) =>
       invoke<ArrayBuffer>("read_runtime_asset", { path }),
     cancelRequest: (requestId) =>
       invoke<boolean>("capability_cancel", { requestId }),
-    launchModule: (moduleId) =>
-      invoke<LaunchInfo>("launch_module", { moduleId }),
+    launchModule: (moduleId, profileId, safeMode) =>
+      invoke<LaunchInfo>("launch_module", { moduleId, profileId, safeMode }),
     unloadModule: (instanceToken) =>
       invoke<void>("unload_module", { instanceToken }),
+    handleFileDrop: (instanceToken, filePaths) =>
+      invoke<unknown[]>("handle_file_drop", { instanceToken, filePaths }),
   },
   createWorker: () =>
     new Worker(new URL("./worker/pyodide-worker.ts", import.meta.url), {
       type: "module",
     }),
   runtimeBaseUrl: resolveRuntimeBaseUrl(),
-  onUnresponsive: (moduleId) => {
-    if (activeModuleId === moduleId) {
+  onUnresponsive: (moduleId, profileId) => {
+    if (activeModuleId === moduleId && activeProfileId === profileId) {
       const msg = "La aplicación no respondió al heartbeat (15 s).";
       elRecoveryText.textContent = msg;
       elRecoveryBanner.hidden = false;
@@ -150,29 +220,65 @@ const proxy = createWorkerProxyManager({
       updateHistoryUi();
     }
   },
-  onResponsive: (moduleId) => {
-    if (activeModuleId === moduleId) {
+  onResponsive: (moduleId, profileId) => {
+    if (activeModuleId === moduleId && activeProfileId === profileId) {
       elRecoveryBanner.hidden = true;
     }
   },
-  onWorkerCrash: (moduleId, reason) => {
-    if (activeModuleId === moduleId) {
+  onWorkerCrash: (moduleId, profileId, reason) => {
+    if (activeModuleId === moduleId && activeProfileId === profileId) {
       elRecoveryText.textContent = reason;
       elRecoveryBanner.hidden = false;
       messageHistory.add("error", reason, activeSourceLabel(moduleId));
       updateHistoryUi();
     }
   },
+  onSuspended: (moduleId, profileId) => {
+    messageHistory.add(
+      "info",
+      `Instancia en segundo plano suspendida por inactividad (${profileId}).`,
+      activeSourceLabel(moduleId)
+    );
+    updateHistoryUi();
+    if (!activeModuleId) renderLauncher();
+  },
 });
 
 async function refreshModules() {
   modules = await invoke<InstalledModule[]>("list_modules");
   renderLauncher();
+  if (activeModuleId) {
+    renderProfileSelector();
+  }
+}
+
+function getActiveModuleRecord(): InstalledModule | undefined {
+  return modules.find((m) => m.module_id === activeModuleId);
+}
+
+function renderProfileSelector() {
+  const mod = getActiveModuleRecord();
+  if (!mod || mod.supports_profiles === false) {
+    elProfileSelect.hidden = true;
+    elBtnProfiles.hidden = true;
+    return;
+  }
+  const profs = Object.values(mod.profiles ?? { default: { profile_id: "default", label: "Principal", created_at: "" } });
+  elProfileSelect.replaceChildren();
+  for (const p of profs) {
+    const opt = document.createElement("option");
+    opt.value = p.profile_id;
+    opt.textContent = p.label;
+    opt.selected = p.profile_id === activeProfileId;
+    elProfileSelect.appendChild(opt);
+  }
+  elProfileSelect.hidden = false;
+  elBtnProfiles.hidden = false;
 }
 
 function renderLauncher() {
   const q = elSearch.value.trim().toLowerCase();
-  const activeSet = new Set(proxy.getActiveModuleIds());
+  const activeInstances = proxy.getActiveInstances();
   elLauncherGrid.replaceChildren();
 
   const filtered = modules.filter((m) => {
@@ -204,9 +310,13 @@ function renderLauncher() {
     h.className = "card-title";
     h.textContent = mod.name;
 
+    const running = activeInstances.filter((i) => i.moduleId === mod.module_id);
     const status = document.createElement("span");
     status.className = "badge";
-    status.textContent = activeSet.has(mod.module_id) ? "Activa" : "Cerrada";
+    status.textContent =
+      running.length > 0
+        ? `Activa (${running.map((r) => r.profileId).join(", ")})`
+        : "Cerrada";
 
     const summary = document.createElement("p");
     summary.className = "muted";
@@ -216,14 +326,18 @@ function renderLauncher() {
     btnOpen.type = "button";
     btnOpen.className = "btn btn-primary";
     btnOpen.textContent = "Abrir";
-    btnOpen.addEventListener("click", () => openApp(mod.module_id));
+    btnOpen.addEventListener("click", () => openApp(mod.module_id, "default", false));
 
     card.append(h, status, summary, btnOpen);
     elLauncherGrid.appendChild(card);
   }
 }
 
-async function openApp(moduleId: string) {
+async function openApp(
+  moduleId: string,
+  profileId: string = "default",
+  safeMode: boolean = false
+) {
   const status = await invoke<BootstrapStatus>("bootstrap_status");
   if (!status.ready) {
     openBootstrapModal(status);
@@ -233,19 +347,28 @@ async function openApp(moduleId: string) {
   const mod = modules.find((m) => m.module_id === moduleId);
   if (!mod) return;
 
-  showProgress(0.2, `Iniciando ${mod.name}...`);
+  showProgress(
+    0.2,
+    safeMode
+      ? `Abriendo ${mod.name} en modo seguro...`
+      : `Iniciando ${mod.name} (${profileId})...`
+  );
 
   try {
-    await proxy.openModule(moduleId);
+    await proxy.openModule(moduleId, profileId, safeMode);
     activeModuleId = moduleId;
-    activeSchema = await proxy.getUiSchema(moduleId);
+    activeProfileId = profileId;
+    activeSchema = await proxy.getUiSchema(moduleId, profileId);
 
     elLauncherView.hidden = true;
     elAppView.hidden = false;
     elBtnMyData.hidden = false;
     elBtnSettings.hidden = false;
+    elBtnPrintSettings.hidden = !mod.granted_scopes.typst?.enabled;
     elRecoveryBanner.hidden = true;
+    elSafeModeBadge.hidden = !safeMode;
     elActiveTitle.textContent = mod.name;
+    renderProfileSelector();
 
     const netHosts = mod.granted_scopes.net?.allowed_hosts.length ?? 0;
     elPrivacyBadge.textContent =
@@ -284,10 +407,8 @@ function renderAppTabs() {
 
 async function executeAction(modId: string, action: string, payload: unknown): Promise<any> {
   try {
-    const res = await proxy.runAction(modId, action, payload);
-    return res;
+    return await proxy.runAction(modId, action, payload, activeProfileId);
   } finally {
-    // Always clear and hide the status/progress bar when the action finishes
     hideProgress();
   }
 }
@@ -303,7 +424,6 @@ async function renderView(view: any, tablePage: number = 1) {
   const modId = activeModuleId;
   currentViewId = String(view.id ?? "");
 
-  // Optional header action buttons on any view
   if (Array.isArray(view.header_actions) && view.header_actions.length > 0) {
     const bar = docActionBar(modId, view.header_actions);
     elAppContent.appendChild(bar);
@@ -319,10 +439,13 @@ async function renderView(view: any, tablePage: number = 1) {
       view.submit_label ?? "Guardar",
       {
         pickOpen: async (extensions) => {
-          const resp = await proxy.invokeHostCapability(modId, "native.files", "pick_open", {
-            extensions,
-            multiple: false,
-          });
+          const resp = await proxy.invokeHostCapability(
+            modId,
+            "native.files",
+            "pick_open",
+            { extensions, multiple: false },
+            activeProfileId
+          );
           if (!resp.ok) {
             showToast("error", resp.error?.message ?? "No se pudo abrir el selector.");
             return null;
@@ -331,9 +454,13 @@ async function renderView(view: any, tablePage: number = 1) {
           return data.cancelled || data.files.length === 0 ? null : data.files[0];
         },
         release: async (fileHandle) => {
-          await proxy.invokeHostCapability(modId, "native.files", "release", {
-            file_handle: fileHandle,
-          });
+          await proxy.invokeHostCapability(
+            modId,
+            "native.files",
+            "release",
+            { file_handle: fileHandle },
+            activeProfileId
+          );
         },
       },
       async (payload) => {
@@ -403,9 +530,7 @@ async function renderView(view: any, tablePage: number = 1) {
     view.type === "timeline"
   ) {
     try {
-      const block = view.data_action
-        ? await executeAction(modId, view.data_action, {})
-        : view;
+      const block = view.data_action ? await executeAction(modId, view.data_action, {}) : view;
       if (block) {
         elAppContent.appendChild(renderVisualizationBlock(document, block));
       }
@@ -444,22 +569,118 @@ function docActionBar(modId: string, headerActions: any[]): HTMLElement {
   return bar;
 }
 
+async function openPrintPreviewModal(job: ActivePrintJob | null) {
+  if (!activeModuleId) return;
+  activePrintJob = job;
+
+  const pp = await invoke<PrintProfile>("get_print_profile", {
+    moduleId: activeModuleId,
+    profileId: activeProfileId,
+  });
+
+  (document.getElementById("brand-org") as HTMLInputElement).value = pp.organization ?? "";
+  (document.getElementById("brand-sub") as HTMLInputElement).value = pp.subtitle ?? "";
+  (document.getElementById("brand-footer") as HTMLInputElement).value = pp.footer ?? "";
+  (document.getElementById("brand-logo") as HTMLInputElement).value = pp.logo_slot ?? "";
+  (document.getElementById("preview-paper") as HTMLSelectElement).value = pp.paper || "a4";
+  (document.getElementById("preview-branding") as HTMLInputElement).checked =
+    pp.include_branding !== false;
+
+  const btnExport = document.getElementById("btn-preview-export") as HTMLButtonElement;
+  const btnRefresh = document.getElementById("btn-preview-refresh") as HTMLButtonElement;
+  btnExport.hidden = !job;
+  btnRefresh.hidden = !job;
+
+  previewRenderer.clear();
+  if (!dlgPrintPreview.open) {
+    dlgPrintPreview.showModal();
+  }
+  if (job) {
+    await refreshPrintPreview();
+  } else {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent =
+      "Configurá el membrete y formato de papel predeterminado para este perfil. Cuando la aplicación genere una vista previa, aparecerá acá.";
+    elPreviewPagesContainer.appendChild(p);
+  }
+}
+
+async function refreshPrintPreview() {
+  if (!activeModuleId || !activePrintJob) return;
+  const paper = (document.getElementById("preview-paper") as HTMLSelectElement).value;
+  const includeBranding = (document.getElementById("preview-branding") as HTMLInputElement).checked;
+  const start = activePrintJob.startPage;
+  const end = start + 9;
+
+  const resp = await proxy.invokeHostCapability(
+    activeModuleId,
+    "native.typst",
+    "render_preview",
+    {
+      template: activePrintJob.template,
+      data: activePrintJob.data,
+      page_range: [start, end],
+      options: {
+        title: activePrintJob.title,
+        paper,
+        include_branding: includeBranding,
+      },
+    },
+    activeProfileId
+  );
+
+  if (!resp.ok) {
+    showToast("error", resp.error?.message ?? "No se pudo generar la vista previa.");
+    return;
+  }
+
+  const data = resp.data as { page_count: number; pages: PreviewPage[] };
+  activePrintJob.totalPages = data.page_count;
+  previewRenderer.renderPages(data.pages, data.page_count);
+
+  const btnPrev = document.getElementById("btn-preview-prev") as HTMLButtonElement;
+  const btnNext = document.getElementById("btn-preview-next") as HTMLButtonElement;
+  btnPrev.hidden = start <= 1;
+  btnNext.hidden = start + data.pages.length - 1 >= data.page_count;
+}
+
 async function handleActionResponse(res: any, outputSlot?: HTMLElement) {
   if (!res) return;
   if (res.type === "notification") {
     showToast(res.level ?? "info", String(res.message ?? ""));
+  } else if (res.type === "print_preview") {
+    await openPrintPreviewModal({
+      template: String(res.template ?? "@platform/report:1.0"),
+      data: res.data ?? {},
+      suggested_name: String(res.suggested_name ?? "informe.pdf"),
+      title: String(res.options?.title ?? res.data?.title ?? "Informe"),
+      startPage: 1,
+      totalPages: 1,
+    });
   } else if (
     outputSlot &&
-    ["dashboard", "cards", "key_value", "chart", "progress_list", "timeline", "markdown", "table"].includes(
-      res.type
-    )
+    [
+      "dashboard",
+      "cards",
+      "key_value",
+      "chart",
+      "progress_list",
+      "timeline",
+      "markdown",
+      "table",
+    ].includes(res.type)
   ) {
     outputSlot.replaceChildren(renderVisualizationBlock(document, res));
     if (res.notice) {
       showToast("success", String(res.notice));
     }
   }
-  if (Array.isArray(res.refresh_views) && currentViewId && res.refresh_views.includes(currentViewId)) {
+  if (
+    Array.isArray(res.refresh_views) &&
+    currentViewId &&
+    res.refresh_views.includes(currentViewId)
+  ) {
     const view = activeSchema.views.find((v) => v.id === currentViewId);
     if (view) await renderView(view);
   }
@@ -469,6 +690,93 @@ function openBootstrapModal(status: BootstrapStatus) {
   const txt = document.getElementById("bootstrap-status-text") as HTMLElement;
   txt.textContent = `Faltan ${status.missing_artifacts.length} de ${status.total_artifacts} archivos (Pyodide ${status.pyodide_version}).`;
   if (!dlgBootstrap.open) dlgBootstrap.showModal();
+}
+
+function renderProfilesModal() {
+  const mod = getActiveModuleRecord();
+  const listEl = document.getElementById("profiles-list") as HTMLElement;
+  listEl.replaceChildren();
+  if (!mod) return;
+
+  const profs = Object.values(mod.profiles ?? {});
+  for (const p of profs) {
+    const li = document.createElement("li");
+    li.className = "profile-row";
+
+    const info = document.createElement("span");
+    info.textContent =
+      p.profile_id === activeProfileId
+        ? `${p.label} (${p.profile_id}) — Activo`
+        : `${p.label} (${p.profile_id})`;
+
+    const actions = document.createElement("div");
+    actions.className = "inline-actions";
+
+    if (p.profile_id !== activeProfileId) {
+      const btnSwitch = document.createElement("button");
+      btnSwitch.type = "button";
+      btnSwitch.className = "btn btn-sm btn-primary";
+      btnSwitch.textContent = "Abrir";
+      btnSwitch.addEventListener("click", async () => {
+        dlgProfiles.close();
+        await openApp(mod.module_id, p.profile_id, false);
+      });
+      actions.appendChild(btnSwitch);
+    }
+
+    const btnRename = document.createElement("button");
+    btnRename.type = "button";
+    btnRename.className = "btn btn-sm";
+    btnRename.textContent = "Renombrar";
+    btnRename.addEventListener("click", async () => {
+      const next = window.prompt("Nuevo nombre para el perfil:", p.label);
+      if (!next?.trim()) return;
+      try {
+        await invoke("rename_app_profile", {
+          moduleId: mod.module_id,
+          profileId: p.profile_id,
+          newLabel: next.trim(),
+        });
+        await refreshModules();
+        renderProfilesModal();
+        showToast("success", "Perfil renombrado.");
+      } catch (e: any) {
+        showToast("error", e?.message ?? String(e));
+      }
+    });
+    actions.appendChild(btnRename);
+
+    if (p.profile_id !== "default") {
+      const btnDelete = document.createElement("button");
+      btnDelete.type = "button";
+      btnDelete.className = "btn btn-sm btn-danger";
+      btnDelete.textContent = "Eliminar";
+      btnDelete.addEventListener("click", async () => {
+        if (!window.confirm(`¿Eliminar el perfil '${p.label}' y todos sus datos?`)) return;
+        try {
+          await proxy.closeModule(mod.module_id, p.profile_id);
+          await invoke("delete_app_profile", {
+            moduleId: mod.module_id,
+            profileId: p.profile_id,
+          });
+          await refreshModules();
+          if (activeProfileId === p.profile_id) {
+            dlgProfiles.close();
+            await openApp(mod.module_id, "default", false);
+          } else {
+            renderProfilesModal();
+          }
+          showToast("warning", `Perfil '${p.label}' eliminado.`);
+        } catch (e: any) {
+          showToast("error", e?.message ?? String(e));
+        }
+      });
+      actions.appendChild(btnDelete);
+    }
+
+    li.append(info, actions);
+    listEl.appendChild(li);
+  }
 }
 
 // Wire top-level buttons
@@ -484,10 +792,158 @@ elBtnHome.addEventListener("click", async () => {
   elLauncherView.hidden = false;
   elBtnMyData.hidden = true;
   elBtnSettings.hidden = true;
+  elBtnPrintSettings.hidden = true;
+  elProfileSelect.hidden = true;
+  elBtnProfiles.hidden = true;
   elPrivacyBadge.hidden = true;
+  elSafeModeBadge.hidden = true;
   elRecoveryBanner.hidden = true;
   elActiveTitle.textContent = "paltaforma";
   renderLauncher();
+});
+
+elProfileSelect.addEventListener("change", async () => {
+  if (!activeModuleId) return;
+  const nextProfile = elProfileSelect.value;
+  if (nextProfile && nextProfile !== activeProfileId) {
+    await openApp(activeModuleId, nextProfile, false);
+  }
+});
+
+elBtnProfiles.addEventListener("click", () => {
+  renderProfilesModal();
+  dlgProfiles.showModal();
+});
+
+document.getElementById("btn-profile-create")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const labelInput = document.getElementById("new-profile-label") as HTMLInputElement;
+  const idInput = document.getElementById("new-profile-id") as HTMLInputElement;
+  const label = labelInput.value.trim();
+  const profileId =
+    idInput.value.trim().toLowerCase() ||
+    label
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+  try {
+    await invoke("create_app_profile", { moduleId: activeModuleId, profileId, label });
+    labelInput.value = "";
+    idInput.value = "";
+    await refreshModules();
+    renderProfilesModal();
+    showToast("success", `Perfil '${label}' creado.`);
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+document.getElementById("btn-profile-duplicate")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const labelInput = document.getElementById("new-profile-label") as HTMLInputElement;
+  const idInput = document.getElementById("new-profile-id") as HTMLInputElement;
+  const dstLabel = labelInput.value.trim() || `Copia de ${activeProfileId}`;
+  const dstProfileId =
+    idInput.value.trim().toLowerCase() ||
+    dstLabel
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+  try {
+    await invoke("duplicate_app_profile", {
+      moduleId: activeModuleId,
+      srcProfileId: activeProfileId,
+      dstProfileId,
+      dstLabel,
+    });
+    labelInput.value = "";
+    idInput.value = "";
+    await refreshModules();
+    renderProfilesModal();
+    showToast("success", `Perfil duplicado como '${dstLabel}'.`);
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+elBtnPrintSettings.addEventListener("click", () => {
+  void openPrintPreviewModal(null);
+});
+
+dlgPrintPreview.addEventListener("close", () => {
+  previewRenderer.clear();
+});
+
+document.getElementById("btn-preview-refresh")?.addEventListener("click", () => {
+  void refreshPrintPreview();
+});
+
+document.getElementById("btn-preview-prev")?.addEventListener("click", () => {
+  if (!activePrintJob) return;
+  activePrintJob.startPage = Math.max(1, activePrintJob.startPage - 10);
+  void refreshPrintPreview();
+});
+
+document.getElementById("btn-preview-next")?.addEventListener("click", () => {
+  if (!activePrintJob) return;
+  activePrintJob.startPage += 10;
+  void refreshPrintPreview();
+});
+
+document.getElementById("btn-preview-export")?.addEventListener("click", async () => {
+  if (!activeModuleId || !activePrintJob) return;
+  const paper = (document.getElementById("preview-paper") as HTMLSelectElement).value;
+  const pdfStandard = (document.getElementById("preview-standard") as HTMLSelectElement).value;
+  const includeBranding = (document.getElementById("preview-branding") as HTMLInputElement).checked;
+
+  const resp = await proxy.invokeHostCapability(
+    activeModuleId,
+    "native.typst",
+    "export_pdf",
+    {
+      template: activePrintJob.template,
+      data: activePrintJob.data,
+      suggested_name: activePrintJob.suggested_name,
+      options: {
+        title: activePrintJob.title,
+        paper,
+        pdf_standard: pdfStandard,
+        include_branding: includeBranding,
+      },
+    },
+    activeProfileId
+  );
+  if (!resp.ok) {
+    showToast("error", resp.error?.message ?? "No se pudo exportar el PDF.");
+  } else if ((resp.data as any)?.exported) {
+    showToast("success", "PDF guardado correctamente.");
+  }
+});
+
+document.getElementById("btn-save-branding")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const profile: PrintProfile = {
+    organization: (document.getElementById("brand-org") as HTMLInputElement).value.trim(),
+    subtitle: (document.getElementById("brand-sub") as HTMLInputElement).value.trim(),
+    footer: (document.getElementById("brand-footer") as HTMLInputElement).value.trim(),
+    paper: (document.getElementById("preview-paper") as HTMLSelectElement).value,
+    logo_slot:
+      (document.getElementById("brand-logo") as HTMLInputElement).value.trim() || null,
+    include_branding: (document.getElementById("preview-branding") as HTMLInputElement).checked,
+  };
+  try {
+    await invoke("save_print_profile", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+      profile,
+    });
+    showToast("success", "Membrete guardado en print_profile.json.");
+    if (activePrintJob) {
+      await refreshPrintPreview();
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
 });
 
 elSearch.addEventListener("input", () => renderLauncher());
@@ -546,9 +1002,14 @@ elBtnInstallZip.addEventListener("click", async () => {
   }
 });
 
-elBtnMyData.addEventListener("click", () => dlgData.showModal());
-elBtnSettings.addEventListener("click", () => {
+elBtnMyData.addEventListener("click", () => {
+  (document.getElementById("backup-passphrase") as HTMLInputElement).value = "";
+  dlgData.showModal();
+});
+
+elBtnSettings.addEventListener("click", async () => {
   if (!activeModuleId) return;
+  const mod = getActiveModuleRecord();
   const container = document.getElementById("settings-permissions") as HTMLElement;
   container.replaceChildren();
   for (const cap of ["native.net", "native.files", "native.typst", "native.sqlite"]) {
@@ -564,25 +1025,141 @@ elBtnSettings.addEventListener("click", () => {
     });
     container.appendChild(btn);
   }
+
+  // Keychain auth_profiles section
+  const authSection = document.getElementById("settings-auth-section") as HTMLElement;
+  const authContainer = document.getElementById("settings-auth-profiles") as HTMLElement;
+  authContainer.replaceChildren();
+  const authProfiles = mod?.granted_scopes.net?.auth_profiles ?? {};
+  const authEntries = Object.entries(authProfiles);
+  if (authEntries.length > 0) {
+    authSection.hidden = false;
+    for (const [name, cfg] of authEntries) {
+      const row = document.createElement("div");
+      row.className = "auth-profile-row";
+      const lbl = document.createElement("span");
+      lbl.textContent = `${cfg.label ?? name} (${cfg.host} · ${cfg.header})`;
+      const inp = document.createElement("input");
+      inp.type = "password";
+      inp.autocomplete = "off";
+      inp.placeholder = "Ingresá token o API key...";
+      const btnSave = document.createElement("button");
+      btnSave.type = "button";
+      btnSave.className = "btn btn-sm btn-primary";
+      btnSave.textContent = "Guardar";
+      btnSave.addEventListener("click", async () => {
+        if (!activeModuleId || !inp.value) return;
+        try {
+          await invoke("set_auth_profile_secret", {
+            moduleId: activeModuleId,
+            profileId: activeProfileId,
+            authProfile: name,
+            secret: inp.value,
+          });
+          inp.value = "";
+          showToast("success", `Credencial '${name}' guardada en el llavero.`);
+        } catch (e: any) {
+          showToast("error", e?.message ?? String(e));
+        }
+      });
+      const btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "btn btn-sm";
+      btnDel.textContent = "Borrar";
+      btnDel.addEventListener("click", async () => {
+        if (!activeModuleId) return;
+        try {
+          await invoke("delete_auth_profile_secret", {
+            moduleId: activeModuleId,
+            profileId: activeProfileId,
+            authProfile: name,
+          });
+          showToast("info", `Credencial '${name}' eliminada.`);
+        } catch (e: any) {
+          showToast("error", e?.message ?? String(e));
+        }
+      });
+      row.append(lbl, inp, btnSave, btnDel);
+      authContainer.appendChild(row);
+    }
+  } else {
+    authSection.hidden = true;
+  }
+
+  // Network activity audit log
+  const auditBox = document.getElementById("settings-net-audit") as HTMLElement;
+  auditBox.replaceChildren();
+  const audit = await invoke<NetAuditEntry[]>("get_network_audit", {
+    moduleId: activeModuleId,
+  });
+  if (audit.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "Sin actividad de red registrada en esta sesión.";
+    auditBox.appendChild(empty);
+  } else {
+    const ul = document.createElement("ul");
+    ul.className = "audit-list";
+    for (const item of audit.slice(0, 30)) {
+      const li = document.createElement("li");
+      li.className = "audit-item";
+      const st = item.error_code
+        ? `ERROR ${item.error_code}`
+        : `HTTP ${item.status ?? "?"}${item.from_cache ? " (caché)" : ""}`;
+      li.textContent = `[${item.profile_id}] ${item.method} ${item.host} → ${st} (${item.bytes} B)`;
+      ul.appendChild(li);
+    }
+    auditBox.appendChild(ul);
+  }
+
   dlgSettings.showModal();
 });
 
 document.getElementById("btn-create-backup")?.addEventListener("click", async () => {
   if (!activeModuleId) return;
-  const res = await invoke("create_backup_dialog", { moduleId: activeModuleId });
-  if (res) showToast("success", "Copia .appbackup guardada.");
+  const passEl = document.getElementById("backup-passphrase") as HTMLInputElement;
+  const passphrase = passEl.value || null;
+  try {
+    const res = await invoke("create_backup_dialog", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+      passphrase,
+    });
+    passEl.value = "";
+    if (res) {
+      showToast(
+        "success",
+        passphrase
+          ? "Copia cifrada .appbackup guardada."
+          : "Copia .appbackup guardada."
+      );
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
 });
 
 document.getElementById("btn-restore-backup")?.addEventListener("click", async () => {
   if (!activeModuleId) return;
-  const res = await invoke("restore_backup_dialog", { moduleId: activeModuleId });
-  if (res) showToast("success", "Copia .appbackup restaurada.");
+  const passEl = document.getElementById("backup-passphrase") as HTMLInputElement;
+  const passphrase = passEl.value || null;
+  try {
+    const res = await invoke("restore_backup_dialog", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+      passphrase,
+    });
+    passEl.value = "";
+    if (res) showToast("success", "Copia .appbackup restaurada.");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
 });
 
 document.getElementById("btn-uninstall-keep")?.addEventListener("click", async () => {
   if (!activeModuleId) return;
   const id = activeModuleId;
-  await proxy.closeModule(id);
+  await proxy.closeAllProfilesOf(id);
   await invoke("uninstall_app", { moduleId: id, deleteData: false });
   dlgSettings.close();
   elBtnHome.click();
@@ -593,7 +1170,7 @@ document.getElementById("btn-uninstall-keep")?.addEventListener("click", async (
 document.getElementById("btn-uninstall-purge")?.addEventListener("click", async () => {
   if (!activeModuleId) return;
   const id = activeModuleId;
-  await proxy.closeModule(id);
+  await proxy.closeAllProfilesOf(id);
   await invoke("uninstall_app", { moduleId: id, deleteData: true });
   dlgSettings.close();
   elBtnHome.click();
@@ -622,27 +1199,37 @@ document.getElementById("btn-bootstrap-cancel")?.addEventListener("click", async
 
 elBtnCancelTask.addEventListener("click", async () => {
   if (activeModuleId) {
-    await proxy.cancelActiveRequests(activeModuleId);
+    await proxy.cancelActiveRequests(activeModuleId, activeProfileId);
   }
 });
 
 document.getElementById("btn-recovery-wait")?.addEventListener("click", () => {
-  if (activeModuleId) proxy.resetHeartbeat(activeModuleId);
+  if (activeModuleId) proxy.resetHeartbeat(activeModuleId, activeProfileId);
   elRecoveryBanner.hidden = true;
 });
 
 document.getElementById("btn-recovery-restart")?.addEventListener("click", async () => {
   if (!activeModuleId) return;
   const id = activeModuleId;
-  await proxy.closeModule(id);
-  await openApp(id);
+  const pid = activeProfileId;
+  await proxy.closeModule(id, pid);
+  await openApp(id, pid, false);
+});
+
+document.getElementById("btn-recovery-safe")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const id = activeModuleId;
+  const pid = activeProfileId;
+  await proxy.closeModule(id, pid);
+  await openApp(id, pid, true);
+  showToast("warning", "Aplicación abierta en modo seguro (solo lectura).");
 });
 
 document.getElementById("btn-recovery-restore")?.addEventListener("click", () => {
   dlgData.showModal();
 });
 
-// Listen to host UI events
+// Listen to host UI & Tauri Drag & Drop events
 async function initShell() {
   await listen<{ module_id?: string; fraction: number; message: string }>(
     "paltaforma://ui-progress",
@@ -669,13 +1256,24 @@ async function initShell() {
     (e) => {
       const meter = document.getElementById("bootstrap-meter") as HTMLProgressElement;
       const txt = document.getElementById("bootstrap-status-text") as HTMLElement;
-      const pct = e.payload.total_bytes > 0
-        ? Math.round((e.payload.downloaded_bytes / e.payload.total_bytes) * 100)
-        : 0;
+      const pct =
+        e.payload.total_bytes > 0
+          ? Math.round((e.payload.downloaded_bytes / e.payload.total_bytes) * 100)
+          : 0;
       meter.value = pct;
       txt.textContent = `Descargando ${e.payload.artifact_id} (${pct}%)...`;
     }
   );
+  await listen<{ paths?: string[] }>("tauri://drag-drop", async (e) => {
+    const paths = e.payload?.paths ?? [];
+    if (!activeModuleId || paths.length === 0) return;
+    try {
+      const res = await proxy.handleFileDrop(activeModuleId, paths, activeProfileId);
+      await handleActionResponse(res);
+    } catch (err: any) {
+      showToast("error", err?.message ?? "No se pudieron abrir los archivos arrastrados.");
+    }
+  });
 
   await refreshModules();
   const bs = await invoke<BootstrapStatus>("bootstrap_status");

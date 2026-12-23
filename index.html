@@ -13,7 +13,15 @@
           <img src="/icon.png" alt="" class="brand-icon" width="28" height="28" />
           <button id="btn-home" type="button" class="btn btn-ghost">Apps</button>
           <span id="active-app-title" class="app-title">paltaforma</span>
+          <select
+            id="profile-select"
+            class="profile-select"
+            aria-label="Perfil activo"
+            hidden
+          ></select>
+          <button id="btn-profiles" type="button" class="btn btn-sm" hidden>Perfiles</button>
           <span id="privacy-badge" class="badge" hidden></span>
+          <span id="safe-mode-badge" class="badge badge-warn" hidden>Modo seguro (solo lectura)</span>
         </div>
         <div class="topbar-right">
           <button id="btn-history" type="button" class="btn btn-ghost">
@@ -22,6 +30,7 @@
           <button id="btn-install-zip" type="button" class="btn btn-primary">
             Instalar paquete (.palta)
           </button>
+          <button id="btn-print-settings" type="button" class="btn" hidden>Impresión</button>
           <button id="btn-my-data" type="button" class="btn" hidden>Mis datos</button>
           <button id="btn-app-settings" type="button" class="btn" hidden>Ajustes</button>
         </div>
@@ -32,6 +41,7 @@
         <div class="banner-actions">
           <button id="btn-recovery-wait" type="button" class="btn">Esperar</button>
           <button id="btn-recovery-restart" type="button" class="btn btn-primary">Reiniciar app</button>
+          <button id="btn-recovery-safe" type="button" class="btn">Abrir en modo seguro</button>
           <button id="btn-recovery-restore" type="button" class="btn">Restaurar respaldo</button>
         </div>
       </div>
@@ -84,7 +94,7 @@
       </div>
     </dialog>
 
-    <!-- Local ZIP install consent modal -->
+    <!-- Local package install consent modal -->
     <dialog id="install-dialog" aria-labelledby="install-title">
       <h1 id="install-title">Instalar aplicación local</h1>
       <p class="warning-box">
@@ -99,11 +109,113 @@
       </form>
     </dialog>
 
-    <!-- Data & backup modal -->
+    <!-- Profiles management modal (Phase 2) -->
+    <dialog id="profiles-dialog" aria-labelledby="profiles-title">
+      <h1 id="profiles-title">Gestionar perfiles</h1>
+      <p class="muted">
+        Cada perfil aísla su propia base SQLite, archivos privados, caché de red y configuración de impresión.
+      </p>
+      <ul id="profiles-list" class="profiles-list"></ul>
+      <hr />
+      <h2>Crear nuevo perfil</h2>
+      <div class="stack">
+        <label class="form-field">
+          <span>Nombre visible</span>
+          <input id="new-profile-label" type="text" placeholder="Ej.: Estudio Contable" />
+        </label>
+        <label class="form-field">
+          <span>Identificador (a-z, 0-9, -)</span>
+          <input id="new-profile-id" type="text" placeholder="Ej.: estudio" />
+        </label>
+        <div class="inline-actions">
+          <button id="btn-profile-create" type="button" class="btn btn-primary">Crear perfil vacío</button>
+          <button id="btn-profile-duplicate" type="button" class="btn">Duplicar perfil activo</button>
+        </div>
+      </div>
+      <form method="dialog" class="dialog-actions">
+        <button value="close" class="btn" autofocus>Cerrar</button>
+      </form>
+    </dialog>
+
+    <!-- Print Preview & Branding modal (Phase 2) -->
+    <dialog id="print-preview-dialog" class="dialog-wide" aria-labelledby="print-preview-title">
+      <h1 id="print-preview-title">Vista previa e impresión</h1>
+      <div class="print-toolbar">
+        <label class="inline-option">
+          <span>Papel</span>
+          <select id="preview-paper">
+            <option value="a4">A4</option>
+            <option value="a4-landscape">A4 Apaisado</option>
+            <option value="us-letter">Carta</option>
+            <option value="us-letter-landscape">Carta Apaisada</option>
+            <option value="legal">Oficio / Legal</option>
+            <option value="ticket-80mm">Ticket 80 mm</option>
+            <option value="ticket-58mm">Ticket 58 mm</option>
+          </select>
+        </label>
+        <label class="inline-option">
+          <span>Estándar PDF</span>
+          <select id="preview-standard">
+            <option value="1.7">PDF 1.7</option>
+            <option value="a-2b">PDF/A-2b (Archivo)</option>
+            <option value="ua-1">PDF/UA-1 (Accesible)</option>
+          </select>
+        </label>
+        <label class="inline-option">
+          <input id="preview-branding" type="checkbox" checked />
+          <span>Incluir membrete</span>
+        </label>
+        <button id="btn-preview-refresh" type="button" class="btn btn-sm">Actualizar vista</button>
+        <button id="btn-preview-export" type="button" class="btn btn-primary btn-sm">Guardar PDF</button>
+      </div>
+
+      <details class="branding-details">
+        <summary>Ajustes de membrete del perfil (print_profile.json)</summary>
+        <div class="stack branding-form">
+          <label class="form-field">
+            <span>Organización / Titular</span>
+            <input id="brand-org" type="text" placeholder="Ej.: Estudio Pérez & Asoc." />
+          </label>
+          <label class="form-field">
+            <span>Subtítulo / Datos de contacto</span>
+            <input id="brand-sub" type="text" placeholder="Ej.: CUIT 20-00000000-0 · Buenos Aires" />
+          </label>
+          <label class="form-field">
+            <span>Pie de página</span>
+            <input id="brand-footer" type="text" placeholder="Ej.: Documento interno" />
+          </label>
+          <label class="form-field">
+            <span>Slot de logo en assets del perfil (opcional)</span>
+            <input id="brand-logo" type="text" placeholder="Ej.: logo" />
+          </label>
+          <button id="btn-save-branding" type="button" class="btn btn-sm">Guardar membrete</button>
+        </div>
+      </details>
+
+      <div id="preview-pages-container" class="preview-pages"></div>
+      <div class="dialog-actions">
+        <button id="btn-preview-prev" type="button" class="btn btn-sm" hidden>← Páginas anteriores</button>
+        <button id="btn-preview-next" type="button" class="btn btn-sm" hidden>Páginas siguientes →</button>
+        <form method="dialog">
+          <button value="close" class="btn" autofocus>Cerrar</button>
+        </form>
+      </div>
+    </dialog>
+
+    <!-- Data & encrypted backup modal -->
     <dialog id="data-dialog" aria-labelledby="data-title">
       <h1 id="data-title">Mis datos</h1>
-      <p>Podés guardar o restaurar una copia completa (.appbackup) de esta aplicación.</p>
-      <div class="stack">
+      <p>Podés guardar o restaurar una copia completa (.appbackup) del perfil activo.</p>
+      <label class="form-field">
+        <span>Contraseña de cifrado opcional (XChaCha20-Poly1305)</span>
+        <input
+          id="backup-passphrase"
+          type="password"
+          autocomplete="off"
+          placeholder="Dejá vacío para respaldo sin cifrar"
+        />
+      </label>
+      <div class="stack" style="margin-top: 0.75rem">
         <button id="btn-create-backup" type="button" class="btn btn-primary">
           Guardar copia de seguridad (.appbackup)
         </button>
@@ -116,10 +228,22 @@
       </form>
     </dialog>
 
-    <!-- Settings & permission revocation modal -->
-    <dialog id="settings-dialog" aria-labelledby="settings-title">
-      <h1 id="settings-title">Permisos y desinstalación</h1>
+    <!-- Settings, permission revocation, credentials & network audit modal -->
+    <dialog id="settings-dialog" class="dialog-wide" aria-labelledby="settings-title">
+      <h1 id="settings-title">Ajustes, permisos y red</h1>
+      <h2>Permisos activos</h2>
       <div id="settings-permissions" class="stack"></div>
+
+      <div id="settings-auth-section" hidden>
+        <hr />
+        <h2>Credenciales (Llavero del sistema)</h2>
+        <div id="settings-auth-profiles" class="stack"></div>
+      </div>
+
+      <hr />
+      <h2>Actividad reciente de red</h2>
+      <div id="settings-net-audit" class="audit-box"></div>
+
       <hr />
       <div class="stack">
         <button id="btn-uninstall-keep" type="button" class="btn">

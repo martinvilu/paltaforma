@@ -1,16 +1,17 @@
 /// <reference lib="webworker" />
 /**
- * Dedicated Web Worker running Pyodide (CPython WASM) and injected `host_sdk`.
+ * Dedicated Web Worker running Pyodide (CPython WASM) and injected `host_sdk` (Phase 2).
  *
  * Security & cross-WebView notes:
  * - Never calls Tauri `invoke` directly (only `postMessage` to main-thread proxy).
  * - Never knows or transmits `instance_token` / `module_id` / `profile_id`.
  * - Fetches Pyodide, verified wheels, and `/inst/<ephemeral_prefix>/...` via the host
- *   `read_runtime_asset` IPC bridge (same containment rules as `paltaforma-rt://`), avoiding
- *   WebKitGTK cross-scheme Worker fetch limitations and `importScripts` DOMException.
+ *   `read_runtime_asset` IPC bridge (same containment rules as `paltaforma-rt://`).
+ * - Streams raw bytes for `host.files.read_bytes` / `write_bytes` over the native binary IPC channel.
  */
 
 const HOST_SDK_PY = `
+import base64
 import json
 
 class HostError(Exception):
@@ -34,6 +35,16 @@ async def _call(capability: str, method: str, params: dict):
             err.get("details"),
         )
     return resp.get("data")
+
+async def _call_binary(capability: str, method: str, params: dict, payload=None):
+    from js import __paltaforma_call_binary, Uint8Array
+    js_payload = Uint8Array.new(payload) if payload is not None else None
+    res = await __paltaforma_call_binary(capability, method, json.dumps(params), js_payload)
+    meta = json.loads(res.headerJson)
+    if not meta.get("ok"):
+        raise HostError("E_BACKEND_ERROR", meta.get("error", "Error en canal binario."), False)
+    raw_bytes = bytes(res.payload.to_py()) if getattr(res, "payload", None) is not None else b""
+    return meta, raw_bytes
 
 class _SqliteAlias:
     def __init__(self, alias: str):
@@ -67,13 +78,38 @@ class _Reports:
             p["options"] = options
         return await _call("native.typst", "export_pdf", p)
 
+    async def preview(self, template: str, data: dict, options=None, page_range=None):
+        p = {"template": template, "data": data}
+        if options is not None:
+            p["options"] = options
+        if page_range is not None:
+            p["page_range"] = list(page_range)
+        return await _call("native.typst", "render_preview", p)
+
+    async def from_sqlite(self, template: str, db: str, queries: dict, extra_data=None, output="preview", suggested_name="informe.pdf", options=None, page_range=None):
+        p = {
+            "template": template,
+            "db": db,
+            "queries": queries,
+            "output": output,
+            "suggested_name": suggested_name,
+        }
+        if extra_data is not None:
+            p["extra_data"] = extra_data
+        if options is not None:
+            p["options"] = options
+        if page_range is not None:
+            p["page_range"] = list(page_range)
+        return await _call("native.typst", "render_from_sqlite", p)
+
 class _Net:
-    async def request(self, method: str, url: str, headers=None, query=None, body=None, response_type="json", timeout_ms=None):
-        p = {"method": method, "url": url, "response_type": response_type}
+    async def request(self, method: str, url: str, headers=None, query=None, body=None, response_type="json", timeout_ms=None, auth_profile=None, cache_mode="default"):
+        p = {"method": method, "url": url, "response_type": response_type, "cache_mode": cache_mode}
         if headers is not None: p["headers"] = headers
         if query is not None: p["query"] = query
         if body is not None: p["body"] = body
         if timeout_ms is not None: p["timeout_ms"] = timeout_ms
+        if auth_profile is not None: p["auth_profile"] = auth_profile
         return await _call("native.net", "request", p)
 
     async def get(self, url: str, **kwargs):
@@ -81,6 +117,13 @@ class _Net:
 
     async def post(self, url: str, **kwargs):
         return await self.request("POST", url, **kwargs)
+
+    async def download_and_save(self, url: str, suggested_name: str, headers=None, timeout_ms=None, auth_profile=None):
+        p = {"url": url, "suggested_name": suggested_name}
+        if headers is not None: p["headers"] = headers
+        if timeout_ms is not None: p["timeout_ms"] = timeout_ms
+        if auth_profile is not None: p["auth_profile"] = auth_profile
+        return await _call("native.net", "download_and_save", p)
 
 class _Files:
     async def pick_open(self, extensions=None, multiple=False, title=None, max_bytes=None):
@@ -90,6 +133,13 @@ class _Files:
         if max_bytes is not None: p["max_bytes"] = max_bytes
         return await _call("native.files", "pick_open", p)
 
+    async def pick_save(self, suggested_name: str, extensions=None, title=None, max_bytes=None):
+        p = {"suggested_name": suggested_name}
+        if extensions is not None: p["extensions"] = extensions
+        if title is not None: p["title"] = title
+        if max_bytes is not None: p["max_bytes"] = max_bytes
+        return await _call("native.files", "pick_save", p)
+
     async def stat(self, file_handle: str):
         return await _call("native.files", "stat", {"file_handle": file_handle})
 
@@ -97,6 +147,43 @@ class _Files:
         p = {"file_handle": file_handle, "offset": offset, "encoding": encoding}
         if max_bytes is not None: p["max_bytes"] = max_bytes
         return await _call("native.files", "read_text", p)
+
+    async def read_bytes(self, file_handle: str, offset: int = 0, length=None):
+        p = {"file_handle": file_handle, "offset": offset}
+        if length is not None: p["length"] = length
+        meta, raw = await _call_binary("native.files", "read_bytes", p)
+        return {"data": raw, "bytes_read": meta.get("bytes_read", len(raw)), "next_offset": meta.get("next_offset", offset + len(raw)), "eof": bool(meta.get("eof", True))}
+
+    async def write_text(self, write_handle: str, text: str, offset=None):
+        p = {"write_handle": write_handle, "text": text}
+        if offset is not None: p["offset"] = offset
+        return await _call("native.files", "write_text", p)
+
+    async def write_bytes(self, write_handle: str, data: bytes, offset=None):
+        p = {"write_handle": write_handle}
+        if offset is not None: p["offset"] = offset
+        meta, _ = await _call_binary("native.files", "write_bytes", p, bytes(data))
+        return meta
+
+    async def commit_save(self, write_handle: str):
+        return await _call("native.files", "commit_save", {"write_handle": write_handle})
+
+    async def private_put(self, key: str, data):
+        if isinstance(data, str):
+            return await _call("native.files", "private_put", {"key": key, "text": data})
+        return await _call("native.files", "private_put", {"key": key, "data_base64": base64.b64encode(bytes(data)).decode("ascii")})
+
+    async def private_get(self, key: str, as_text: bool = False):
+        res = await _call("native.files", "private_get", {"key": key, "as_text": as_text})
+        if as_text:
+            return res.get("text")
+        return base64.b64decode(res.get("data_base64", ""))
+
+    async def private_delete(self, key: str):
+        return await _call("native.files", "private_delete", {"key": key})
+
+    async def copy_to_profile_asset(self, file_handle: str, asset_slot: str):
+        return await _call("native.files", "copy_to_profile_asset", {"file_handle": file_handle, "asset_slot": asset_slot})
 
     async def release(self, file_handle: str):
         return await _call("native.files", "release", {"file_handle": file_handle})
@@ -133,6 +220,10 @@ let pyodide: any = null;
 let reqCounter = 0;
 let assetCounter = 0;
 const pendingCapabilities = new Map<string, (respJson: string) => void>();
+const pendingBinaryCapabilities = new Map<
+  string,
+  (result: { headerJson: string; payload: Uint8Array | null }) => void
+>();
 const pendingAssets = new Map<
   string,
   { resolve: (bytes: ArrayBuffer) => void; reject: (err: Error) => void }
@@ -150,6 +241,44 @@ const pendingAssets = new Map<
       method,
       params: JSON.parse(paramsJson),
     });
+  });
+};
+
+(self as any).__paltaforma_call_binary = (
+  capability: string,
+  method: string,
+  paramsJson: string,
+  jsPayload: Uint8Array | null
+) => {
+  return new Promise<{ headerJson: string; payload: Uint8Array | null }>((resolve) => {
+    reqCounter += 1;
+    const requestId = `wbreq_${Date.now()}_${reqCounter}`;
+    pendingBinaryCapabilities.set(requestId, resolve);
+    if (jsPayload) {
+      const buf = jsPayload.buffer.slice(
+        jsPayload.byteOffset,
+        jsPayload.byteOffset + jsPayload.byteLength
+      );
+      self.postMessage(
+        {
+          type: "capability_call_binary",
+          request_id: requestId,
+          capability,
+          method,
+          params: JSON.parse(paramsJson),
+          payload: buf,
+        },
+        [buf]
+      );
+    } else {
+      self.postMessage({
+        type: "capability_call_binary",
+        request_id: requestId,
+        capability,
+        method,
+        params: JSON.parse(paramsJson),
+      });
+    }
   });
 };
 
@@ -179,8 +308,6 @@ function installRuntimeFetchShim(runtimeBaseUrl: string) {
   const basePrefix = runtimeBaseUrl.replace(/\/+$/, "");
   const originalFetch = globalThis.fetch.bind(globalThis);
 
-  // WebKitGTK can reject WebAssembly.instantiateStreaming on synthetic Response objects,
-  // and pyodide.mjs swallows the rejection without falling back (causing a permanent hang).
   const origInstantiateStreaming = WebAssembly.instantiateStreaming?.bind(WebAssembly);
   if (origInstantiateStreaming) {
     WebAssembly.instantiateStreaming = async (source, importObject) => {
@@ -203,10 +330,9 @@ function installRuntimeFetchShim(runtimeBaseUrl: string) {
           ? input.href
           : input.url;
 
-    // Intercept local runtimeBaseUrl OR Pyodide's default CDN URL if it resolves wheels there
     let relPath: string | null = null;
     if (urlStr.startsWith(basePrefix + "/")) {
-      relPath = urlStr.slice(basePrefix.length); // starts with '/'
+      relPath = urlStr.slice(basePrefix.length);
     } else {
       const cdnMatch = urlStr.match(/^https:\/\/cdn\.jsdelivr\.net\/pyodide\/v[^/]+\/full\/(.+)$/);
       if (cdnMatch) {
@@ -226,7 +352,6 @@ function installRuntimeFetchShim(runtimeBaseUrl: string) {
       }
     }
 
-    // Block all external network fetches from the Worker (SPEC.md §3.2)
     if (/^https?:\/\//i.test(urlStr) && !urlStr.startsWith(self.location.origin)) {
       throw new TypeError("Red directa bloqueada en Worker: usá host.net.");
     }
@@ -253,8 +378,6 @@ async function bootModule(payload: {
 }) {
   installRuntimeFetchShim(payload.runtimeBaseUrl);
 
-  // Pre-load pyodide.asm.js first so `globalThis._createPyodideModule` is defined
-  // before `loadPyodide()`, bypassing `importScripts` inside ES Module Workers on WebKitGTK.
   if (typeof (globalThis as any)._createPyodideModule !== "function") {
     await importRuntimeModuleFromBytes("/pyodide/pyodide.asm.js");
   }
@@ -266,16 +389,13 @@ async function bootModule(payload: {
     lockFileURL: `${indexURL}pyodide-lock.json`,
   });
 
-  // Load declared module dependencies from local wheels_cache (offline)
   const deps = payload.dependencies ?? [];
   if (deps.length > 0) {
     await pyodide.loadPackage(deps);
   }
 
-  // Register injected `host` module
   pyodide.FS.writeFile("/host.py", HOST_SDK_PY);
 
-  // Fetch module entry code from session-isolated prefix
   const entryBytes = await requestRuntimeAsset(
     `/inst/${payload.ephemeralPrefix}/${payload.entryFile}`
   );
@@ -322,6 +442,25 @@ self.addEventListener("message", async (event: MessageEvent) => {
     return;
   }
 
+  if (msg.type === "capability_binary_response") {
+    const resolver = pendingBinaryCapabilities.get(msg.request_id);
+    if (resolver) {
+      pendingBinaryCapabilities.delete(msg.request_id);
+      if (msg.ok) {
+        resolver({
+          headerJson: JSON.stringify(msg.header ?? { ok: true }),
+          payload: msg.payload ? new Uint8Array(msg.payload) : new Uint8Array(0),
+        });
+      } else {
+        resolver({
+          headerJson: JSON.stringify({ ok: false, error: msg.error ?? "Error binario." }),
+          payload: null,
+        });
+      }
+    }
+    return;
+  }
+
   if (msg.type === "host_rpc") {
     const { rpc_id, kind, payload } = msg;
     try {
@@ -341,6 +480,17 @@ json.dumps(await app_main.get_ui_schema()) if hasattr(app_main, "get_ui_schema")
 import json, app_main
 res = await app_main.run_action(__palta_action, json.loads(__palta_payload_json))
 json.dumps(res)
+`);
+        result = JSON.parse(raw);
+      } else if (kind === "on_open_file") {
+        pyodide.globals.set("__palta_dropped_json", JSON.stringify(payload.files ?? []));
+        const raw = await pyodide.runPythonAsync(`
+import json, app_main
+if hasattr(app_main, "on_open_file"):
+    res = await app_main.on_open_file(json.loads(__palta_dropped_json))
+    json.dumps(res)
+else:
+    json.dumps({"type": "notification", "level": "info", "message": "La aplicación recibió los archivos arrastrados."})
 `);
         result = JSON.parse(raw);
       } else if (kind === "on_unload") {

@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createWorkerProxyManager,
+  packBinaryFrame,
   resolveRuntimeBaseUrl,
+  unpackBinaryFrame,
   type HostBridge,
   type WorkerLike,
 } from "../proxy";
@@ -48,14 +50,20 @@ class FakeWorker implements WorkerLike {
   }
 }
 
-describe("Worker IPC Proxy (TCB)", () => {
-  it("resolves cross-OS paltaforma-rt base URLs", () => {
+describe("Worker IPC Proxy (TCB — Phase 2)", () => {
+  it("resolves cross-OS paltaforma-rt base URLs and packs/unpacks binary frames", () => {
     expect(resolveRuntimeBaseUrl("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")).toBe(
       "http://paltaforma-rt.localhost"
     );
     expect(resolveRuntimeBaseUrl("Mozilla/5.0 (X11; Linux x86_64)")).toBe(
       "paltaforma-rt://localhost"
     );
+
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const frame = packBinaryFrame({ ok: true, method: "write_bytes" }, payload);
+    const unpacked = unpackBinaryFrame(frame);
+    expect(unpacked.header.ok).toBe(true);
+    expect(Array.from(unpacked.payload)).toEqual([1, 2, 3, 4]);
   });
 
   it("strips and overwrites Worker-supplied instance_token from private closure Map", async () => {
@@ -69,11 +77,12 @@ describe("Worker IPC Proxy (TCB)", () => {
       }),
       readRuntimeAsset: vi.fn(async () => new ArrayBuffer(0)),
       cancelRequest: vi.fn(async () => true),
-      launchModule: vi.fn(async (moduleId) => ({
-        instance_token: `tok_real_${moduleId}`,
-        ephemeral_prefix: `pref_${moduleId}`,
+      launchModule: vi.fn(async (moduleId, profileId = "default", safeMode = false) => ({
+        instance_token: `tok_real_${moduleId}_${profileId}`,
+        ephemeral_prefix: `pref_${moduleId}_${profileId}`,
         module_id: moduleId,
-        profile_id: "default",
+        profile_id: profileId,
+        safe_mode: safeMode,
         version: "1.0.0",
         entry: "main.py",
         dependencies: [],
@@ -90,11 +99,11 @@ describe("Worker IPC Proxy (TCB)", () => {
       },
       runtimeBaseUrl: "paltaforma-rt://localhost",
       heartbeatIntervalMs: 60_000,
+      idleSuspendMs: 0,
     });
 
-    await manager.openModule("org.app.a");
+    await manager.openModule("org.app.a", "trabajo");
 
-    // Spoofing attempt: Worker sends forged instance_token and module_id
     workers[0].emit("message", {
       data: {
         type: "capability_call",
@@ -110,12 +119,13 @@ describe("Worker IPC Proxy (TCB)", () => {
     await new Promise((r) => setTimeout(r, 10));
 
     expect(invoked).toHaveLength(1);
-    expect(invoked[0].instance_token).toBe("tok_real_org.app.a");
+    expect(invoked[0].instance_token).toBe("tok_real_org.app.a_trabajo");
     expect("module_id" in invoked[0]).toBe(false);
-    await manager.closeModule("org.app.a");
+    await manager.closeModule("org.app.a", "trabajo");
+    manager.dispose();
   });
 
-  it("caps active Workers at 2 (1 foreground + 1 warm background) and evicts oldest", async () => {
+  it("runs concurrent profiles for the same module and caps warm workers at 3", async () => {
     const workers: FakeWorker[] = [];
     const unloaded: string[] = [];
 
@@ -123,11 +133,12 @@ describe("Worker IPC Proxy (TCB)", () => {
       invokeCapability: vi.fn(async (r) => ({ request_id: r.request_id, ok: true, data: {} })),
       readRuntimeAsset: vi.fn(async () => new ArrayBuffer(0)),
       cancelRequest: vi.fn(async () => true),
-      launchModule: vi.fn(async (moduleId) => ({
-        instance_token: `tok_${moduleId}`,
-        ephemeral_prefix: `p_${moduleId}`,
+      launchModule: vi.fn(async (moduleId, profileId = "default", safeMode = false) => ({
+        instance_token: `tok_${moduleId}_${profileId}`,
+        ephemeral_prefix: `p_${moduleId}_${profileId}`,
         module_id: moduleId,
-        profile_id: "default",
+        profile_id: profileId,
+        safe_mode: safeMode,
         version: "1.0.0",
         entry: "main.py",
         dependencies: [],
@@ -147,20 +158,88 @@ describe("Worker IPC Proxy (TCB)", () => {
       runtimeBaseUrl: "paltaforma-rt://localhost",
       heartbeatIntervalMs: 60_000,
       unloadTimeoutMs: 50,
+      idleSuspendMs: 0,
     });
 
-    await manager.openModule("app.one");
-    await manager.openModule("app.two");
-    expect(manager.getActiveModuleIds()).toEqual(["app.one", "app.two"]);
+    await manager.openModule("app.one", "default");
+    await manager.openModule("app.one", "trabajo");
+    await manager.openModule("app.two", "default");
+    expect(manager.getActiveInstances()).toHaveLength(3);
 
-    // Opening third app evicts app.one (oldest background)
-    await manager.openModule("app.three");
-    expect(manager.getActiveModuleIds()).toEqual(["app.two", "app.three"]);
+    // Opening a 4th instance evicts oldest background worker (app.one / default)
+    await manager.openModule("app.three", "default");
+    expect(manager.getActiveInstances()).toHaveLength(3);
     expect(workers[0].terminated).toBe(true);
-    expect(unloaded).toEqual(["tok_app.one"]);
+    expect(unloaded).toEqual(["tok_app.one_default"]);
 
-    await manager.closeModule("app.two");
-    await manager.closeModule("app.three");
+    await manager.closeAllProfilesOf("app.one");
+    await manager.closeModule("app.two", "default");
+    await manager.closeModule("app.three", "default");
+    manager.dispose();
+  });
+
+  it("auto-suspends idle background workers while skipping workers with in-flight tasks", async () => {
+    const workers: FakeWorker[] = [];
+    const onSuspended = vi.fn();
+    let releaseBusy!: () => void;
+
+    const bridge: HostBridge = {
+      invokeCapability: vi.fn(async (r) => {
+        if (r.method === "slow") {
+          await new Promise<void>((res) => {
+            releaseBusy = res;
+          });
+        }
+        return { request_id: r.request_id, ok: true, data: {} };
+      }),
+      readRuntimeAsset: vi.fn(async () => new ArrayBuffer(0)),
+      cancelRequest: vi.fn(async () => true),
+      launchModule: vi.fn(async (moduleId, profileId = "default") => ({
+        instance_token: `tok_${moduleId}_${profileId}`,
+        ephemeral_prefix: `p_${moduleId}_${profileId}`,
+        module_id: moduleId,
+        profile_id: profileId,
+        version: "1.0.0",
+        entry: "main.py",
+        dependencies: [],
+      })),
+      unloadModule: vi.fn(async () => {}),
+    };
+
+    const manager = createWorkerProxyManager({
+      bridge,
+      createWorker: () => {
+        const w = new FakeWorker();
+        workers.push(w);
+        return w;
+      },
+      runtimeBaseUrl: "paltaforma-rt://localhost",
+      heartbeatIntervalMs: 60_000,
+      unloadTimeoutMs: 20,
+      idleSuspendMs: 30,
+      idleSweepIntervalMs: 60_000,
+      onSuspended,
+    });
+
+    await manager.openModule("app.idle", "default");
+    await manager.openModule("app.busy", "default");
+    // Start an in-flight capability call on app.busy
+    const busyPromise = manager.invokeHostCapability("app.busy", "native.host", "slow", {});
+    // Foreground becomes app.fg
+    await manager.openModule("app.fg", "default");
+
+    await new Promise((r) => setTimeout(r, 45));
+    await manager.sweepIdleWorkers();
+
+    // app.idle suspended; app.busy (in-flight) and app.fg (foreground) stay alive
+    expect(onSuspended).toHaveBeenCalledWith("app.idle", "default");
+    expect(manager.getActiveModuleIds().sort()).toEqual(["app.busy", "app.fg"]);
+
+    releaseBusy();
+    await busyPromise;
+    await manager.closeModule("app.busy");
+    await manager.closeModule("app.fg");
+    manager.dispose();
   });
 
   it("fires onUnresponsive after missed heartbeat and auto-recovers via onResponsive on pong", async () => {
@@ -172,11 +251,11 @@ describe("Worker IPC Proxy (TCB)", () => {
       invokeCapability: vi.fn(async (r) => ({ request_id: r.request_id, ok: true, data: {} })),
       readRuntimeAsset: vi.fn(async () => new ArrayBuffer(0)),
       cancelRequest: vi.fn(async () => true),
-      launchModule: vi.fn(async (moduleId) => ({
-        instance_token: `tok_${moduleId}`,
-        ephemeral_prefix: `p_${moduleId}`,
+      launchModule: vi.fn(async (moduleId, profileId = "default") => ({
+        instance_token: `tok_${moduleId}_${profileId}`,
+        ephemeral_prefix: `p_${moduleId}_${profileId}`,
         module_id: moduleId,
-        profile_id: "default",
+        profile_id: profileId,
         version: "1.0.0",
         entry: "main.py",
         dependencies: [],
@@ -194,19 +273,20 @@ describe("Worker IPC Proxy (TCB)", () => {
       runtimeBaseUrl: "paltaforma-rt://localhost",
       heartbeatIntervalMs: 15,
       heartbeatTimeoutMs: 25,
+      idleSuspendMs: 0,
       onUnresponsive,
       onResponsive,
     });
 
-    await manager.openModule("app.hb");
+    await manager.openModule("app.hb", "default");
     await new Promise((r) => setTimeout(r, 60));
-    expect(onUnresponsive).toHaveBeenCalledWith("app.hb");
+    expect(onUnresponsive).toHaveBeenCalledWith("app.hb", "default");
     expect(onResponsive).not.toHaveBeenCalled();
 
-    // Worker responds with pong -> auto-dismisses unresponsive state
     workers[0].emit("message", { data: { type: "pong" } });
-    expect(onResponsive).toHaveBeenCalledWith("app.hb");
+    expect(onResponsive).toHaveBeenCalledWith("app.hb", "default");
 
-    await manager.closeModule("app.hb");
+    await manager.closeModule("app.hb", "default");
+    manager.dispose();
   });
 });

@@ -1,11 +1,14 @@
 /**
- * Main-thread IPC Proxy & Worker Lifecycle Manager (TCB — SPEC.md §2.1 & §9.1).
+ * Main-thread IPC Proxy & Worker Lifecycle Manager (TCB — SPEC.md §2.1, §3.4 & §9.1).
  *
  * Security invariants:
  * 1. `instance_token` lives strictly inside a private closure `Map` (never exposed on `window`).
  * 2. Any `instance_token`, `module_id`, or `profile_id` sent by a Worker is stripped and overwritten.
- * 3. Active Workers are capped at 2 (1 foreground + 1 warm background) with a 2 s `on_unload` timeout.
- * 4. Heartbeat pings run every 5 s; 15 s without pong raises a recovery callback.
+ * 3. Active Workers are keyed by `(moduleId, profileId)` (supporting concurrent profiles),
+ *    capped at `maxWarmWorkers` (default 3 in Phase 2), with a 2 s `on_unload` timeout.
+ * 4. Idle background Workers auto-suspend after `idleSuspendMs` (skipping busy Workers with
+ *    in-flight RPC/capability calls).
+ * 5. Heartbeat pings run every 5 s; 15 s without pong raises a recovery callback (with Safe Mode).
  */
 
 export interface LaunchInfo {
@@ -13,6 +16,8 @@ export interface LaunchInfo {
   ephemeral_prefix: string;
   module_id: string;
   profile_id: string;
+  profile_label?: string;
+  safe_mode?: boolean;
   version: string;
   entry: string;
   dependencies: string[];
@@ -45,26 +50,35 @@ export interface HostBridge {
     method: string;
     params: unknown;
   }): Promise<CapabilityResponse>;
+  invokeCapabilityBinary?(frame: Uint8Array): Promise<ArrayBuffer>;
   readRuntimeAsset(path: string): Promise<ArrayBuffer>;
   cancelRequest(requestId: string): Promise<boolean>;
-  launchModule(moduleId: string): Promise<LaunchInfo>;
+  launchModule(moduleId: string, profileId?: string, safeMode?: boolean): Promise<LaunchInfo>;
   unloadModule(instanceToken: string): Promise<void>;
+  handleFileDrop?(instanceToken: string, filePaths: string[]): Promise<unknown[]>;
 }
 
 export interface WorkerProxyOptions {
   bridge: HostBridge;
   createWorker: () => WorkerLike;
   runtimeBaseUrl: string;
-  onUnresponsive?: (moduleId: string) => void;
-  onResponsive?: (moduleId: string) => void;
-  onWorkerCrash?: (moduleId: string, reason: string) => void;
+  onUnresponsive?: (moduleId: string, profileId: string) => void;
+  onResponsive?: (moduleId: string, profileId: string) => void;
+  onWorkerCrash?: (moduleId: string, profileId: string, reason: string) => void;
+  onSuspended?: (moduleId: string, profileId: string) => void;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
   unloadTimeoutMs?: number;
+  maxWarmWorkers?: number;
+  idleSuspendMs?: number;
+  idleSweepIntervalMs?: number;
 }
 
 interface ManagedWorker {
+  key: string;
   moduleId: string;
+  profileId: string;
+  safeMode: boolean;
   launch: LaunchInfo;
   worker: WorkerLike;
   lastUsedAt: number;
@@ -75,10 +89,15 @@ interface ManagedWorker {
   activeCapabilityIds: Set<string>;
 }
 
-export const MAX_ACTIVE_WORKERS = 2; // 1 foreground + 1 warm background (SPEC.md §2.1)
+export const MAX_ACTIVE_WORKERS = 3; // Phase 2: 1 foreground + up to 2 warm background
 export const HEARTBEAT_INTERVAL_MS = 5_000;
 export const HEARTBEAT_TIMEOUT_MS = 15_000;
 export const UNLOAD_TIMEOUT_MS = 2_000;
+export const DEFAULT_IDLE_SUSPEND_MS = 15 * 60 * 1000;
+
+export function instanceKey(moduleId: string, profileId: string = "default"): string {
+  return `${moduleId}::${profileId}`;
+}
 
 /**
  * Resolves the platform-specific origin for `paltaforma-rt` (SPEC.md §3.2):
@@ -91,29 +110,83 @@ export function resolveRuntimeBaseUrl(userAgent: string = navigator.userAgent): 
     : "paltaforma-rt://localhost";
 }
 
+export function packBinaryFrame(header: Record<string, unknown>, payload?: Uint8Array): Uint8Array {
+  const hdrBytes = new TextEncoder().encode(JSON.stringify(header));
+  const dataLen = payload ? payload.byteLength : 0;
+  const out = new Uint8Array(4 + hdrBytes.byteLength + dataLen);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, hdrBytes.byteLength, true);
+  out.set(hdrBytes, 4);
+  if (payload && dataLen > 0) {
+    out.set(payload, 4 + hdrBytes.byteLength);
+  }
+  return out;
+}
+
+export function unpackBinaryFrame(buf: ArrayBuffer | Uint8Array): {
+  header: any;
+  payload: Uint8Array;
+} {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  if (bytes.byteLength < 4) {
+    throw new Error("Trama binaria IPC inválida.");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const hdrLen = view.getUint32(0, true);
+  const hdrText = new TextDecoder("utf-8").decode(bytes.subarray(4, 4 + hdrLen));
+  const header = JSON.parse(hdrText);
+  const payload = bytes.slice(4 + hdrLen);
+  return { header, payload };
+}
+
 export function createWorkerProxyManager(options: WorkerProxyOptions) {
   // Private closure state — NEVER attached to globalThis/window
   const tokenByWorker = new Map<WorkerLike, string>();
-  const managedByModule = new Map<string, ManagedWorker>();
-  let foregroundModuleId: string | null = null;
+  const managedByKey = new Map<string, ManagedWorker>();
+  let foregroundKey: string | null = null;
   let rpcSeq = 0;
 
   const heartbeatInterval = options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
   const heartbeatTimeout = options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
   const unloadTimeout = options.unloadTimeoutMs ?? UNLOAD_TIMEOUT_MS;
+  const maxWorkers = Math.max(1, options.maxWarmWorkers ?? MAX_ACTIVE_WORKERS);
+  const idleSuspendMs = options.idleSuspendMs ?? DEFAULT_IDLE_SUSPEND_MS;
+
+  let idleSweepTimer: ReturnType<typeof setInterval> | null = null;
+  if (idleSuspendMs > 0) {
+    const sweepInterval = options.idleSweepIntervalMs ?? Math.min(30_000, Math.max(50, idleSuspendMs / 2));
+    idleSweepTimer = setInterval(() => {
+      void sweepIdleWorkers();
+    }, sweepInterval);
+  }
 
   function nextId(prefix: string): string {
     rpcSeq += 1;
     return `${prefix}_${Date.now()}_${rpcSeq}`;
   }
 
-  async function evictIfNeeded(targetModuleId: string): Promise<void> {
-    if (managedByModule.has(targetModuleId)) return;
-    while (managedByModule.size >= MAX_ACTIVE_WORKERS) {
-      // Pick oldest non-foreground worker (or oldest overall if needed)
+  async function sweepIdleWorkers(): Promise<void> {
+    const now = Date.now();
+    const victims: ManagedWorker[] = [];
+    for (const entry of managedByKey.values()) {
+      if (entry.key === foregroundKey) continue;
+      if (entry.activeCapabilityIds.size > 0 || entry.pendingRpc.size > 0) continue;
+      if (now - entry.lastUsedAt >= idleSuspendMs) {
+        victims.push(entry);
+      }
+    }
+    for (const v of victims) {
+      await closeModule(v.moduleId, v.profileId);
+      options.onSuspended?.(v.moduleId, v.profileId);
+    }
+  }
+
+  async function evictIfNeeded(targetKey: string): Promise<void> {
+    if (managedByKey.has(targetKey)) return;
+    while (managedByKey.size >= maxWorkers) {
       let victim: ManagedWorker | null = null;
-      for (const candidate of managedByModule.values()) {
-        if (candidate.moduleId === foregroundModuleId && managedByModule.size > 1) {
+      for (const candidate of managedByKey.values()) {
+        if (candidate.key === foregroundKey && managedByKey.size > 1) {
           continue;
         }
         if (!victim || candidate.lastUsedAt < victim.lastUsedAt) {
@@ -121,7 +194,7 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
         }
       }
       if (!victim) break;
-      await closeModule(victim.moduleId);
+      await closeModule(victim.moduleId, victim.profileId);
     }
   }
 
@@ -133,20 +206,31 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     });
   }
 
-  async function openModule(moduleId: string): Promise<void> {
-    const existing = managedByModule.get(moduleId);
+  async function openModule(
+    moduleId: string,
+    profileId: string = "default",
+    safeMode: boolean = false
+  ): Promise<void> {
+    const key = instanceKey(moduleId, profileId);
+    const existing = managedByKey.get(key);
     if (existing) {
-      existing.lastUsedAt = Date.now();
-      foregroundModuleId = moduleId;
-      return;
+      if (existing.safeMode === safeMode) {
+        existing.lastUsedAt = Date.now();
+        foregroundKey = key;
+        return;
+      }
+      await closeModule(moduleId, profileId);
     }
 
-    await evictIfNeeded(moduleId);
-    const launch = await options.bridge.launchModule(moduleId);
+    await evictIfNeeded(key);
+    const launch = await options.bridge.launchModule(moduleId, profileId, safeMode);
     const worker = options.createWorker();
 
     const entry: ManagedWorker = {
+      key,
       moduleId,
+      profileId,
+      safeMode,
       launch,
       worker,
       lastUsedAt: Date.now(),
@@ -158,14 +242,14 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     };
 
     tokenByWorker.set(worker, launch.instance_token);
-    managedByModule.set(moduleId, entry);
-    foregroundModuleId = moduleId;
+    managedByKey.set(key, entry);
+    foregroundKey = key;
 
     const markAlive = () => {
       entry.lastPongAt = Date.now();
       if (entry.unresponsive) {
         entry.unresponsive = false;
-        options.onResponsive?.(moduleId);
+        options.onResponsive?.(moduleId, profileId);
       }
     };
 
@@ -173,7 +257,6 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       const msg = event.data;
       if (!msg || typeof msg !== "object") return;
 
-      // Any message from the Worker proves its event loop is alive
       markAlive();
 
       if (msg.type === "pong") {
@@ -212,10 +295,68 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
         return;
       }
 
+      if (msg.type === "capability_call_binary") {
+        const authoritativeToken = tokenByWorker.get(worker);
+        const requestId = typeof msg.request_id === "string" ? msg.request_id : nextId("breq");
+        if (!authoritativeToken || !options.bridge.invokeCapabilityBinary) {
+          worker.postMessage({
+            type: "capability_binary_response",
+            request_id: requestId,
+            ok: false,
+            error: "Canal binario IPC no disponible.",
+          });
+          return;
+        }
+        const rawPayload =
+          msg.payload instanceof ArrayBuffer
+            ? new Uint8Array(msg.payload)
+            : msg.payload instanceof Uint8Array
+              ? msg.payload
+              : undefined;
+
+        const frame = packBinaryFrame(
+          {
+            instance_token: authoritativeToken,
+            capability: String(msg.capability ?? ""),
+            method: String(msg.method ?? ""),
+            params: msg.params ?? {},
+          },
+          rawPayload
+        );
+        entry.activeCapabilityIds.add(requestId);
+        options.bridge
+          .invokeCapabilityBinary(frame)
+          .then((respBuf) => {
+            entry.activeCapabilityIds.delete(requestId);
+            const { header, payload } = unpackBinaryFrame(respBuf);
+            const transferBuf = payload.buffer.slice(
+              payload.byteOffset,
+              payload.byteOffset + payload.byteLength
+            );
+            worker.postMessage(
+              {
+                type: "capability_binary_response",
+                request_id: requestId,
+                ok: true,
+                header,
+                payload: transferBuf,
+              },
+              [transferBuf]
+            );
+          })
+          .catch((err) => {
+            entry.activeCapabilityIds.delete(requestId);
+            worker.postMessage({
+              type: "capability_binary_response",
+              request_id: requestId,
+              ok: false,
+              error: err?.message ?? String(err),
+            });
+          });
+        return;
+      }
+
       if (msg.type === "capability_call") {
-        // CRITICAL SECURITY INVARIANT (SPEC.md §2.1):
-        // Lookup the authoritative token from the private closure Map;
-        // completely ignore/overwrite any token/module_id/profile_id supplied by the Worker.
         const authoritativeToken = tokenByWorker.get(worker);
         const requestId = typeof msg.request_id === "string" ? msg.request_id : nextId("req");
         if (!authoritativeToken) {
@@ -269,7 +410,7 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
 
     worker.addEventListener("error", (event: any) => {
       const reason = event?.message || "El Worker terminó de forma inesperada (posible OOM).";
-      options.onWorkerCrash?.(moduleId, reason);
+      options.onWorkerCrash?.(moduleId, profileId, reason);
     });
 
     await callWorkerRpc(entry, "boot", {
@@ -279,42 +420,59 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       dependencies: launch.dependencies ?? [],
     });
 
-    // Start heartbeat only AFTER Pyodide boot completes so initial WASM/wheel loading
-    // does not trigger false unresponsive alerts (SPEC.md §9.1).
     entry.lastPongAt = Date.now();
     entry.heartbeatTimer = setInterval(() => {
       if (Date.now() - entry.lastPongAt > heartbeatTimeout && !entry.unresponsive) {
         entry.unresponsive = true;
-        options.onUnresponsive?.(moduleId);
+        options.onUnresponsive?.(moduleId, profileId);
       }
       worker.postMessage({ type: "ping" });
     }, heartbeatInterval);
   }
 
-  async function getUiSchema(moduleId: string): Promise<any> {
-    const entry = managedByModule.get(moduleId);
-    if (!entry) throw new Error(`Aplicación no abierta: ${moduleId}`);
+  function resolveEntry(moduleId: string, profileId: string = "default"): ManagedWorker {
+    const entry = managedByKey.get(instanceKey(moduleId, profileId));
+    if (!entry) throw new Error(`Aplicación no abierta: ${moduleId} (${profileId})`);
     entry.lastUsedAt = Date.now();
+    return entry;
+  }
+
+  async function getUiSchema(moduleId: string, profileId: string = "default"): Promise<any> {
+    const entry = resolveEntry(moduleId, profileId);
     return callWorkerRpc(entry, "get_ui_schema");
   }
 
-  async function runAction(moduleId: string, action: string, payload: unknown): Promise<any> {
-    const entry = managedByModule.get(moduleId);
-    if (!entry) throw new Error(`Aplicación no abierta: ${moduleId}`);
-    entry.lastUsedAt = Date.now();
+  async function runAction(
+    moduleId: string,
+    action: string,
+    payload: unknown,
+    profileId: string = "default"
+  ): Promise<any> {
+    const entry = resolveEntry(moduleId, profileId);
     return callWorkerRpc(entry, "run_action", { action, payload });
   }
 
-  /**
-   * Executes a host-owned capability directly on behalf of the active app (e.g. declarative file-picker pick_open / release).
-   */
+  async function handleFileDrop(
+    moduleId: string,
+    filePaths: string[],
+    profileId: string = "default"
+  ): Promise<any> {
+    const entry = resolveEntry(moduleId, profileId);
+    if (!options.bridge.handleFileDrop) {
+      throw new Error("Drag & Drop no disponible en este entorno.");
+    }
+    const files = await options.bridge.handleFileDrop(entry.launch.instance_token, filePaths);
+    return callWorkerRpc(entry, "on_open_file", { files });
+  }
+
   async function invokeHostCapability(
     moduleId: string,
     capability: string,
     method: string,
-    params: unknown
+    params: unknown,
+    profileId: string = "default"
   ): Promise<CapabilityResponse> {
-    const entry = managedByModule.get(moduleId);
+    const entry = managedByKey.get(instanceKey(moduleId, profileId));
     if (!entry) {
       return {
         request_id: nextId("host"),
@@ -337,15 +495,19 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     }
   }
 
-  async function cancelActiveRequests(moduleId: string): Promise<void> {
-    const entry = managedByModule.get(moduleId);
+  async function cancelActiveRequests(
+    moduleId: string,
+    profileId: string = "default"
+  ): Promise<void> {
+    const entry = managedByKey.get(instanceKey(moduleId, profileId));
     if (!entry) return;
     const ids = [...entry.activeCapabilityIds];
     await Promise.all(ids.map((id) => options.bridge.cancelRequest(id)));
   }
 
-  async function closeModule(moduleId: string): Promise<void> {
-    const entry = managedByModule.get(moduleId);
+  async function closeModule(moduleId: string, profileId: string = "default"): Promise<void> {
+    const key = instanceKey(moduleId, profileId);
+    const entry = managedByKey.get(key);
     if (!entry) return;
 
     if (entry.heartbeatTimer) {
@@ -353,7 +515,6 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       entry.heartbeatTimer = null;
     }
 
-    // Best-effort on_unload() with strict 2 s timeout (SPEC.md §2.1 & §9.1)
     try {
       await Promise.race([
         callWorkerRpc(entry, "on_unload"),
@@ -364,9 +525,9 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     }
 
     tokenByWorker.delete(entry.worker);
-    managedByModule.delete(moduleId);
-    if (foregroundModuleId === moduleId) {
-      foregroundModuleId = null;
+    managedByKey.delete(key);
+    if (foregroundKey === key) {
+      foregroundKey = null;
     }
 
     for (const waiter of entry.pendingRpc.values()) {
@@ -378,8 +539,15 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     await options.bridge.unloadModule(entry.launch.instance_token);
   }
 
-  function resetHeartbeat(moduleId: string): void {
-    const entry = managedByModule.get(moduleId);
+  async function closeAllProfilesOf(moduleId: string): Promise<void> {
+    const matching = [...managedByKey.values()].filter((e) => e.moduleId === moduleId);
+    for (const e of matching) {
+      await closeModule(e.moduleId, e.profileId);
+    }
+  }
+
+  function resetHeartbeat(moduleId: string, profileId: string = "default"): void {
+    const entry = managedByKey.get(instanceKey(moduleId, profileId));
     if (entry) {
       entry.lastPongAt = Date.now();
       entry.unresponsive = false;
@@ -387,17 +555,41 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
   }
 
   function getActiveModuleIds(): string[] {
-    return [...managedByModule.keys()];
+    return [...new Set([...managedByKey.values()].map((e) => e.moduleId))];
+  }
+
+  function getActiveInstances(): Array<{
+    moduleId: string;
+    profileId: string;
+    safeMode: boolean;
+  }> {
+    return [...managedByKey.values()].map((e) => ({
+      moduleId: e.moduleId,
+      profileId: e.profileId,
+      safeMode: e.safeMode,
+    }));
+  }
+
+  function dispose(): void {
+    if (idleSweepTimer) {
+      clearInterval(idleSweepTimer);
+      idleSweepTimer = null;
+    }
   }
 
   return {
     openModule,
     closeModule,
+    closeAllProfilesOf,
     getUiSchema,
     runAction,
+    handleFileDrop,
     invokeHostCapability,
     cancelActiveRequests,
     resetHeartbeat,
     getActiveModuleIds,
+    getActiveInstances,
+    sweepIdleWorkers,
+    dispose,
   };
 }
