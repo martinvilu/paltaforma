@@ -8,40 +8,88 @@
       "kind": "pyodide",
       "relative_path": "pyodide/pyodide.mjs",
       "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pyodide.mjs",
-      "size_bytes": 16896,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      "size_bytes": 13946,
+      "sha256": "6bc4d7b4f6308c4bacd3aa784d7471ead9bf45f239aa5eb431815d6f1cffe58e"
     },
     {
       "id": "pyodide-asm-js",
       "kind": "pyodide",
       "relative_path": "pyodide/pyodide.asm.js",
       "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pyodide.asm.js",
-      "size_bytes": 380000,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      "size_bytes": 1253804,
+      "sha256": "3a889f073e628c2196c705b42fa0e955ba2e25c034b1e3dd589c35be675bc01b"
     },
     {
       "id": "pyodide-asm-wasm",
       "kind": "pyodide",
       "relative_path": "pyodide/pyodide.asm.wasm",
       "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pyodide.asm.wasm",
-      "size_bytes": 12000000,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      "size_bytes": 10103326,
+      "sha256": "f7fefe563134714a17abd65516d94960e8dbd96fe6778a7a842947fc9686b3a1"
     },
     {
       "id": "python-stdlib-zip",
       "kind": "pyodide",
       "relative_path": "pyodide/python_stdlib.zip",
       "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/python_stdlib.zip",
-      "size_bytes": 2400000,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      "size_bytes": 2358894,
+      "sha256": "6030964967e447c887abc46c5f0967c55688644d759496de82a3ef09f49f5cba"
     },
     {
       "id": "pyodide-lock-json",
       "kind": "pyodide",
       "relative_path": "pyodide/pyodide-lock.json",
       "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pyodide-lock.json",
-      "size_bytes": 250000,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      "size_bytes": 112205,
+      "sha256": "be1807745da93daa09d360b109c17a0e526e74d664d1f1b9870aafcce98ce426"
+    },
+    {
+      "id": "wheel-annotated-types",
+      "kind": "wheel",
+      "relative_path": "wheels_cache/annotated_types-0.6.0-py3-none-any.whl",
+      "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/annotated_types-0.6.0-py3-none-any.whl",
+      "size_bytes": 10719,
+      "sha256": "811e9db4c6797c002a47c152310f17f4a737a89c484a1a12a4771c0ca80cf676"
+    },
+    {
+      "id": "wheel-pydantic",
+      "kind": "wheel",
+      "relative_path": "wheels_cache/pydantic-2.10.5-py3-none-any.whl",
+      "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pydantic-2.10.5-py3-none-any.whl",
+      "size_bytes": 431426,
+      "sha256": "3acac436fe05b4f12b65fc0d676750d1464dc23940e430964c075d8131b5180f"
+    },
+    {
+      "id": "wheel-pydantic-core",
+      "kind": "wheel",
+      "relative_path": "wheels_cache/pydantic_core-2.27.2-cp312-cp312-pyodide_2024_0_wasm32.whl",
+      "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pydantic_core-2.27.2-cp312-cp312-pyodide_2024_0_wasm32.whl",
+      "size_bytes": 1390305,
+      "sha256": "9820b2285c6b4e150791aad0fa3ffcb9ac357046f794c1e27eca6a8c56070e05"
+    },
+    {
+      "id": "wheel-python-dateutil",
+      "kind": "wheel",
+      "relative_path": "wheels_cache/python_dateutil-2.9.0.post0-py2.py3-none-any.whl",
+      "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/python_dateutil-2.9.0.post0-py2.py3-none-any.whl",
+      "size_bytes": 229892,
+      "sha256": "ae746faed61551f3cc0d663f52f732551c3e3f8c6c61c6b36862440819acd470"
+    },
+    {
+      "id": "wheel-six",
+      "kind": "wheel",
+      "relative_path": "wheels_cache/six-1.16.0-py2.py3-none-any.whl",
+      "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/six-1.16.0-py2.py3-none-any.whl",
+      "size_bytes": 11053,
+      "sha256": "894f203bc82a942d3a405dbd15ac331a6bd3f63fedadfbb5a557a8ed7f13a9b3"
+    },
+    {
+      "id": "wheel-typing-extensions",
+      "kind": "wheel",
+      "relative_path": "wheels_cache/typing_extensions-4.11.0-py3-none-any.whl",
+      "url": "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/typing_extensions-4.11.0-py3-none-any.whl",
+      "size_bytes": 34698,
+      "sha256": "c5d83049b5bffe93555e107f59206beea237ecaa96c239a541ac3a1ae112a8be"
     }
   ],
   "allowed_packages": [
