@@ -1,0 +1,62 @@
+[module]
+id = "org.ejemplo.estudio-facturacion"
+name = "Estudio & Comprobantes (Fase 2)"
+summary = "Ejemplo integral de Fase 2: perfiles, FTS5/JSON1, vista previa Typst (ticket/carta/PDF-A), write_handle, archivos privados, logo y net_cache."
+category = "Demostración Fase 2"
+keywords = ["fase2", "perfiles", "fts5", "json1", "typst", "ticket", "carta", "pdf-a", "cache", "archivos"]
+version = "1.0.0"
+author = "Equipo paltaforma"
+license = "MIT"
+min_host_version = "0.2.0"
+entry = "main.py"
+icon = "assets/icon.png"
+supports_profiles = true
+
+[runtime]
+python_api = "3.12"
+dependencies = [
+    "pydantic>=2.7,<3.0",
+]
+
+[typst]
+default_paper = "a4"
+
+[ui]
+mode = "declarative"
+
+[permissions.sqlite.principal]
+mode = "read_write"
+max_size_mb = 100
+description = "Guarda comprobantes, índice de búsqueda FTS5 y metadatos JSON aislados por perfil."
+
+[permissions.typst]
+enabled = true
+allowed_templates = [
+    "@platform/table:1.0",
+    "@platform/report:1.0",
+    "@platform/receipt:1.0",
+    "@platform/letter:1.0",
+]
+allow_sqlite_direct = ["principal"]
+allowed_standards = ["1.7", "a-2b", "ua-1"]
+description = "Genera vistas previas SVG, tickets térmicos, cartas formales e informes PDF/A-2b directamente desde SQLite."
+
+[permissions.net]
+allowed_hosts = ["*.dolarapi.com"]
+allowed_methods = ["GET"]
+allow_user_urls = true
+allow_cache = true
+description = "Consulta cotizaciones por HTTPS con comodín de subdominio y caché condicional offline."
+
+[permissions.net.auth_profiles.api_externa]
+host = "api.dolarapi.com"
+header = "X-Demo-Token"
+scheme = "Bearer"
+label = "Token opcional de API (demo llavero)"
+
+[permissions.files]
+read_extensions = [".csv", ".txt", ".md", ".png", ".jpg", ".jpeg", ".svg"]
+write_extensions = [".csv", ".txt", ".pdf"]
+max_file_size_mb = 25
+private_storage_mb = 20
+description = "Permite abrir archivos, exportar por bloques con write_handle, guardar adjuntos privados y cargar un logo de membrete."

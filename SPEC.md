@@ -36,6 +36,7 @@ Esta especificación se organiza en tres fases:
 **Aplicaciones de referencia implementadas:**
 - `org.ejemplo.gestor-gastos` (*Gestor de Gastos*): [examples/gestor-gastos/main.py](examples/gestor-gastos/main.py) (SQLite, importación CSV, HTTPS y PDF).
 - `org.ejemplo.kitchen-sink` (*Kitchen Sink de Controles*): [examples/kitchen-sink/main.py](examples/kitchen-sink/main.py) (catálogo interactivo de visualización, carga de datos y redacción Markdown con vista previa en vivo).
+- `org.ejemplo.estudio-facturacion` (*Estudio & Comprobantes — Fase 2*): [examples/estudio-facturacion/main.py](examples/estudio-facturacion/main.py) (perfiles múltiples, `FTS5` + `JSON1`, vista previa Typst con `ticket-80mm`/`letter`/`PDF/A-2b`, `render_from_sqlite`, `write_handle`, canal binario `read_bytes`, almacenamiento privado, logo en `/_assets/`, *Drag & Drop*, comodín HTTPS + `net_cache` + llavero y `download_and_save`).
 
 ### 1.1.1 Matriz de Estado de Implementación (Fase 1)
 

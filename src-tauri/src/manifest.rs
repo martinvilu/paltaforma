@@ -601,6 +601,7 @@ private_storage_mb = 50
         for rel in [
             "../examples/gestor-gastos/module.toml",
             "../examples/kitchen-sink/module.toml",
+            "../examples/estudio-facturacion/module.toml",
         ] {
             let raw = std::fs::read_to_string(rel).expect(rel);
             assert!(

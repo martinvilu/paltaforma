@@ -24,6 +24,7 @@ El repositorio implementa el **Núcleo de Fase 1** y la **Expansión de Fase 2**
 - **Aplicaciones de ejemplo (`examples/`):**
   - `examples/gestor-gastos/`: aplicación piloto de gastos con SQLite, consulta HTTPS y PDF.
   - `examples/kitchen-sink/`: catálogo interactivo que ejercita todos los controles de visualización, carga de datos y redacción de texto (`src/controls/`).
+  - `examples/estudio-facturacion/`: demostración integral de **Fase 2** (perfiles múltiples, `FTS5` + `JSON1`, vista previa Typst en `ticket-80mm` / `letter` / `table`, `render_from_sqlite` a `PDF/A-2b`, `write_handle`, lectura binaria `capability_call_binary`, almacenamiento privado, logo en `/_assets/`, *Drag & Drop*, `*.dolarapi.com` + `net_cache` + llavero y `download_and_save`).
 
 ## Inicio rápido
 
