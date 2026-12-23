@@ -190,7 +190,7 @@ function renderLauncher() {
     p.className = "muted";
     p.textContent =
       modules.length === 0
-        ? "Todavía no instalaste ninguna aplicación. Usá 'Instalar paquete (.zip)' para empezar."
+        ? "Todavía no instalaste ninguna aplicación. Usá 'Instalar paquete (.palta)' para empezar."
         : "No hay aplicaciones que coincidan con tu búsqueda.";
     elLauncherGrid.appendChild(p);
     return;

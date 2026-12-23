@@ -54,14 +54,17 @@ npm run tauri dev
 
 > **Nota operativa sobre Pyodide:** [src-tauri/runtime-lock.json](src-tauri/runtime-lock.json) incluye hashes SHA-256 de marcador de posición para que las pruebas offline sean deterministas. Antes de ejecutar la descarga inicial (*bootstrap*) contra `cdn.jsdelivr.net`, completá los hashes SHA-256 reales de la versión fijada de Pyodide (ver [docs/development.md](docs/development.md#actualizar-runtime-lockjson)).
 
-### Empaquetar la aplicación piloto
+### Empaquetar las aplicaciones de ejemplo (`.palta`)
 
 ```bash
-cd examples/gestor-gastos
-zip -r ../../gestor-gastos-1.0.0.zip module.toml main.py assets/icon.png
+# Empaquetar gestor-gastos y kitchen-sink en dist-apps/*.palta
+npm run pack:examples
+
+# O empaquetar un módulo específico
+npm run pack:app -- examples/gestor-gastos
 ```
 
-Después abrís `paltaforma`, hacés clic en **Instalar paquete (.zip)** y elegís `gestor-gastos-1.0.0.zip`.
+Esto genera `dist-apps/gestor-gastos-1.0.0.palta` y `dist-apps/kitchen-sink-1.0.0.palta`. Después abrís `paltaforma`, hacés clic en **Instalar paquete (.palta)** y elegís el archivo.
 
 ## Documentación
 

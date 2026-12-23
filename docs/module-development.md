@@ -175,14 +175,17 @@ El shell incluye un paquete de controles organizado en tres grupos (todos render
 - **`dashboard`:** vista compuesta que agrupa múltiples bloques (`blocks: [...]`) y admite `data_action`.
 - **`notification`:** `{ "type": "notification", "level": "info"|"success"|"warning"|"error", "message": "...", "refresh_views": [...] }`.
 
-## 6. Empaquetar y probar los ejemplos (`gestor-gastos` y `kitchen-sink`)
+## 6. Empaquetar y probar los ejemplos (`.palta`)
+
+Usá el script determinista [scripts/package-app.py](../scripts/package-app.py) para empaquetar tus aplicaciones en formato `.palta` (contenedor ZIP validado):
 
 ```bash
-# Aplicación piloto Gestor de Gastos
-(cd examples/gestor-gastos && zip -r ../../gestor-gastos-1.0.0.zip module.toml main.py assets/icon.png)
+# Empaquetar todos los ejemplos (dist-apps/gestor-gastos-1.0.0.palta y dist-apps/kitchen-sink-1.0.0.palta)
+npm run pack:examples
 
-# Aplicación Kitchen Sink (demostración de todos los controles)
-(cd examples/kitchen-sink && zip -r ../../kitchen-sink-1.0.0.zip module.toml main.py assets/icon.png)
+# Empaquetar una app específica
+python3 scripts/package-app.py examples/gestor-gastos
+python3 scripts/package-app.py examples/kitchen-sink --out dist-apps/mi-demo.palta
 ```
 
-Instalá cualquiera de los dos `.zip` desde `paltaforma` usando **Instalar paquete (.zip)**.
+Instalá cualquiera de los archivos `.palta` desde `paltaforma` usando **Instalar paquete (.palta)** (el selector también sigue aceptando `.zip`).

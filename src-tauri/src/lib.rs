@@ -228,8 +228,8 @@ async fn pick_and_inspect_zip(
     let (tx, rx) = oneshot::channel();
     app.dialog()
         .file()
-        .set_title("Elegí un paquete de aplicación (.zip)")
-        .add_filter("Paquete paltaforma", &["zip"])
+        .set_title("Elegí un paquete de aplicación (.palta)")
+        .add_filter("Paquete paltaforma", &["palta", "zip"])
         .pick_file(move |fp| {
             let _ = tx.send(fp);
         });
