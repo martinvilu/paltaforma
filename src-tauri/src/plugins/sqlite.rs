@@ -1,5 +1,6 @@
 use crate::config::{AppPaths, SqliteMode, SqliteScope};
 use crate::error::{HostError, HostResult, E_CANCELLED, E_CONSTRAINT_VIOLATION, E_TIMEOUT};
+use crate::plugins::host::UiEventSink;
 use crate::plugins::{save_dialog_atomic, DialogProvider};
 use rusqlite::backup::Backup;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -295,21 +296,207 @@ fn install_progress_guard(
     );
 }
 
-fn check_wal_and_quota(conn: &Connection, db_path: &Path, scope: &SqliteScope) -> HostResult<()> {
+fn check_wal_and_quota(
+    conn: &Connection,
+    db_path: &Path,
+    scope: &SqliteScope,
+    module_id: &str,
+    ui_sink: &dyn UiEventSink,
+) -> HostResult<()> {
     let limit_bytes = (scope.max_size_mb as u64) * 1024 * 1024;
-    let total = total_db_files_size(db_path);
+    let mut total = total_db_files_size(db_path);
     if total > limit_bytes {
         // Attempt WAL checkpoint before failing quota check (SPEC.md §4.2)
         conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         install_authorizer(conn);
-        if total_db_files_size(db_path) > limit_bytes {
+        total = total_db_files_size(db_path);
+        if total > limit_bytes {
             return Err(HostError::quota_exceeded(
-                "La base SQLite (incluyendo -wal/-shm) superó el límite max_size_mb.",
+                "La base SQLite superó el límite max_size_mb.",
             ));
         }
     }
+    // QoL #86: Preventive warning when SQLite storage exceeds 85% of quota
+    if limit_bytes > 0 && total.saturating_mul(100) >= limit_bytes.saturating_mul(85) {
+        let pct = ((total.saturating_mul(100)) / limit_bytes).min(100);
+        ui_sink.emit_notify(
+            module_id,
+            "warning",
+            &format!(
+                "La base de datos alcanzó el {pct}% de su cuota ({} MB). Podés optimizarla o respaldarla en «Mis datos».",
+                scope.max_size_mb
+            ),
+        );
+    }
     Ok(())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DbBackupEntry {
+    pub file_name: String,
+    pub db_alias: String,
+    pub size_bytes: u64,
+    pub modified_at: String,
+}
+
+/// Lists automatic pre-migration / pre-upgrade `.db` snapshots for `(module_id, profile_id)` (QoL #49).
+pub fn list_db_backups(paths: &AppPaths, module_id: &str, profile_id: &str) -> Vec<DbBackupEntry> {
+    let dir = paths.profile_backups_dir(module_id, profile_id);
+    let mut items = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("db") || !p.is_file() {
+                continue;
+            }
+            let Some(file_name) = p.file_name().and_then(|n| n.to_str()).map(String::from) else {
+                continue;
+            };
+            let db_alias = file_name
+                .split('_')
+                .next()
+                .unwrap_or("principal")
+                .to_string();
+            let meta = fs::metadata(&p).ok();
+            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified_at = meta
+                .and_then(|m| m.modified().ok())
+                .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+                .unwrap_or_default();
+            items.push(DbBackupEntry {
+                file_name,
+                db_alias,
+                size_bytes,
+                modified_at,
+            });
+        }
+    }
+    items.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+    items
+}
+
+/// Restores a specific automatic pre-migration `.db` backup file safely after integrity verification (QoL #49).
+pub fn restore_db_backup(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    backup_file_name: &str,
+) -> HostResult<String> {
+    if backup_file_name.contains('/')
+        || backup_file_name.contains('\\')
+        || backup_file_name.contains("..")
+        || !backup_file_name.ends_with(".db")
+    {
+        return Err(HostError::invalid_params(
+            "Nombre de respaldo .db inválido.",
+        ));
+    }
+    let backup_path = paths
+        .profile_backups_dir(module_id, profile_id)
+        .join(backup_file_name);
+    if !backup_path.is_file() {
+        return Err(HostError::not_found(
+            "El archivo de respaldo .db no existe.",
+        ));
+    }
+
+    // Verify integrity before overwriting live DB
+    let check: String = Connection::open_with_flags(&backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|c| c.query_row("PRAGMA integrity_check;", [], |r| r.get(0)))
+        .map_err(|e| map_sqlite_error(e, false, false))?;
+    if !check.eq_ignore_ascii_case("ok") {
+        return Err(HostError::invalid_params(
+            "El respaldo .db seleccionado falló PRAGMA integrity_check.",
+        ));
+    }
+
+    let alias = backup_file_name
+        .split('_')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("principal");
+    let live_db = paths
+        .profile_db_dir(module_id, profile_id)
+        .join(format!("{alias}.db"));
+
+    // Snapshot current live DB before replacing
+    if live_db.is_file() {
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+        let safety_dst = paths
+            .profile_backups_dir(module_id, profile_id)
+            .join(format!("{alias}_prerollback_{stamp}.db"));
+        let _ = online_backup_file(&live_db, &safety_dst);
+    }
+
+    let bytes = fs::read(&backup_path)
+        .map_err(|_| HostError::backend("No se pudo leer el respaldo .db."))?;
+    crate::plugins::write_file_atomic(&live_db, &bytes)?;
+    let _ = fs::remove_file(format!("{}-wal", live_db.display()));
+    let _ = fs::remove_file(format!("{}-shm", live_db.display()));
+    Ok(alias.to_string())
+}
+
+/// Runs a safe controlled compaction (`online_backup` snapshot first, then `PRAGMA wal_checkpoint(TRUNCATE)`
+/// and `VACUUM`) across every SQLite database in `(module_id, profile_id)` (QoL #50).
+pub fn optimize_profile_databases(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> HostResult<Value> {
+    let db_dir = paths.profile_db_dir(module_id, profile_id);
+    let backups_dir = paths.profile_backups_dir(module_id, profile_id);
+    let mut bytes_before = 0u64;
+    let mut bytes_after = 0u64;
+    let mut databases = Vec::new();
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+
+    if let Ok(entries) = fs::read_dir(&db_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("db") || !p.is_file() {
+                continue;
+            }
+            let alias = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("principal")
+                .to_string();
+            let before = total_db_files_size(&p);
+            bytes_before = bytes_before.saturating_add(before);
+
+            // Mandatory online backup prior to VACUUM
+            let snap_dst = backups_dir.join(format!("{alias}_prevacuum_{stamp}.db"));
+            online_backup_file(&p, &snap_dst)?;
+            prune_old_backups(&backups_dir, &alias);
+
+            let conn = Connection::open_with_flags(
+                &p,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| map_sqlite_error(e, false, false))?;
+            conn.execute_batch(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 VACUUM;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .map_err(|e| map_sqlite_error(e, false, false))?;
+            drop(conn);
+
+            let after = total_db_files_size(&p);
+            bytes_after = bytes_after.saturating_add(after);
+            databases.push(alias);
+        }
+    }
+
+    let freed_bytes = bytes_before.saturating_sub(bytes_after);
+    Ok(json!({
+        "databases": databases,
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+        "freed_bytes": freed_bytes,
+    }))
 }
 
 fn total_db_files_size(db_path: &Path) -> u64 {
@@ -479,6 +666,7 @@ pub async fn dispatch(
     params: Value,
     cancel: CancellationToken,
     dialogs: Arc<dyn DialogProvider>,
+    ui_sink: Arc<dyn UiEventSink>,
 ) -> HostResult<Value> {
     let method = method.to_string();
     tokio::task::spawn_blocking(move || {
@@ -597,7 +785,7 @@ pub async fn dispatch(
                     .execute(&p.sql, rusqlite::params_from_iter(sql_params.iter()))
                     .map_err(|e| map_sqlite_error(e, cancelled.load(Ordering::SeqCst), timed_out.load(Ordering::SeqCst)))?;
                 let last_insert_rowid = conn.last_insert_rowid();
-                check_wal_and_quota(&conn, &db_path, scope)?;
+                check_wal_and_quota(&conn, &db_path, scope, &module_id, ui_sink.as_ref())?;
 
                 Ok(json!({
                     "changes": changes,
@@ -661,7 +849,7 @@ pub async fn dispatch(
                     }));
                 }
                 tx.commit().map_err(|e| map_sqlite_error(e, false, false))?;
-                check_wal_and_quota(&conn, &db_path, scope)?;
+                check_wal_and_quota(&conn, &db_path, scope, &module_id, ui_sink.as_ref())?;
 
                 Ok(json!({ "results": results }))
             }
@@ -750,7 +938,7 @@ pub async fn dispatch(
                 conn.execute_batch(&format!("PRAGMA user_version = {new_version};"))
                     .map_err(|e| map_sqlite_error(e, false, false))?;
                 install_authorizer(&conn);
-                check_wal_and_quota(&conn, &db_path, scope)?;
+                check_wal_and_quota(&conn, &db_path, scope, &module_id, ui_sink.as_ref())?;
 
                 Ok(json!({
                     "applied_versions": applied,
@@ -792,6 +980,9 @@ pub async fn dispatch(
                             &[".db".to_string()],
                             &bytes,
                         )?;
+                        if let Some(ref dest) = saved {
+                            ui_sink.emit_file_exported(&module_id, "Base SQLite exportada", dest);
+                        }
                         Ok(json!({
                             "exported": saved.is_some(),
                             "cancelled": saved.is_none(),
@@ -856,6 +1047,9 @@ pub async fn dispatch(
                             &[".csv".to_string()],
                             csv.as_bytes(),
                         )?;
+                        if let Some(ref dest) = saved {
+                            ui_sink.emit_file_exported(&module_id, "Tabla CSV exportada", dest);
+                        }
                         Ok(json!({
                             "exported": saved.is_some(),
                             "cancelled": saved.is_none(),
@@ -932,6 +1126,7 @@ mod tests {
         let paths = AppPaths::new(dir.path().to_path_buf());
         paths.ensure_base_dirs().unwrap();
         let dialogs = Arc::new(MockDialog(None));
+        let sink = Arc::new(crate::plugins::host::NoopUiSink);
 
         // Migrate v1
         let res = dispatch(
@@ -947,6 +1142,7 @@ mod tests {
             }),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await
         .unwrap();
@@ -962,6 +1158,7 @@ mod tests {
             json!({"db": "principal", "target_version": 0, "migrations": []}),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await;
         assert!(downgrade.is_err());
@@ -976,6 +1173,7 @@ mod tests {
             json!({"db": "principal", "sql": "VACUUM INTO '/tmp/pwn.db'"}),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await;
         assert_eq!(vac.unwrap_err().code, crate::error::E_PERMISSION_DENIED);
@@ -990,6 +1188,7 @@ mod tests {
             json!({"db": "principal", "sql": "ATTACH DATABASE ':memory:' AS x"}),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await;
         assert_eq!(att.unwrap_err().code, crate::error::E_PERMISSION_DENIED);
@@ -1004,6 +1203,7 @@ mod tests {
             json!({"db": "principal", "sql": "INSERT INTO items (name) VALUES ('a') RETURNING id"}),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await;
         assert_eq!(
@@ -1021,6 +1221,7 @@ mod tests {
             json!({"db": "principal", "sql": "INSERT INTO items (name) VALUES (?1)", "args": ["cafe"]}),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await
         .unwrap();
@@ -1033,6 +1234,7 @@ mod tests {
             json!({"db": "principal", "sql": "INSERT INTO items (name) VALUES (?1)", "args": ["cafe"]}),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await;
         assert_eq!(dup.unwrap_err().code, E_CONSTRAINT_VIOLATION);
@@ -1055,6 +1257,7 @@ mod tests {
             json!({"db": "principal", "sql": "SELECT name FROM items"}),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await
         .unwrap();
@@ -1070,13 +1273,14 @@ mod tests {
             json!({"db": "principal", "format": "csv", "table": "items; DROP TABLE items"}),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await;
         assert_eq!(bad_export.unwrap_err().code, crate::error::E_NOT_FOUND);
 
         let csv_dest = dir.path().join("out.csv");
         let ok_export = dispatch(
-            paths,
+            paths.clone(),
             "org.test.app".into(),
             "default".into(),
             rw_scopes(),
@@ -1084,11 +1288,21 @@ mod tests {
             json!({"db": "principal", "format": "csv", "table": "items"}),
             CancellationToken::new(),
             Arc::new(MockDialog(Some(csv_dest.clone()))),
+            sink,
         )
         .await
         .unwrap();
         assert_eq!(ok_export["exported"], true);
         assert!(fs::read_to_string(csv_dest).unwrap().contains("cafe"));
+
+        // QoL #49 & #50: Controlled VACUUM creates pre-vacuum snapshot and succeeds
+        let opt = optimize_profile_databases(&paths, "org.test.app", "default").unwrap();
+        assert_eq!(opt["databases"], json!(["principal"]));
+        let backups = list_db_backups(&paths, "org.test.app", "default");
+        assert!(!backups.is_empty());
+        let restored_alias =
+            restore_db_backup(&paths, "org.test.app", "default", &backups[0].file_name).unwrap();
+        assert_eq!(restored_alias, "principal");
     }
 
     #[tokio::test]
@@ -1097,6 +1311,7 @@ mod tests {
         let paths = AppPaths::new(dir.path().to_path_buf());
         paths.ensure_base_dirs().unwrap();
         let dialogs = Arc::new(MockDialog(None));
+        let sink = Arc::new(crate::plugins::host::NoopUiSink);
 
         // Create FTS5 virtual table + JSON column in profile "default"
         dispatch(
@@ -1116,6 +1331,7 @@ mod tests {
             }),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await
         .unwrap();
@@ -1133,6 +1349,7 @@ mod tests {
             }),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await
         .unwrap();
@@ -1149,6 +1366,7 @@ mod tests {
             }),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await
         .unwrap();
@@ -1166,6 +1384,7 @@ mod tests {
             }),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await
         .unwrap();
@@ -1184,6 +1403,7 @@ mod tests {
             }),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await
         .unwrap();
@@ -1203,6 +1423,7 @@ mod tests {
             }),
             CancellationToken::new(),
             dialogs.clone(),
+            sink.clone(),
         )
         .await
         .unwrap();
@@ -1215,6 +1436,7 @@ mod tests {
             json!({"db": "principal", "sql": "SELECT COUNT(*) FROM notas"}),
             CancellationToken::new(),
             dialogs,
+            sink,
         )
         .await
         .unwrap();

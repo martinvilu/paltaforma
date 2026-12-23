@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -99,6 +100,7 @@ pub struct CapabilityBroker {
     pub net_limiter: Arc<NetLimiter>,
     pub dialogs: Arc<dyn DialogProvider>,
     pub ui_sink: Arc<dyn UiEventSink>,
+    offline_mode: AtomicBool,
 }
 
 fn random_token(byte_len: usize) -> String {
@@ -132,7 +134,34 @@ impl CapabilityBroker {
             net_limiter: Arc::new(NetLimiter::new()),
             dialogs,
             ui_sink,
+            offline_mode: AtomicBool::new(false),
         }
+    }
+
+    pub fn set_offline_mode(&self, offline: bool) {
+        self.offline_mode.store(offline, Ordering::SeqCst);
+    }
+
+    pub fn is_offline_mode(&self) -> bool {
+        self.offline_mode.load(Ordering::SeqCst)
+    }
+
+    pub fn list_active_instances(&self) -> Vec<(String, String, String)> {
+        let mut items: Vec<(String, String, String)> = self
+            .instances
+            .lock()
+            .unwrap()
+            .values()
+            .map(|i| {
+                (
+                    i.module_id.clone(),
+                    i.profile_id.clone(),
+                    i.profile_label.clone(),
+                )
+            })
+            .collect();
+        items.sort();
+        items
     }
 
     /// Launches an installed module instance for `(module_id, profile_id)`, issuing a CSPRNG
@@ -410,7 +439,7 @@ impl CapabilityBroker {
                     .as_str()
                     .ok_or_else(|| HostError::invalid_params("Falta write_handle."))?;
                 let offset = header.params["offset"].as_u64();
-                let total =
+                let (total, _) =
                     handles.write_to_handle(&module_id, &profile_id, wh, offset, &payload)?;
                 pack_binary_frame(
                     &json!({
@@ -526,6 +555,7 @@ impl CapabilityBroker {
                     req.params,
                     cancel,
                     self.dialogs.clone(),
+                    self.ui_sink.clone(),
                 )
                 .await
             }
@@ -540,6 +570,7 @@ impl CapabilityBroker {
                     req.params,
                     cancel,
                     self.dialogs.clone(),
+                    self.ui_sink.clone(),
                 )
                 .await
             }
@@ -550,8 +581,10 @@ impl CapabilityBroker {
                     inst.profile_id,
                     scopes.net,
                     inst.safe_mode,
+                    self.is_offline_mode(),
                     self.net_limiter.clone(),
                     self.dialogs.clone(),
+                    self.ui_sink.clone(),
                     &req.method,
                     req.params,
                     cancel,
@@ -567,6 +600,7 @@ impl CapabilityBroker {
                     scopes.folders,
                     self.file_handles.clone(),
                     self.dialogs.clone(),
+                    self.ui_sink.clone(),
                     &req.method,
                     req.params,
                 )

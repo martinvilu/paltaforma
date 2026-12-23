@@ -1,5 +1,6 @@
 use crate::config::{AppPaths, FilesScope, FoldersScope};
 use crate::error::{HostError, HostResult, E_FILE_HANDLE_EXPIRED, E_FILE_TYPE_NOT_ALLOWED};
+use crate::plugins::host::UiEventSink;
 use crate::plugins::{sanitize_suggested_name, write_file_atomic, DialogProvider};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -68,6 +69,28 @@ impl FileHandleStore {
                 let _ = fs::remove_file(&entry.temp_path);
             }
         }
+    }
+
+    /// Cleans up expired orphan `write_handle` staging files and notifies the user (QoL #68).
+    pub fn sweep_expired_write_handles(&self, ui_sink: &dyn UiEventSink) -> usize {
+        let now = Instant::now();
+        let mut wmap = self.write_entries.lock().unwrap();
+        let expired: Vec<(String, WriteHandleEntry)> = wmap
+            .iter()
+            .filter(|(_, v)| now > v.expires_at)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let count = expired.len();
+        for (k, entry) in expired {
+            wmap.remove(&k);
+            let _ = fs::remove_file(&entry.temp_path);
+            ui_sink.emit_notify(
+                &entry.module_id,
+                "warning",
+                "Una escritura temporal de archivo venció por inactividad y se liberó automáticamente.",
+            );
+        }
+        count
     }
 
     pub fn register_verified(
@@ -251,7 +274,7 @@ impl FileHandleStore {
         handle: &str,
         offset: Option<u64>,
         data: &[u8],
-    ) -> HostResult<u64> {
+    ) -> HostResult<(u64, u64)> {
         let mut map = self.write_entries.lock().unwrap();
         let entry = map.get_mut(handle).ok_or_else(|| {
             HostError::new(
@@ -299,7 +322,7 @@ impl FileHandleStore {
 
         entry.current_len = new_len;
         entry.expires_at = Instant::now() + HANDLE_TTL;
-        Ok(new_len)
+        Ok((new_len, entry.max_bytes))
     }
 
     pub fn read_bytes_raw(
@@ -341,7 +364,7 @@ impl FileHandleStore {
         module_id: &str,
         profile_id: &str,
         handle: &str,
-    ) -> HostResult<u64> {
+    ) -> HostResult<(u64, PathBuf)> {
         let entry = {
             let mut map = self.write_entries.lock().unwrap();
             let Some(e) = map.get(handle) else {
@@ -364,7 +387,7 @@ impl FileHandleStore {
             let _ = f.sync_all();
         }
         move_staging_to_dest(&entry.temp_path, &entry.dest_path)?;
-        Ok(entry.current_len)
+        Ok((entry.current_len, entry.dest_path))
     }
 }
 
@@ -483,7 +506,17 @@ pub fn validate_file_signature(path: &Path, ext: &str) -> HostResult<()> {
                 ));
             }
         }
-        ".csv" | ".txt" | ".md" | ".json" => {
+        ".csv" => {
+            if slice.contains(&0) {
+                return Err(HostError::new(
+                    E_FILE_TYPE_NOT_ALLOWED,
+                    "El archivo CSV contiene bytes binarios (NUL).",
+                    false,
+                ));
+            }
+            // QoL #65: Allow UTF-8 and Latin-1/Windows-1252 CSV files from legacy spreadsheets
+        }
+        ".txt" | ".md" | ".json" => {
             if slice.contains(&0) {
                 return Err(HostError::new(
                     E_FILE_TYPE_NOT_ALLOWED,
@@ -584,6 +617,192 @@ pub fn utf8_valid_prefix_len(bytes: &[u8]) -> HostResult<usize> {
             }
         }
     }
+}
+
+/// Decodes Windows-1252 / Latin-1 bytes into UTF-8 String (QoL #65).
+pub fn decode_windows_1252(bytes: &[u8]) -> String {
+    const CP1252_HIGH: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
+        '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if !(0x80..0xA0).contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push(CP1252_HIGH[(b - 0x80) as usize]);
+        }
+    }
+    out
+}
+
+/// Parses up to 5 preview rows from CSV text, auto-detecting `,`, `;`, or `\t` delimiter (QoL #66).
+pub fn parse_csv_preview(text: &str) -> (char, Vec<String>, Vec<Vec<String>>) {
+    let clean = text.trim_start_matches('\u{feff}');
+    let first_line = clean.lines().next().unwrap_or("");
+    let comma = first_line.matches(',').count();
+    let semi = first_line.matches(';').count();
+    let tab = first_line.matches('\t').count();
+    let delimiter = if semi > comma && semi >= tab {
+        ';'
+    } else if tab > comma && tab > semi {
+        '\t'
+    } else {
+        ','
+    };
+
+    fn split_csv_line(line: &str, delim: char) -> Vec<String> {
+        let mut fields = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if in_quotes {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        cur.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    cur.push(c);
+                }
+            } else if c == '"' {
+                in_quotes = true;
+            } else if c == delim {
+                fields.push(cur.trim().to_string());
+                cur.clear();
+            } else {
+                cur.push(c);
+            }
+        }
+        fields.push(cur.trim().to_string());
+        fields
+    }
+
+    let mut lines = clean.lines().filter(|l| !l.trim().is_empty());
+    let headers = lines
+        .next()
+        .map(|l| split_csv_line(l, delimiter))
+        .unwrap_or_default();
+    let rows: Vec<Vec<String>> = lines
+        .take(5)
+        .map(|l| split_csv_line(l, delimiter))
+        .collect();
+    (delimiter, headers, rows)
+}
+
+/// Lists persistent folders granted to `(module_id, profile_id)` for host Settings UI (QoL #62).
+pub fn list_granted_folders_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> Vec<PersistentFolderRecord> {
+    FoldersStoreFile::load(&paths.profile_folders_path(module_id, profile_id)).folders
+}
+
+/// Revokes a persistent folder by `folder_id` for host Settings UI (QoL #62).
+pub fn revoke_granted_folder_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    folder_id: &str,
+) -> HostResult<bool> {
+    let store_path = paths.profile_folders_path(module_id, profile_id);
+    let mut st = FoldersStoreFile::load(&store_path);
+    let before = st.folders.len();
+    st.folders.retain(|f| f.folder_id != folder_id);
+    st.save(&store_path)?;
+    Ok(st.folders.len() < before)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PrivateFileInfo {
+    pub key: String,
+    pub size_bytes: u64,
+    pub modified_at: String,
+}
+
+fn collect_private_files(base: &Path, dir: &Path, out: &mut Vec<PrivateFileInfo>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_private_files(base, &p, out);
+        } else if meta.is_file() {
+            if let Ok(rel) = p.strip_prefix(base) {
+                let key = rel.to_string_lossy().replace('\\', "/");
+                let modified_at = meta
+                    .modified()
+                    .ok()
+                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+                    .unwrap_or_default();
+                out.push(PrivateFileInfo {
+                    key,
+                    size_bytes: meta.len(),
+                    modified_at,
+                });
+            }
+        }
+    }
+}
+
+/// Lists private files stored in `profiles/<id>/files/` for "Mis datos" UI (QoL #63).
+pub fn list_private_files_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> Vec<PrivateFileInfo> {
+    let base = paths.profile_files_dir(module_id, profile_id);
+    let mut out = Vec::new();
+    collect_private_files(&base, &base, &mut out);
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
+}
+
+/// Deletes a private file by validated key from `profiles/<id>/files/` (QoL #63).
+pub fn delete_private_file_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    key: &str,
+) -> HostResult<bool> {
+    let rel = validate_private_key(key)?;
+    let target = paths.profile_files_dir(module_id, profile_id).join(rel);
+    if target.is_file() {
+        fs::remove_file(&target)
+            .map_err(|_| HostError::backend("No se pudo eliminar el archivo privado."))?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Reads raw bytes of a private file for host export dialog (QoL #63).
+pub fn read_private_file_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    key: &str,
+) -> HostResult<Vec<u8>> {
+    let rel = validate_private_key(key)?;
+    let target = paths.profile_files_dir(module_id, profile_id).join(rel);
+    if !target.is_file() {
+        return Err(HostError::not_found("El archivo privado no existe."));
+    }
+    fs::read(&target).map_err(|_| HostError::backend("No se pudo leer el archivo privado."))
 }
 
 fn guess_mime(ext: &str) -> &'static str {
@@ -893,10 +1112,12 @@ pub async fn dispatch(
     folders_scope: Option<FoldersScope>,
     store: Arc<FileHandleStore>,
     dialogs: Arc<dyn DialogProvider>,
+    ui_sink: Arc<dyn UiEventSink>,
     method: &str,
     params: Value,
 ) -> HostResult<Value> {
     let method = method.to_string();
+    store.sweep_expired_write_handles(ui_sink.as_ref());
 
     // Persistent folder methods (`folder_id` — Phase 3)
     if matches!(
@@ -1290,13 +1511,20 @@ pub async fn dispatch(
             let p: WriteTextParams = serde_json::from_value(params).map_err(|_| {
                 HostError::invalid_params("Parámetros inválidos para files.write_text.")
             })?;
-            let total = store.write_to_handle(
+            let (total, max_bytes) = store.write_to_handle(
                 &module_id,
                 &profile_id,
                 &p.write_handle,
                 p.offset,
                 p.text.as_bytes(),
             )?;
+            if max_bytes > 0 && total > 64 * 1024 {
+                ui_sink.emit_progress(
+                    &module_id,
+                    (total as f64 / max_bytes as f64).min(0.99),
+                    &format!("Escribiendo archivo ({:.1} KB)…", total as f64 / 1024.0),
+                );
+            }
             Ok(json!({ "written_bytes": p.text.len(), "total_bytes": total }))
         }
         "write_bytes" => {
@@ -1306,20 +1534,29 @@ pub async fn dispatch(
             let bytes = B64
                 .decode(&p.data_base64)
                 .map_err(|_| HostError::invalid_params("data_base64 inválido."))?;
-            let total = store.write_to_handle(
+            let (total, max_bytes) = store.write_to_handle(
                 &module_id,
                 &profile_id,
                 &p.write_handle,
                 p.offset,
                 &bytes,
             )?;
+            if max_bytes > 0 && total > 64 * 1024 {
+                ui_sink.emit_progress(
+                    &module_id,
+                    (total as f64 / max_bytes as f64).min(0.99),
+                    &format!("Escribiendo archivo ({:.1} KB)…", total as f64 / 1024.0),
+                );
+            }
             Ok(json!({ "written_bytes": bytes.len(), "total_bytes": total }))
         }
         "commit_save" => {
             let p: WriteHandleOnlyParams = serde_json::from_value(params).map_err(|_| {
                 HostError::invalid_params("Parámetros inválidos para files.commit_save.")
             })?;
-            let size = store.commit_write_handle(&module_id, &profile_id, &p.write_handle)?;
+            let (size, dest_path) =
+                store.commit_write_handle(&module_id, &profile_id, &p.write_handle)?;
+            ui_sink.emit_file_exported(&module_id, "Archivo guardado", &dest_path);
             Ok(json!({ "committed": true, "size_bytes": size }))
         }
         "stat" => {
@@ -1342,12 +1579,18 @@ pub async fn dispatch(
             let p: ReadTextParams = serde_json::from_value(params).map_err(|_| {
                 HostError::invalid_params("Parámetros inválidos para files.read_text.")
             })?;
-            if let Some(enc) = &p.encoding {
-                if !enc.eq_ignore_ascii_case("utf-8") && !enc.eq_ignore_ascii_case("utf8") {
-                    return Err(HostError::invalid_params(
-                        "read_text solo admite encoding = 'utf-8'.",
-                    ));
-                }
+            let enc_mode = p
+                .encoding
+                .as_deref()
+                .unwrap_or("auto")
+                .to_ascii_lowercase();
+            if !matches!(
+                enc_mode.as_str(),
+                "utf-8" | "utf8" | "auto" | "windows-1252" | "cp1252" | "latin1" | "latin-1"
+            ) {
+                return Err(HostError::invalid_params(
+                    "read_text admite encoding = 'utf-8', 'auto', 'windows-1252' o 'latin1'.",
+                ));
             }
 
             let entry = store.get_and_renew(&module_id, &profile_id, &p.file_handle)?;
@@ -1363,6 +1606,7 @@ pub async fn dispatch(
                     "text": "",
                     "truncated": false,
                     "next_offset": entry.size_bytes,
+                    "detected_encoding": "utf-8",
                 }));
             }
             f.seek(SeekFrom::Start(p.offset))
@@ -1381,16 +1625,69 @@ pub async fn dispatch(
             }
             buf.truncate(read_total);
 
-            let valid_len = utf8_valid_prefix_len(&buf)?;
-            let next_offset = p.offset + (valid_len as u64);
+            let force_cp1252 = matches!(enc_mode.as_str(), "windows-1252" | "cp1252" | "latin1" | "latin-1");
+            let (text, next_offset, detected_encoding) = if force_cp1252 {
+                (
+                    decode_windows_1252(&buf),
+                    p.offset + (buf.len() as u64),
+                    "windows-1252",
+                )
+            } else {
+                match utf8_valid_prefix_len(&buf) {
+                    Ok(valid_len) => {
+                        let s = String::from_utf8(buf[..valid_len].to_vec())
+                            .map_err(|_| HostError::backend("Error interno UTF-8."))?;
+                        (s, p.offset + (valid_len as u64), "utf-8")
+                    }
+                    Err(e) => {
+                        if enc_mode == "auto" && entry.extension == ".csv" {
+                            (
+                                decode_windows_1252(&buf),
+                                p.offset + (buf.len() as u64),
+                                "windows-1252",
+                            )
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            };
             let truncated = next_offset < entry.size_bytes;
-            let text = String::from_utf8(buf[..valid_len].to_vec())
-                .map_err(|_| HostError::backend("Error interno UTF-8."))?;
 
             Ok(json!({
                 "text": text,
                 "truncated": truncated,
                 "next_offset": next_offset,
+                "detected_encoding": detected_encoding,
+            }))
+        }
+        "preview_csv" => {
+            let p: HandleOnlyParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.preview_csv.")
+            })?;
+            let entry = store.get_and_renew(&module_id, &profile_id, &p.file_handle)?;
+            let mut f = open_nofollow(&entry.path)
+                .map_err(|_| HostError::backend("No se pudo abrir el archivo CSV."))?;
+            let mut buf = vec![0u8; 16 * 1024];
+            let n = f
+                .read(&mut buf)
+                .map_err(|_| HostError::backend("No se pudo leer vista previa CSV."))?;
+            buf.truncate(n);
+            let (text, detected_encoding) = match std::str::from_utf8(&buf) {
+                Ok(s) => (s.to_string(), "utf-8"),
+                Err(e) if e.error_len().is_none() => (
+                    String::from_utf8_lossy(&buf[..e.valid_up_to()]).into_owned(),
+                    "utf-8",
+                ),
+                Err(_) => (decode_windows_1252(&buf), "windows-1252"),
+            };
+            let (delimiter, headers, rows) = parse_csv_preview(&text);
+            Ok(json!({
+                "display_name": entry.display_name,
+                "delimiter": delimiter.to_string(),
+                "detected_encoding": detected_encoding,
+                "headers": headers,
+                "rows": rows,
             }))
         }
         "read_bytes" => {
@@ -1625,6 +1922,7 @@ mod tests {
             folder_path: None,
         });
 
+        let sink = Arc::new(crate::plugins::host::NoopUiSink);
         let picked = dispatch(
             paths.clone(),
             "org.test.app".into(),
@@ -1633,6 +1931,7 @@ mod tests {
             None,
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "pick_open",
             json!({}),
         )
@@ -1654,6 +1953,7 @@ mod tests {
                 None,
                 store.clone(),
                 dialogs.clone(),
+                sink.clone(),
                 "read_text",
                 json!({"file_handle": fh, "offset": offset, "max_bytes": 4}),
             )
@@ -1675,6 +1975,7 @@ mod tests {
             None,
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "release",
             json!({"file_handle": fh}),
         )
@@ -1689,6 +1990,7 @@ mod tests {
             None,
             store,
             dialogs,
+            sink,
             "stat",
             json!({"file_handle": fh}),
         )
@@ -1717,6 +2019,7 @@ mod tests {
             folder_path: None,
         });
 
+        let sink = Arc::new(crate::plugins::host::NoopUiSink);
         let picked = dispatch(
             paths.clone(),
             "org.test.app".into(),
@@ -1725,6 +2028,7 @@ mod tests {
             None,
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "pick_save",
             json!({"suggested_name": "salida.csv"}),
         )
@@ -1741,6 +2045,7 @@ mod tests {
             None,
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "write_text",
             json!({"write_handle": wh, "text": "x", "offset": 5 * 1024 * 1024}),
         )
@@ -1757,6 +2062,7 @@ mod tests {
             None,
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "write_text",
             json!({"write_handle": wh, "text": "a,b\n1,2\n"}),
         )
@@ -1770,6 +2076,7 @@ mod tests {
             None,
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "commit_save",
             json!({"write_handle": wh}),
         )
@@ -1786,6 +2093,7 @@ mod tests {
             None,
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "write_text",
             json!({"write_handle": wh, "text": "more"}),
         )
@@ -1802,6 +2110,7 @@ mod tests {
             None,
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "private_put",
             json!({"key": "notas/resumen.txt", "text": "hola mundo"}),
         )
@@ -1815,6 +2124,7 @@ mod tests {
             None,
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "private_get",
             json!({"key": "notas/resumen.txt", "as_text": true}),
         )
@@ -1832,6 +2142,7 @@ mod tests {
             None,
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "private_put",
             json!({"key": "big.txt", "text": too_big}),
         )
@@ -1847,6 +2158,7 @@ mod tests {
             None,
             store,
             dialogs,
+            sink,
             "private_delete",
             json!({"key": "notas/resumen.txt"}),
         )
@@ -1883,6 +2195,7 @@ mod tests {
             folder_path: Some(shared_dir.clone()),
         });
 
+        let sink = Arc::new(crate::plugins::host::NoopUiSink);
         let picked = dispatch(
             paths.clone(),
             "org.test.app".into(),
@@ -1891,6 +2204,7 @@ mod tests {
             Some(fscope.clone()),
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "pick_folder",
             json!({}),
         )
@@ -1907,6 +2221,7 @@ mod tests {
             Some(fscope.clone()),
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "folder_list",
             json!({"folder_id": fid}),
         )
@@ -1928,6 +2243,7 @@ mod tests {
             Some(fscope.clone()),
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "folder_read_text",
             json!({"folder_id": fid, "rel_path": "nota.md"}),
         )
@@ -1944,6 +2260,7 @@ mod tests {
             Some(fscope.clone()),
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "folder_read_text",
             json!({"folder_id": fid, "rel_path": "../secret.md"}),
         )
@@ -1962,6 +2279,7 @@ mod tests {
                 Some(fscope.clone()),
                 store.clone(),
                 dialogs.clone(),
+                sink.clone(),
                 "folder_read_text",
                 json!({"folder_id": fid, "rel_path": "escape.md"}),
             )
@@ -1979,6 +2297,7 @@ mod tests {
             Some(fscope.clone()),
             store.clone(),
             dialogs.clone(),
+            sink.clone(),
             "folder_write_text",
             json!({"folder_id": fid, "rel_path": "nuevo.md", "text": "Escrito"}),
         )
@@ -1997,6 +2316,7 @@ mod tests {
             Some(fscope),
             store,
             dialogs,
+            sink,
             "folder_revoke",
             json!({"folder_id": fid}),
         )
@@ -2026,5 +2346,17 @@ mod tests {
         assert!(sanitize_svg_allowlist("<svg onload='alert(1)'></svg>").is_err());
         assert!(sanitize_svg_allowlist("<svg><foreignObject></foreignObject></svg>").is_err());
         assert!(sanitize_svg_allowlist("<!DOCTYPE svg><svg></svg>").is_err());
+
+        // QoL #65 & #66: Windows-1252 CSV decode + delimiter detection + 5-row preview
+        let cp1252_csv = b"Cliente;Importe\nCaf\xe9 Sol;\x80 120\n\xd1and\xfa;450\n";
+        let decoded = decode_windows_1252(cp1252_csv);
+        assert!(decoded.contains("Café Sol"));
+        assert!(decoded.contains("€ 120"));
+        assert!(decoded.contains("Ñandú"));
+        let (delim, headers, rows) = parse_csv_preview(&decoded);
+        assert_eq!(delim, ';');
+        assert_eq!(headers, vec!["Cliente", "Importe"]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], "Café Sol");
     }
 }

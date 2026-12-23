@@ -41,6 +41,140 @@ pub struct BackupMetadata {
     pub sha256: BTreeMap<String, String>,
 }
 
+/// Summary returned before restoring a `.appbackup` so the user can inspect integrity & contents (QoL #45).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupInspection {
+    pub encrypted: bool,
+    pub unlocked: bool,
+    pub integrity_ok: bool,
+    pub module_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub module_version: Option<String>,
+    pub host_version: Option<String>,
+    pub created_at: Option<String>,
+    pub schema_versions: BTreeMap<String, u32>,
+    pub db_files: Vec<String>,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub matches_module: bool,
+}
+
+/// Inspects a `.appbackup` container without modifying any profile data (QoL #45).
+/// If the container is encrypted and no passphrase is supplied, returns `encrypted: true, unlocked: false`.
+pub fn inspect_appbackup(
+    expected_module_id: &str,
+    src_zip: &Path,
+    passphrase: Option<&str>,
+) -> HostResult<BackupInspection> {
+    let raw_bytes =
+        fs::read(src_zip).map_err(|_| HostError::not_found("El archivo .appbackup no existe."))?;
+    let total_bytes = raw_bytes.len() as u64;
+    let encrypted = raw_bytes.starts_with(ENC_MAGIC);
+
+    let zip_bytes = if encrypted {
+        match passphrase.filter(|p| !p.is_empty()) {
+            Some(pass) => decrypt_backup_bytes(&raw_bytes, pass)?,
+            None => {
+                return Ok(BackupInspection {
+                    encrypted: true,
+                    unlocked: false,
+                    integrity_ok: true,
+                    module_id: None,
+                    profile_id: None,
+                    module_version: None,
+                    host_version: None,
+                    created_at: None,
+                    schema_versions: BTreeMap::new(),
+                    db_files: Vec::new(),
+                    file_count: 0,
+                    total_bytes,
+                    matches_module: true,
+                });
+            }
+        }
+    } else {
+        raw_bytes
+    };
+
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|_| HostError::invalid_params("El archivo .appbackup no es un ZIP válido."))?;
+    if archive.len() > MAX_BACKUP_ENTRIES {
+        return Err(HostError::quota_exceeded(
+            "El archivo .appbackup supera el máximo de entradas permitidas.",
+        ));
+    }
+
+    let mut extracted: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total_uncompressed = 0u64;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|_| HostError::backend("Error al leer entrada de .appbackup."))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let clean = sanitize_zip_entry_path(entry.name())?;
+        let mut data = Vec::new();
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let n = entry
+                .read(&mut buf)
+                .map_err(|_| HostError::backend("Error al descomprimir .appbackup."))?;
+            if n == 0 {
+                break;
+            }
+            total_uncompressed = total_uncompressed.saturating_add(n as u64);
+            if total_uncompressed > MAX_BACKUP_UNCOMPRESSED_BYTES {
+                return Err(HostError::quota_exceeded(
+                    "El archivo .appbackup supera el límite descomprimido de 2 GB.",
+                ));
+            }
+            data.extend_from_slice(&buf[..n]);
+        }
+        extracted.insert(clean.to_string_lossy().to_string(), data);
+    }
+
+    let meta_raw = extracted.get("backup.json").ok_or_else(|| {
+        HostError::invalid_params("El archivo .appbackup no contiene backup.json.")
+    })?;
+    let meta: BackupMetadata = serde_json::from_slice(meta_raw)
+        .map_err(|_| HostError::invalid_params("backup.json inválido."))?;
+
+    let mut integrity_ok = true;
+    for (name, expected_hash) in &meta.sha256 {
+        let Some(data) = extracted.get(name) else {
+            integrity_ok = false;
+            break;
+        };
+        if !sha256_hex(data).eq_ignore_ascii_case(expected_hash) {
+            integrity_ok = false;
+            break;
+        }
+    }
+
+    let db_files: Vec<String> = extracted
+        .keys()
+        .filter_map(|k| k.strip_prefix("db/").map(String::from))
+        .collect();
+    let matches_module = meta.module_id == expected_module_id;
+
+    Ok(BackupInspection {
+        encrypted,
+        unlocked: true,
+        integrity_ok,
+        module_id: Some(meta.module_id),
+        profile_id: Some(meta.profile_id),
+        module_version: Some(meta.module_version),
+        host_version: Some(meta.host_version),
+        created_at: Some(meta.created_at),
+        schema_versions: meta.schema_versions,
+        db_files,
+        file_count: extracted.len().saturating_sub(1),
+        total_bytes,
+        matches_module,
+    })
+}
+
 fn default_profile() -> String {
     DEFAULT_PROFILE_ID.to_string()
 }
@@ -570,6 +704,16 @@ mod tests {
         let meta = create_appbackup(&paths, mod_id, &backup_zip).unwrap();
         assert_eq!(meta.module_id, mod_id);
         assert!(!meta.encrypted);
+
+        // Inspect backup before restore (QoL #45)
+        let insp = inspect_appbackup(mod_id, &backup_zip, None).unwrap();
+        assert!(insp.unlocked);
+        assert!(insp.integrity_ok);
+        assert!(insp.matches_module);
+        assert_eq!(insp.db_files, vec!["principal.db"]);
+
+        let wrong_insp = inspect_appbackup("org.other.app", &backup_zip, None).unwrap();
+        assert!(!wrong_insp.matches_module);
 
         // Mutate DB after backup
         {

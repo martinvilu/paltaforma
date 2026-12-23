@@ -189,6 +189,20 @@ pub struct GlobalSettings {
     pub recent_sessions: Vec<RecentSession>,
     #[serde(default)]
     pub window_state: Option<WindowState>,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_backup_reminder_days")]
+    pub backup_reminder_days: u32,
+    #[serde(default)]
+    pub auto_backup_dir: Option<String>,
+    #[serde(default = "default_auto_backup_interval_days")]
+    pub auto_backup_interval_days: u32,
+    #[serde(default)]
+    pub offline_mode: bool,
+    #[serde(default)]
+    pub prewarm_worker: bool,
+    #[serde(default)]
+    pub bootstrap_mirror_url: Option<String>,
 }
 
 fn default_idle_suspend_minutes() -> u32 {
@@ -207,6 +221,14 @@ fn default_font_scale() -> u32 {
     100
 }
 
+fn default_backup_reminder_days() -> u32 {
+    14
+}
+
+fn default_auto_backup_interval_days() -> u32 {
+    7
+}
+
 impl Default for GlobalSettings {
     fn default() -> Self {
         Self {
@@ -220,6 +242,13 @@ impl Default for GlobalSettings {
             favorite_modules: Vec::new(),
             recent_sessions: Vec::new(),
             window_state: None,
+            minimize_to_tray: false,
+            backup_reminder_days: default_backup_reminder_days(),
+            auto_backup_dir: None,
+            auto_backup_interval_days: default_auto_backup_interval_days(),
+            offline_mode: false,
+            prewarm_worker: false,
+            bootstrap_mirror_url: None,
         }
     }
 }
@@ -672,6 +701,10 @@ pub struct ProfileRecord {
     pub profile_id: String,
     pub label: String,
     pub created_at: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub last_backup_at: Option<String>,
 }
 
 pub fn default_profiles_map() -> BTreeMap<String, ProfileRecord> {
@@ -682,6 +715,8 @@ pub fn default_profiles_map() -> BTreeMap<String, ProfileRecord> {
             profile_id: DEFAULT_PROFILE_ID.to_string(),
             label: DEFAULT_PROFILE_LABEL.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
+            color: Some("#2d6a4f".to_string()),
+            last_backup_at: None,
         },
     );
     map
@@ -746,6 +781,8 @@ impl InstalledModuleRecord {
                     profile_id: DEFAULT_PROFILE_ID.to_string(),
                     label: DEFAULT_PROFILE_LABEL.to_string(),
                     created_at: chrono::Utc::now().to_rfc3339(),
+                    color: Some("#2d6a4f".to_string()),
+                    last_backup_at: None,
                 },
             );
         }
@@ -821,10 +858,116 @@ pub fn create_profile(
         profile_id: profile_id.to_string(),
         label: clean_label.to_string(),
         created_at: chrono::Utc::now().to_rfc3339(),
+        color: None,
+        last_backup_at: None,
     };
     rec.profiles.insert(profile_id.to_string(), profile.clone());
     store.save(&paths.permissions_path())?;
     Ok(profile)
+}
+
+pub fn update_profile_color(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    color: Option<String>,
+) -> HostResult<ProfileRecord> {
+    let mut store = PermissionsStore::load(&paths.permissions_path())?;
+    let rec = store.modules.get_mut(module_id).ok_or_else(|| {
+        HostError::not_found(format!("La aplicación '{module_id}' no está instalada."))
+    })?;
+    let prof = rec
+        .profiles
+        .get_mut(profile_id)
+        .ok_or_else(|| HostError::not_found(format!("El perfil '{profile_id}' no existe.")))?;
+    prof.color = color.filter(|c| !c.trim().is_empty());
+    let updated = prof.clone();
+    store.save(&paths.permissions_path())?;
+    Ok(updated)
+}
+
+pub fn mark_profile_backup_now(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> HostResult<()> {
+    let mut store = PermissionsStore::load(&paths.permissions_path())?;
+    if let Some(rec) = store.modules.get_mut(module_id) {
+        if let Some(prof) = rec.profiles.get_mut(profile_id) {
+            prof.last_backup_at = Some(chrono::Utc::now().to_rfc3339());
+            store.save(&paths.permissions_path())?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileStorageStats {
+    pub db_bytes: u64,
+    pub files_bytes: u64,
+    pub net_cache_bytes: u64,
+    pub backups_bytes: u64,
+    pub assets_bytes: u64,
+    pub total_bytes: u64,
+    pub last_backup_at: Option<String>,
+}
+
+fn dir_tree_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for e in entries.flatten() {
+        let p = e.path();
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if m.is_file() {
+                total = total.saturating_add(m.len());
+            } else if m.is_dir() {
+                total = total.saturating_add(dir_tree_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+pub fn compute_profile_storage_stats(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> ProfileStorageStats {
+    let db_bytes = dir_tree_bytes(&paths.profile_db_dir(module_id, profile_id));
+    let files_bytes = dir_tree_bytes(&paths.profile_files_dir(module_id, profile_id));
+    let net_cache_bytes = dir_tree_bytes(&paths.profile_net_cache_dir(module_id, profile_id));
+    let backups_bytes = dir_tree_bytes(&paths.profile_backups_dir(module_id, profile_id));
+    let assets_bytes = dir_tree_bytes(&paths.profile_assets_dir(module_id, profile_id));
+    let last_backup_at = PermissionsStore::load(&paths.permissions_path())
+        .ok()
+        .and_then(|s| s.modules.get(module_id).cloned())
+        .and_then(|m| {
+            m.profiles
+                .get(profile_id)
+                .and_then(|p| p.last_backup_at.clone())
+        });
+
+    ProfileStorageStats {
+        db_bytes,
+        files_bytes,
+        net_cache_bytes,
+        backups_bytes,
+        assets_bytes,
+        total_bytes: db_bytes + files_bytes + net_cache_bytes + backups_bytes + assets_bytes,
+        last_backup_at,
+    }
+}
+
+pub fn clear_profile_net_cache(paths: &AppPaths, module_id: &str, profile_id: &str) -> u64 {
+    let dir = paths.profile_net_cache_dir(module_id, profile_id);
+    let freed = dir_tree_bytes(&dir);
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    paths.clear_temp_files();
+    freed
 }
 
 pub fn rename_profile(

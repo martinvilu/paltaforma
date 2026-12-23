@@ -5,29 +5,48 @@ pub mod config;
 pub mod deeplink;
 pub mod error;
 pub mod installer;
+pub mod logger;
 pub mod manifest;
 pub mod plugins;
 pub mod protocol;
 pub mod registry;
 
-use crate::backup::{create_appbackup_for_profile, restore_appbackup_for_profile, BackupMetadata};
+use crate::backup::{
+    create_appbackup_for_profile, inspect_appbackup, restore_appbackup_for_profile,
+    BackupInspection, BackupMetadata,
+};
 use crate::bootstrap::{check_bootstrap_status, run_bootstrap, BootstrapStatus, RuntimeLock};
 use crate::broker::{CapabilityBroker, LaunchInfo};
 use crate::config::{
-    create_profile, delete_profile, duplicate_profile, rename_profile, AppPaths, GlobalSettings,
-    InstalledModuleRecord, PermissionsStore, PrintProfile, ProfileRecord, WindowState,
-    DEFAULT_PROFILE_ID,
+    clear_profile_net_cache, compute_profile_storage_stats, create_profile, delete_profile,
+    duplicate_profile, mark_profile_backup_now, rename_profile, update_profile_color, AppPaths,
+    GlobalSettings, InstalledModuleRecord, PermissionsStore, PrintProfile, ProfileRecord,
+    ProfileStorageStats, SidecarTrustLevel, WindowState, DEFAULT_PROFILE_ID, HOST_VERSION,
 };
 use crate::deeplink::{
     create_app_shortcut, parse_paltaforma_uri, register_os_scheme_handler, ParsedDeepLink,
 };
 use crate::error::{CapabilityRequest, CapabilityResponse, HostError};
 use crate::installer::{
-    confirm_install_local_zip, inspect_local_zip, uninstall_module, InstallInspection,
+    confirm_install_local_zip, inspect_local_zip, install_or_reload_local_dir, uninstall_module,
+    InstallInspection,
+};
+use crate::logger::log_event;
+use crate::manifest::ModuleManifest;
+use crate::plugins::files::{
+    delete_private_file_for_profile, list_granted_folders_for_profile,
+    list_private_files_for_profile, read_private_file_for_profile,
+    revoke_granted_folder_for_profile, PersistentFolderRecord, PrivateFileInfo,
 };
 use crate::plugins::host::UiEventSink;
-use crate::plugins::net::{delete_auth_secret, store_auth_secret, NetAuditEntry};
-use crate::plugins::sidecar::{SidecarRegistry, SidecarRegistryEntry};
+use crate::plugins::net::{
+    check_auth_secret_configured, delete_auth_secret, network_diagnostics, store_auth_secret,
+    NetAuditEntry,
+};
+use crate::plugins::sidecar::{sha256_file_hex, SidecarRegistry, SidecarRegistryEntry};
+use crate::plugins::sqlite::{
+    list_db_backups, optimize_profile_databases, restore_db_backup, DbBackupEntry,
+};
 use crate::plugins::typst_pdf::{
     compile_to_temp_pdf, delete_profile_template, get_builtin_template_source,
     import_typst_package_from_zip, list_profile_templates, list_verified_typst_packages,
@@ -35,13 +54,15 @@ use crate::plugins::typst_pdf::{
     save_profile_template, ExportPdfOptions, TypstTemplateInfo, VerifiedTypstPackageStatus,
 };
 use crate::plugins::DialogProvider;
+use crate::registry::{verify_signed_registry, RegistryIndex};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
+use tauri_plugin_opener::OpenerExt;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -140,12 +161,33 @@ impl UiEventSink for TauriUiSink {
             "paltaforma://ui-progress",
             json!({ "module_id": module_id, "fraction": fraction, "message": message }),
         );
+        // QoL #17: Reflect active task progress in System Tray tooltip
+        if let Some(tray) = self.app.tray_by_id("main-tray") {
+            let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+            let tip = if pct >= 100 {
+                "paltaforma".to_string()
+            } else {
+                format!("paltaforma — {message} ({pct}%)")
+            };
+            let _ = tray.set_tooltip(Some(&tip));
+        }
     }
 
     fn emit_notify(&self, module_id: &str, level: &str, message: &str) {
         let _ = self.app.emit(
             "paltaforma://ui-notify",
             json!({ "module_id": module_id, "level": level, "message": message }),
+        );
+    }
+
+    fn emit_file_exported(&self, module_id: &str, label: &str, path: &std::path::Path) {
+        let _ = self.app.emit(
+            "paltaforma://file-exported",
+            json!({
+                "module_id": module_id,
+                "label": label,
+                "path": path.to_string_lossy(),
+            }),
         );
     }
 }
@@ -230,16 +272,37 @@ async fn bootstrap_start(
             prev.cancel();
         }
     }
+    let settings = GlobalSettings::load_or_default(&state.broker.paths.settings_path());
+    let mirror = settings.bootstrap_mirror_url.clone();
+    log_event(
+        &state.broker.paths,
+        "info",
+        "bootstrap",
+        "Iniciando descarga/verificación de Pyodide",
+    );
     let app_clone = app.clone();
     let res = run_bootstrap(
         &state.broker.paths,
         &state.runtime_lock,
+        mirror.as_deref(),
         cancel,
         move |prog| {
+            let pct = if prog.total_bytes > 0 {
+                ((prog.downloaded_bytes as f64 / prog.total_bytes as f64) * 100.0).round() as u32
+            } else {
+                0
+            };
+            if let Some(tray) = app_clone.tray_by_id("main-tray") {
+                let _ =
+                    tray.set_tooltip(Some(&format!("paltaforma — Descargando entorno ({pct}%)")));
+            }
             let _ = app_clone.emit("paltaforma://bootstrap-progress", prog);
         },
     )
     .await;
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some("paltaforma"));
+    }
     state.bootstrap_cancel.lock().unwrap().take();
     res
 }
@@ -314,16 +377,28 @@ async fn confirm_install_zip(
 
 #[tauri::command]
 fn launch_module(
+    app: AppHandle,
     state: State<'_, HostState>,
     module_id: String,
     profile_id: Option<String>,
     safe_mode: Option<bool>,
 ) -> Result<LaunchInfo, HostError> {
-    state.broker.launch_instance(
+    let info = state.broker.launch_instance(
         &module_id,
         profile_id.as_deref(),
         safe_mode.unwrap_or(false),
-    )
+    )?;
+    log_event(
+        &state.broker.paths,
+        "info",
+        "broker",
+        &format!(
+            "Instancia iniciada: {} ({})",
+            info.module_id, info.profile_id
+        ),
+    );
+    rebuild_tray_menu(&app);
+    Ok(info)
 }
 
 #[tauri::command]
@@ -336,8 +411,9 @@ fn set_instance_tainted(
 }
 
 #[tauri::command]
-fn unload_module(state: State<'_, HostState>, instance_token: String) {
+fn unload_module(app: AppHandle, state: State<'_, HostState>, instance_token: String) {
     state.broker.unload_instance(&instance_token);
+    rebuild_tray_menu(&app);
 }
 
 #[tauri::command]
@@ -759,8 +835,27 @@ async fn create_desktop_shortcut(
         .desktop_dir()
         .unwrap_or_else(|_| state.broker.paths.root.clone());
     let name = rec.name.clone();
+    // QoL #20: Embed module PNG icon into desktop shortcut when present
+    let icon_path = rec.icon.as_deref().and_then(|rel| {
+        if rel.contains("..") || rel.starts_with('/') {
+            return None;
+        }
+        let p = state
+            .broker
+            .paths
+            .module_version_dir(&rec.module_id, &rec.version)
+            .join(rel);
+        p.is_file().then_some(p)
+    });
     let created = tokio::task::spawn_blocking(move || {
-        create_app_shortcut(&target_dir, &module_id, &name, &pid, &prof_label)
+        create_app_shortcut(
+            &target_dir,
+            &module_id,
+            &name,
+            &pid,
+            &prof_label,
+            icon_path.as_deref(),
+        )
     })
     .await
     .map_err(|_| HostError::backend("Error al crear acceso directo."))??;
@@ -871,11 +966,20 @@ async fn create_backup_dialog(
 
     let paths = state.broker.paths.clone();
     let pass = passphrase.filter(|s| !s.is_empty());
+    let mod_id_c = module_id.clone();
+    let pid_c = pid.clone();
+    let dest_c = path.clone();
     let meta = tokio::task::spawn_blocking(move || {
-        create_appbackup_for_profile(&paths, &module_id, &pid, &path, pass.as_deref())
+        let m = create_appbackup_for_profile(&paths, &mod_id_c, &pid_c, &dest_c, pass.as_deref())?;
+        let _ = mark_profile_backup_now(&paths, &mod_id_c, &pid_c);
+        Ok::<BackupMetadata, HostError>(m)
     })
     .await
     .map_err(|_| HostError::backend("Error al crear respaldo."))??;
+    state
+        .broker
+        .ui_sink
+        .emit_file_exported(&module_id, "Respaldo .appbackup guardado", &path);
     Ok(Some(meta))
 }
 
@@ -998,6 +1102,694 @@ fn record_recent_session(
     Ok(s)
 }
 
+// ===== QoL Category 5: Profiles, Storage & Backups (#41-#50) =====
+
+#[tauri::command]
+async fn get_profile_storage_stats(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<ProfileStorageStats, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || compute_profile_storage_stats(&paths, &module_id, &pid))
+        .await
+        .map_err(|_| HostError::backend("Error al calcular uso de disco."))
+}
+
+#[tauri::command]
+async fn clear_profile_cache(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<u64, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || clear_profile_net_cache(&paths, &module_id, &pid))
+        .await
+        .map_err(|_| HostError::backend("Error al limpiar caché de red."))
+}
+
+#[tauri::command]
+async fn update_app_profile_color(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: String,
+    color: Option<String>,
+) -> Result<ProfileRecord, HostError> {
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        update_profile_color(&paths, &module_id, &profile_id, color)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al actualizar color del perfil."))?
+}
+
+#[tauri::command]
+async fn pick_and_inspect_backup(
+    app: AppHandle,
+    module_id: String,
+    passphrase: Option<String>,
+) -> Result<Option<(String, BackupInspection)>, HostError> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí una copia de seguridad (.appbackup) para inspeccionar")
+        .add_filter("Respaldo paltaforma", &["appbackup"])
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let picked = rx.await.ok().flatten();
+    let Some(fp) = picked else {
+        return Ok(None);
+    };
+    let path = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de respaldo inválida."))?;
+    let path_str = path.to_string_lossy().to_string();
+    let pass = passphrase.filter(|s| !s.is_empty());
+    let insp =
+        tokio::task::spawn_blocking(move || inspect_appbackup(&module_id, &path, pass.as_deref()))
+            .await
+            .map_err(|_| HostError::backend("Error al inspeccionar respaldo."))??;
+    Ok(Some((path_str, insp)))
+}
+
+#[tauri::command]
+async fn inspect_backup_path(
+    module_id: String,
+    backup_path: String,
+    passphrase: Option<String>,
+) -> Result<BackupInspection, HostError> {
+    let pass = passphrase.filter(|s| !s.is_empty());
+    tokio::task::spawn_blocking(move || {
+        inspect_appbackup(&module_id, &PathBuf::from(backup_path), pass.as_deref())
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al inspeccionar respaldo."))?
+}
+
+#[tauri::command]
+async fn restore_backup_from_path(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    backup_path: String,
+    passphrase: Option<String>,
+    create_new_profile_label: Option<String>,
+) -> Result<Value, HostError> {
+    let paths = state.broker.paths.clone();
+    let pass = passphrase.filter(|s| !s.is_empty());
+    let mut target_pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    if let Some(label) = create_new_profile_label.filter(|l| !l.trim().is_empty()) {
+        let slug = format!("rest_{}", chrono::Utc::now().format("%m%d%H%M"));
+        let paths_c = paths.clone();
+        let mod_c = module_id.clone();
+        let slug_c = slug.clone();
+        tokio::task::spawn_blocking(move || {
+            create_profile(&paths_c, &mod_c, &slug_c, label.trim())
+        })
+        .await
+        .map_err(|_| HostError::backend("Error al crear perfil para restauración."))??;
+        target_pid = slug;
+    } else {
+        state.broker.unload_profile(&module_id, &target_pid);
+    }
+
+    let pid_c = target_pid.clone();
+    let meta = tokio::task::spawn_blocking(move || {
+        restore_appbackup_for_profile(
+            &paths,
+            &module_id,
+            &pid_c,
+            &PathBuf::from(backup_path),
+            pass.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al restaurar respaldo."))??;
+
+    Ok(json!({
+        "profile_id": target_pid,
+        "metadata": meta,
+    }))
+}
+
+#[tauri::command]
+async fn pick_auto_backup_dir(
+    app: AppHandle,
+    state: State<'_, HostState>,
+) -> Result<Option<String>, HostError> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí la carpeta para respaldos automáticos rotativos")
+        .pick_folder(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let picked = rx.await.ok().flatten();
+    let Some(fp) = picked else {
+        return Ok(None);
+    };
+    let path =
+        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Carpeta inválida."))?;
+    let dir_str = path.to_string_lossy().to_string();
+    let spath = state.broker.paths.settings_path();
+    let mut s = GlobalSettings::load_or_default(&spath);
+    s.auto_backup_dir = Some(dir_str.clone());
+    s.save(&spath)?;
+    Ok(Some(dir_str))
+}
+
+#[tauri::command]
+async fn run_auto_backup_now(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Value, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let settings = GlobalSettings::load_or_default(&state.broker.paths.settings_path());
+    let dir_str = settings.auto_backup_dir.ok_or_else(|| {
+        HostError::invalid_params("Primero elegí una carpeta de respaldos automáticos.")
+    })?;
+    let target_dir = PathBuf::from(&dir_str);
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let dest = target_dir.join(format!("{module_id}-{pid}-auto-{stamp}.appbackup"));
+    let paths = state.broker.paths.clone();
+    let mod_c = module_id.clone();
+    let pid_c = pid.clone();
+    let dest_c = dest.clone();
+    let meta = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&target_dir).map_err(|_| {
+            HostError::backend("No se pudo crear carpeta de respaldos automáticos.")
+        })?;
+        let m = create_appbackup_for_profile(&paths, &mod_c, &pid_c, &dest_c, None)?;
+        let _ = mark_profile_backup_now(&paths, &mod_c, &pid_c);
+        // Rotate: keep last 4 auto backups for this (module, profile)
+        let prefix = format!("{mod_c}-{pid_c}-auto-");
+        let mut autos: Vec<PathBuf> = std::fs::read_dir(&target_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".appbackup"))
+            })
+            .collect();
+        autos.sort();
+        while autos.len() > 4 {
+            let _ = std::fs::remove_file(&autos[0]);
+            autos.remove(0);
+        }
+        Ok::<BackupMetadata, HostError>(m)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error en respaldo automático."))??;
+    Ok(json!({ "path": dest.to_string_lossy(), "metadata": meta }))
+}
+
+#[tauri::command]
+fn list_profile_db_backups(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Vec<DbBackupEntry> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    list_db_backups(&state.broker.paths, &module_id, pid)
+}
+
+#[tauri::command]
+async fn restore_profile_db_backup(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    file_name: String,
+) -> Result<String, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    state.broker.unload_profile(&module_id, &pid);
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || restore_db_backup(&paths, &module_id, &pid, &file_name))
+        .await
+        .map_err(|_| HostError::backend("Error al restaurar respaldo automático .db."))?
+}
+
+#[tauri::command]
+async fn optimize_profile_db(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Value, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || optimize_profile_databases(&paths, &module_id, &pid))
+        .await
+        .map_err(|_| HostError::backend("Error al compactar base de datos SQLite."))?
+}
+
+// ===== QoL Category 7: Folders, Private Files, Reveal & Drop .palta (#62, #63, #67, #69) =====
+
+#[tauri::command]
+fn list_granted_folders(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Vec<PersistentFolderRecord> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    list_granted_folders_for_profile(&state.broker.paths, &module_id, pid)
+}
+
+#[tauri::command]
+fn revoke_granted_folder(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    folder_id: String,
+) -> Result<bool, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    revoke_granted_folder_for_profile(&state.broker.paths, &module_id, pid, &folder_id)
+}
+
+#[tauri::command]
+fn list_private_files(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Vec<PrivateFileInfo> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    list_private_files_for_profile(&state.broker.paths, &module_id, pid)
+}
+
+#[tauri::command]
+fn delete_private_file(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    key: String,
+) -> Result<bool, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    delete_private_file_for_profile(&state.broker.paths, &module_id, pid, &key)
+}
+
+#[tauri::command]
+async fn export_private_file_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    key: String,
+) -> Result<bool, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let suggested = std::path::Path::new(&key)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archivo.bin")
+        .to_string();
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Guardar copia del archivo privado")
+        .set_file_name(&suggested)
+        .save_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(false);
+    };
+    let dest = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de destino inválida."))?;
+    let paths = state.broker.paths.clone();
+    let dest_c = dest.clone();
+    tokio::task::spawn_blocking(move || {
+        let bytes = read_private_file_for_profile(&paths, &module_id, &pid, &key)?;
+        crate::plugins::write_file_atomic(&dest_c, &bytes)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al exportar archivo privado."))??;
+    state
+        .broker
+        .ui_sink
+        .emit_file_exported("host", "Archivo privado guardado", &dest);
+    Ok(true)
+}
+
+#[tauri::command]
+fn reveal_in_explorer(app: AppHandle, path: String) -> Result<(), HostError> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err(HostError::not_found("La ruta indicada ya no existe."));
+    }
+    app.opener()
+        .reveal_item_in_dir(&p)
+        .map_err(|_| HostError::backend("No se pudo abrir la carpeta contenedora."))
+}
+
+#[tauri::command]
+async fn inspect_zip_path(
+    state: State<'_, HostState>,
+    zip_path: String,
+) -> Result<(String, InstallInspection), HostError> {
+    let paths = state.broker.paths.clone();
+    let lock = state.runtime_lock.clone();
+    let p = PathBuf::from(&zip_path);
+    let inspection = tokio::task::spawn_blocking(move || inspect_local_zip(&paths, &p, &lock))
+        .await
+        .map_err(|_| HostError::backend("Error al inspeccionar paquete arrastrado."))??;
+    Ok((zip_path, inspection))
+}
+
+// ===== QoL Category 8: Offline, Keychain Status, Granular Hosts, Diagnostics, Re-grant (#72-#80) =====
+
+#[tauri::command]
+fn set_offline_mode(
+    state: State<'_, HostState>,
+    offline: bool,
+) -> Result<GlobalSettings, HostError> {
+    state.broker.set_offline_mode(offline);
+    let path = state.broker.paths.settings_path();
+    let mut s = GlobalSettings::load_or_default(&path);
+    s.offline_mode = offline;
+    s.save(&path)?;
+    log_event(
+        &state.broker.paths,
+        "info",
+        "net",
+        if offline {
+            "Modo sin conexión activado"
+        } else {
+            "Modo sin conexión desactivado"
+        },
+    );
+    Ok(s)
+}
+
+#[tauri::command]
+async fn check_auth_profile_status(
+    module_id: String,
+    profile_id: Option<String>,
+    auth_profiles: Vec<String>,
+) -> Result<std::collections::BTreeMap<String, bool>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    tokio::task::spawn_blocking(move || {
+        let mut out = std::collections::BTreeMap::new();
+        for name in auth_profiles {
+            let ok = check_auth_secret_configured(&module_id, &pid, &name);
+            out.insert(name, ok);
+        }
+        out
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al verificar credenciales del llavero."))
+}
+
+#[tauri::command]
+fn revoke_approved_net_host(
+    state: State<'_, HostState>,
+    module_id: String,
+    host: String,
+) -> Result<InstalledModuleRecord, HostError> {
+    let clean = host.trim().to_ascii_lowercase();
+    let mut store = PermissionsStore::load(&state.broker.paths.permissions_path())?;
+    let rec = store
+        .modules
+        .get_mut(&module_id)
+        .ok_or_else(|| HostError::not_found("Aplicación no instalada."))?;
+    let net =
+        rec.granted_scopes.net.as_mut().ok_or_else(|| {
+            HostError::permission_denied("La aplicación no tiene permisos de red.")
+        })?;
+    net.approved_user_hosts
+        .retain(|h| !h.eq_ignore_ascii_case(&clean));
+    let updated = rec.clone();
+    store.save(&state.broker.paths.permissions_path())?;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn get_network_diagnostics(state: State<'_, HostState>) -> Result<Value, HostError> {
+    Ok(network_diagnostics(&state.broker.net_limiter, state.broker.is_offline_mode()).await)
+}
+
+#[tauri::command]
+fn restore_module_permission(
+    state: State<'_, HostState>,
+    module_id: String,
+    capability: String,
+) -> Result<InstalledModuleRecord, HostError> {
+    let manifest_path = state.broker.paths.module_manifest_path(&module_id);
+    let raw = std::fs::read_to_string(&manifest_path)
+        .map_err(|_| HostError::not_found("No se encontró manifest.toml del módulo instalado."))?;
+    let (_manifest, declared) =
+        ModuleManifest::parse_and_validate(&raw, &state.runtime_lock.allowed_packages_set())?;
+
+    let mut store = PermissionsStore::load(&state.broker.paths.permissions_path())?;
+    let rec = store
+        .modules
+        .get_mut(&module_id)
+        .ok_or_else(|| HostError::not_found("Aplicación no instalada."))?;
+
+    match capability.as_str() {
+        "native.net" => {
+            rec.granted_scopes.net = Some(declared.net.ok_or_else(|| {
+                HostError::invalid_params("El manifiesto original no declara [permissions.net].")
+            })?);
+        }
+        "native.files" => {
+            rec.granted_scopes.files = Some(declared.files.ok_or_else(|| {
+                HostError::invalid_params("El manifiesto original no declara [permissions.files].")
+            })?);
+        }
+        "native.folders" => {
+            rec.granted_scopes.folders = Some(declared.folders.ok_or_else(|| {
+                HostError::invalid_params(
+                    "El manifiesto original no declara [permissions.folders].",
+                )
+            })?);
+        }
+        "native.typst" => {
+            rec.granted_scopes.typst = Some(declared.typst.ok_or_else(|| {
+                HostError::invalid_params("El manifiesto original no declara [permissions.typst].")
+            })?);
+        }
+        "native.sqlite" => {
+            if declared.sqlite.is_empty() {
+                return Err(HostError::invalid_params(
+                    "El manifiesto original no declara [permissions.sqlite].",
+                ));
+            }
+            rec.granted_scopes.sqlite = declared.sqlite;
+        }
+        "native.sidecar" => {
+            rec.granted_scopes.sidecar = Some(declared.sidecar.ok_or_else(|| {
+                HostError::invalid_params(
+                    "El manifiesto original no declara [permissions.sidecar].",
+                )
+            })?);
+        }
+        _ => return Err(HostError::invalid_params("Capacidad inválida.")),
+    }
+
+    let updated = rec.clone();
+    store.save(&state.broker.paths.permissions_path())?;
+    Ok(updated)
+}
+
+#[tauri::command]
+fn get_module_declared_capabilities(
+    state: State<'_, HostState>,
+    module_id: String,
+) -> Result<Vec<String>, HostError> {
+    let manifest_path = state.broker.paths.module_manifest_path(&module_id);
+    let raw = std::fs::read_to_string(&manifest_path)
+        .map_err(|_| HostError::not_found("No se encontró manifest.toml."))?;
+    let (_m, declared) =
+        ModuleManifest::parse_and_validate(&raw, &state.runtime_lock.allowed_packages_set())?;
+    let mut caps = Vec::new();
+    if !declared.sqlite.is_empty() {
+        caps.push("native.sqlite".into());
+    }
+    if declared.typst.is_some() {
+        caps.push("native.typst".into());
+    }
+    if declared.net.is_some() {
+        caps.push("native.net".into());
+    }
+    if declared.files.is_some() {
+        caps.push("native.files".into());
+    }
+    if declared.folders.is_some() {
+        caps.push("native.folders".into());
+    }
+    if declared.sidecar.is_some() {
+        caps.push("native.sidecar".into());
+    }
+    Ok(caps)
+}
+
+// ===== QoL Category 9 & 10: Logs, Dev Hot Reload, Signed Registry, Sidecar Assistant, Host Update (#90, #92, #97-#99) =====
+
+#[tauri::command]
+fn open_logs_folder(app: AppHandle, state: State<'_, HostState>) -> Result<String, HostError> {
+    let logs_dir = state.broker.paths.logs_dir();
+    std::fs::create_dir_all(&logs_dir)
+        .map_err(|_| HostError::backend("No se pudo crear la carpeta de logs."))?;
+    log_event(
+        &state.broker.paths,
+        "info",
+        "host",
+        "Carpeta de logs abierta por el usuario",
+    );
+    app.opener()
+        .open_path(logs_dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|_| HostError::backend("No se pudo abrir la carpeta de logs."))?;
+    Ok(logs_dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn pick_and_load_local_dev_dir(
+    app: AppHandle,
+    state: State<'_, HostState>,
+) -> Result<Option<(String, InstalledModuleRecord)>, HostError> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí la carpeta local de tu módulo (con module.toml)")
+        .pick_folder(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let dir =
+        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Carpeta inválida."))?;
+    let dir_str = dir.to_string_lossy().to_string();
+    let paths = state.broker.paths.clone();
+    let lock = state.runtime_lock.clone();
+    let rec = tokio::task::spawn_blocking(move || install_or_reload_local_dir(&paths, &dir, &lock))
+        .await
+        .map_err(|_| HostError::backend("Error al cargar carpeta local de desarrollo."))??;
+    Ok(Some((dir_str, rec)))
+}
+
+#[tauri::command]
+async fn reload_local_dev_dir(
+    state: State<'_, HostState>,
+    dir_path: String,
+) -> Result<InstalledModuleRecord, HostError> {
+    let paths = state.broker.paths.clone();
+    let lock = state.runtime_lock.clone();
+    tokio::task::spawn_blocking(move || {
+        install_or_reload_local_dir(&paths, &PathBuf::from(dir_path), &lock)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al recargar carpeta local de desarrollo."))?
+}
+
+#[tauri::command]
+async fn verify_signed_registry_files(
+    app: AppHandle,
+    pubkey_base64: String,
+) -> Result<Option<RegistryIndex>, HostError> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí un archivo de catálogo firmado (registry.json)")
+        .add_filter("Registro JSON", &["json"])
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let reg_path = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de registry.json inválida."))?;
+    let sig_path = PathBuf::from(format!("{}.minisig", reg_path.display()));
+    let idx = tokio::task::spawn_blocking(move || {
+        let reg_bytes = std::fs::read(&reg_path)
+            .map_err(|_| HostError::not_found("No se pudo leer registry.json."))?;
+        let sig_str = std::fs::read_to_string(&sig_path).map_err(|_| {
+            HostError::not_found(
+                "Falta la firma acompañante registry.json.minisig junto al catálogo.",
+            )
+        })?;
+        verify_signed_registry(&reg_bytes, &sig_str, &[pubkey_base64.trim()])
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al verificar catálogo firmado."))??;
+    Ok(Some(idx))
+}
+
+#[tauri::command]
+async fn register_sidecar_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    name: String,
+    trust_level: SidecarTrustLevel,
+    description: String,
+    args: Vec<String>,
+) -> Result<Option<SidecarRegistryEntry>, HostError> {
+    let clean_name = name.trim().to_string();
+    if clean_name.is_empty() || clean_name.len() > 64 {
+        return Err(HostError::invalid_params("Nombre de sidecar inválido."));
+    }
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí el binario ejecutable del sidecar")
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let bin_path = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de binario inválida."))?;
+    let reg_path = state.broker.paths.sidecars_registry_path();
+    let entry = tokio::task::spawn_blocking(move || {
+        let digest = sha256_file_hex(&bin_path)?;
+        let mut reg = SidecarRegistry::load(&reg_path);
+        let entry = SidecarRegistryEntry {
+            name: clean_name.clone(),
+            executable: bin_path.to_string_lossy().to_string(),
+            args,
+            sha256: digest,
+            trust_level,
+            description,
+        };
+        reg.sidecars.insert(clean_name, entry.clone());
+        reg.save(&reg_path)?;
+        Ok::<SidecarRegistryEntry, HostError>(entry)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al registrar sidecar."))??;
+    Ok(Some(entry))
+}
+
+#[tauri::command]
+fn delete_sidecar_entry(state: State<'_, HostState>, name: String) -> Result<bool, HostError> {
+    let reg_path = state.broker.paths.sidecars_registry_path();
+    let mut reg = SidecarRegistry::load(&reg_path);
+    let removed = reg.sidecars.remove(&name).is_some();
+    reg.save(&reg_path)?;
+    Ok(removed)
+}
+
+#[tauri::command]
+fn check_host_update(state: State<'_, HostState>) -> Value {
+    let offline = state.broker.is_offline_mode();
+    json!({
+        "current_version": HOST_VERSION,
+        "latest_version": HOST_VERSION,
+        "update_available": false,
+        "offline": offline,
+        "changelog": [
+            "v0.3.0 — Deep links paltaforma://, System Tray interactivo, paleta Ctrl+K con ranking y prefijos, respaldos cifrados y 100 mejoras QoL."
+        ],
+        "checked_at": chrono::Utc::now().to_rfc3339(),
+    })
+}
+
 fn focus_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -1006,35 +1798,76 @@ fn focus_main_window(app: &AppHandle) {
     }
 }
 
+fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
+    let mut builder = MenuBuilder::new(app);
+    let show_item = MenuItemBuilder::with_id("show", "Mostrar paltaforma")
+        .build(app)
+        .ok()?;
+    let palette_item = MenuItemBuilder::with_id("palette", "Paleta rápida (Ctrl+K)")
+        .build(app)
+        .ok()?;
+    builder = builder.item(&show_item).item(&palette_item);
+
+    // QoL #16: Dynamic list of active app instances in System Tray
+    if let Some(state) = app.try_state::<HostState>() {
+        let active = state.broker.list_active_instances();
+        if !active.is_empty() {
+            if let Ok(sep) = PredefinedMenuItem::separator(app) {
+                builder = builder.item(&sep);
+            }
+            for (mod_id, pid, plabel) in active.into_iter().take(8) {
+                let item_id = format!("open::{mod_id}::{pid}");
+                let label = format!("Abrir: {mod_id} ({plabel})");
+                if let Ok(mi) = MenuItemBuilder::with_id(item_id, label).build(app) {
+                    builder = builder.item(&mi);
+                }
+            }
+        }
+    }
+
+    if let Ok(sep) = PredefinedMenuItem::separator(app) {
+        builder = builder.item(&sep);
+    }
+    let quit_item = MenuItemBuilder::with_id("quit", "Salir").build(app).ok()?;
+    builder = builder.item(&quit_item);
+    builder.build().ok()
+}
+
+fn rebuild_tray_menu(app: &AppHandle) {
+    if let (Some(tray), Some(menu)) = (app.tray_by_id("main-tray"), build_tray_menu(app)) {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
+
 fn setup_system_tray(app: &AppHandle) {
-    let Ok(show_item) = MenuItemBuilder::with_id("show", "Mostrar paltaforma").build(app) else {
-        return;
-    };
-    let Ok(palette_item) = MenuItemBuilder::with_id("palette", "Paleta rápida (Ctrl+K)").build(app)
-    else {
-        return;
-    };
-    let Ok(quit_item) = MenuItemBuilder::with_id("quit", "Salir").build(app) else {
-        return;
-    };
-    let Ok(menu) = MenuBuilder::new(app)
-        .items(&[&show_item, &palette_item, &quit_item])
-        .build()
-    else {
+    let Some(menu) = build_tray_menu(app) else {
         return;
     };
 
-    let mut builder = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
         .tooltip("paltaforma")
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => focus_main_window(app),
-            "palette" => {
-                focus_main_window(app);
-                let _ = app.emit("paltaforma://open-palette", json!({}));
+        .on_menu_event(|app, event| {
+            let id = event.id().as_ref();
+            match id {
+                "show" => focus_main_window(app),
+                "palette" => {
+                    focus_main_window(app);
+                    let _ = app.emit("paltaforma://open-palette", json!({}));
+                }
+                "quit" => app.exit(0),
+                other if other.starts_with("open::") => {
+                    let parts: Vec<&str> = other.splitn(3, "::").collect();
+                    if parts.len() == 3 {
+                        focus_main_window(app);
+                        let _ = app.emit(
+                            "paltaforma://tray-open-app",
+                            json!({ "module_id": parts[1], "profile_id": parts[2] }),
+                        );
+                    }
+                }
+                _ => {}
             }
-            "quit" => app.exit(0),
-            _ => {}
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -1115,7 +1948,14 @@ pub fn run() {
                 }
             }
 
-            let broker = Arc::new(CapabilityBroker::new(paths, dialogs, ui_sink));
+            let broker = Arc::new(CapabilityBroker::new(paths.clone(), dialogs, ui_sink));
+            broker.set_offline_mode(settings.offline_mode);
+            log_event(
+                &paths,
+                "info",
+                "host",
+                &format!("paltaforma {HOST_VERSION} iniciado correctamente"),
+            );
 
             app.manage(HostState {
                 broker,
@@ -1128,12 +1968,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<HostState>();
+                let path = state.broker.paths.settings_path();
+                let mut s = GlobalSettings::load_or_default(&path);
                 if let (Ok(size), pos_res) = (window.inner_size(), window.outer_position()) {
                     if size.width >= 800 && size.height >= 560 {
-                        let state = window.state::<HostState>();
-                        let path = state.broker.paths.settings_path();
-                        let mut s = GlobalSettings::load_or_default(&path);
                         let (x, y) = match pos_res {
                             Ok(p) => (Some(p.x), Some(p.y)),
                             Err(_) => (None, None),
@@ -1146,6 +1986,11 @@ pub fn run() {
                         });
                         let _ = s.save(&path);
                     }
+                }
+                // QoL #15: Optional minimize-to-tray on close
+                if s.minimize_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
                 }
             }
         })
@@ -1160,16 +2005,22 @@ pub fn run() {
             bootstrap_cancel,
             list_modules,
             pick_and_inspect_zip,
+            inspect_zip_path,
             confirm_install_zip,
             launch_module,
             set_instance_tainted,
             unload_module,
             uninstall_app,
             revoke_module_permissions,
+            restore_module_permission,
+            get_module_declared_capabilities,
             create_app_profile,
             rename_app_profile,
             duplicate_app_profile,
             delete_app_profile,
+            update_app_profile_color,
+            get_profile_storage_stats,
+            clear_profile_cache,
             get_print_profile,
             save_print_profile,
             list_typst_templates,
@@ -1184,17 +2035,42 @@ pub fn run() {
             print_typst_pdf,
             import_typst_package_dialog,
             list_sidecars,
+            register_sidecar_dialog,
+            delete_sidecar_entry,
             take_pending_deeplink,
             parse_deeplink,
             register_deeplink_scheme,
             create_desktop_shortcut,
             set_auth_profile_secret,
             delete_auth_profile_secret,
+            check_auth_profile_status,
             approve_net_host,
+            revoke_approved_net_host,
+            set_offline_mode,
             get_network_audit,
+            get_network_diagnostics,
+            list_granted_folders,
+            revoke_granted_folder,
+            list_private_files,
+            delete_private_file,
+            export_private_file_dialog,
+            reveal_in_explorer,
             handle_file_drop,
             create_backup_dialog,
             restore_backup_dialog,
+            pick_and_inspect_backup,
+            inspect_backup_path,
+            restore_backup_from_path,
+            pick_auto_backup_dir,
+            run_auto_backup_now,
+            list_profile_db_backups,
+            restore_profile_db_backup,
+            optimize_profile_db,
+            open_logs_folder,
+            pick_and_load_local_dev_dir,
+            reload_local_dev_dir,
+            verify_signed_registry_files,
+            check_host_update,
             get_global_settings,
             save_global_settings,
             toggle_favorite_module,

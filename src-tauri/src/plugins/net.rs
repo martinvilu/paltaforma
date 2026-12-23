@@ -3,6 +3,7 @@ use crate::error::{
     HostError, HostResult, E_HOST_NOT_ALLOWED, E_OFFLINE, E_REDIRECT_BLOCKED, E_SSRF_BLOCKED,
     E_UNSUPPORTED_SCHEME,
 };
+use crate::plugins::host::UiEventSink;
 use crate::plugins::{sanitize_suggested_name, write_file_atomic, DialogProvider};
 use futures_util::StreamExt;
 use reqwest::header::{
@@ -79,16 +80,18 @@ impl TokenBucket {
         }
     }
 
-    fn try_take(&mut self) -> bool {
+    fn try_take(&mut self) -> Result<(), u64> {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.tokens = (self.tokens + elapsed * RATE_LIMIT_REFILL_PER_SEC).min(RATE_LIMIT_BURST);
         self.last_refill = now;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
-            true
+            Ok(())
         } else {
-            false
+            let needed = (1.0 - self.tokens).max(0.0);
+            let retry_secs = (needed / RATE_LIMIT_REFILL_PER_SEC).ceil().max(1.0) as u64;
+            Err(retry_secs)
         }
     }
 }
@@ -134,16 +137,19 @@ impl NetLimiter {
                 host.to_string(),
             ))
             .or_insert_with(TokenBucket::new);
-        if bucket.try_take() {
-            Ok(())
-        } else {
-            Err(HostError::new(
+        match bucket.try_take() {
+            Ok(()) => Ok(()),
+            Err(retry_after_secs) => Err(HostError::new(
                 crate::error::E_QUOTA_EXCEEDED,
                 format!(
-                    "Se superó el límite de frecuencia hacia '{host}' (30 peticiones/minuto). Esperá unos segundos."
+                    "Se superó el límite de frecuencia hacia '{host}'. Podés reintentar en {retry_after_secs} s."
                 ),
                 true,
-            ))
+            )
+            .with_details(json!({
+                "retry_after_secs": retry_after_secs,
+                "host": host,
+            }))),
         }
     }
 
@@ -469,6 +475,40 @@ pub fn delete_auth_secret(module_id: &str, profile_id: &str, auth_profile: &str)
     }
 }
 
+/// Checks whether a secret exists in the OS keychain without ever returning its value (QoL #73).
+pub fn check_auth_secret_configured(module_id: &str, profile_id: &str, auth_profile: &str) -> bool {
+    let key = keychain_entry_key(module_id, profile_id, auth_profile);
+    keyring::Entry::new("paltaforma", &key)
+        .and_then(|e| e.get_password())
+        .is_ok()
+}
+
+/// Runs lightweight connectivity & system proxy diagnostics for Settings UI (QoL #79).
+pub async fn network_diagnostics(limiter: &NetLimiter, offline_mode: bool) -> Value {
+    let proxy_env = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+    let dns_ok = if offline_mode {
+        false
+    } else {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host(("cdn.jsdelivr.net", 443)),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_some_and(|mut it| it.next().is_some())
+    };
+    let audit_count = limiter.recent_audit(None).len();
+    json!({
+        "offline_mode": offline_mode,
+        "https_proxy_configured": proxy_env.is_some(),
+        "dns_ok": dns_ok,
+        "audit_entries": audit_count,
+    })
+}
+
 fn load_auth_secret(module_id: &str, profile_id: &str, auth_profile: &str) -> HostResult<String> {
     let key = keychain_entry_key(module_id, profile_id, auth_profile);
     let entry = keyring::Entry::new("paltaforma", &key).map_err(|_| {
@@ -655,8 +695,10 @@ pub async fn dispatch(
     profile_id: String,
     scope: Option<NetScope>,
     safe_mode: bool,
+    offline_mode: bool,
     limiter: Arc<NetLimiter>,
     dialogs: Arc<dyn DialogProvider>,
+    ui_sink: Arc<dyn UiEventSink>,
     method: &str,
     params: Value,
     cancel: CancellationToken,
@@ -668,13 +710,30 @@ pub async fn dispatch(
     match method {
         "request" => {
             handle_request(
-                paths, module_id, profile_id, scope, safe_mode, limiter, params, cancel,
+                paths,
+                module_id,
+                profile_id,
+                scope,
+                safe_mode,
+                offline_mode,
+                limiter,
+                params,
+                cancel,
             )
             .await
         }
         "download_and_save" => {
             handle_download_and_save(
-                paths, module_id, profile_id, scope, limiter, dialogs, params, cancel,
+                paths,
+                module_id,
+                profile_id,
+                scope,
+                offline_mode,
+                limiter,
+                dialogs,
+                ui_sink,
+                params,
+                cancel,
             )
             .await
         }
@@ -691,6 +750,7 @@ async fn handle_request(
     profile_id: String,
     scope: NetScope,
     safe_mode: bool,
+    offline_mode: bool,
     limiter: Arc<NetLimiter>,
     params: Value,
     cancel: CancellationToken,
@@ -782,6 +842,47 @@ async fn handle_request(
     } else {
         None
     };
+
+    // QoL #72: Global offline mode cuts all outbound requests and forces cache fallback if available
+    if offline_mode {
+        if let Some((cmeta, cbody)) = cached {
+            let data = parse_response_body(&p.response_type, &cbody)?;
+            limiter.record_audit(NetAuditEntry {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                module_id,
+                profile_id,
+                method: http_method_str,
+                host: current_host,
+                status: Some(cmeta.status),
+                from_cache: true,
+                bytes: cbody.len(),
+                error_code: None,
+            });
+            return Ok(json!({
+                "status": cmeta.status,
+                "headers": cmeta.headers,
+                "data": data,
+                "final_url": cmeta.final_url,
+                "from_cache": true,
+            }));
+        }
+        limiter.record_audit(NetAuditEntry {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            module_id,
+            profile_id,
+            method: http_method_str,
+            host: current_host,
+            status: None,
+            from_cache: false,
+            bytes: 0,
+            error_code: Some(E_OFFLINE.to_string()),
+        });
+        return Err(HostError::new(
+            E_OFFLINE,
+            "El modo sin conexión está activado y no hay datos en caché para esta URL.",
+            true,
+        ));
+    }
     if let Some((ref cmeta, _)) = cached {
         if let Some(ref etag) = cmeta.etag {
             if let Ok(v) = HeaderValue::from_str(etag) {
@@ -909,61 +1010,77 @@ async fn handle_request(
             }
         };
 
-        let mut req = client
-            .request(cur_method.clone(), current_url.clone())
-            .headers(req_headers.clone());
-        if let Some(ref b) = cur_body {
-            req = req.body(b.clone());
-        }
-
-        let resp = match tokio::select! {
-            _ = cancel.cancelled() => return Err(HostError::cancelled()),
-            r = req.send() => r,
-        } {
-            Ok(r) => r,
-            Err(e) => {
-                let mapped = if e.is_timeout() {
-                    HostError::timeout("La petición HTTPS excedió el tiempo límite.")
-                } else if e.is_connect() {
-                    HostError::new(E_OFFLINE, "No se pudo establecer la conexión HTTPS.", true)
-                } else {
-                    HostError::backend("Error en la conexión HTTPS/TLS.")
-                };
-                if mapped.code == E_OFFLINE && p.cache_mode == "prefer_cache_offline" {
-                    if let Some((cmeta, cbody)) = cached {
-                        let data = parse_response_body(&p.response_type, &cbody)?;
-                        limiter.record_audit(NetAuditEntry {
-                            timestamp: chrono::Utc::now().to_rfc3339(),
-                            module_id,
-                            profile_id,
-                            method: http_method_str,
-                            host: current_host,
-                            status: Some(cmeta.status),
-                            from_cache: true,
-                            bytes: cbody.len(),
-                            error_code: None,
-                        });
-                        return Ok(json!({
-                            "status": cmeta.status,
-                            "headers": cmeta.headers,
-                            "data": data,
-                            "final_url": cmeta.final_url,
-                            "from_cache": true,
-                        }));
+        // QoL #78: Automatic single retry with 350 ms backoff for idempotent GET on transient errors
+        let mut attempt = 0u8;
+        let max_attempts = if cur_method == Method::GET { 2 } else { 1 };
+        let resp = loop {
+            attempt += 1;
+            let mut req = client
+                .request(cur_method.clone(), current_url.clone())
+                .headers(req_headers.clone());
+            if let Some(ref b) = cur_body {
+                req = req.body(b.clone());
+            }
+            let send_res = tokio::select! {
+                _ = cancel.cancelled() => return Err(HostError::cancelled()),
+                r = req.send() => r,
+            };
+            match send_res {
+                Ok(r) => {
+                    if attempt < max_attempts && matches!(r.status().as_u16(), 502..=504) {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
                     }
+                    break r;
                 }
-                limiter.record_audit(NetAuditEntry {
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                    module_id,
-                    profile_id,
-                    method: http_method_str,
-                    host: current_host,
-                    status: None,
-                    from_cache: false,
-                    bytes: 0,
-                    error_code: Some(mapped.code.to_string()),
-                });
-                return Err(mapped);
+                Err(e) => {
+                    if attempt < max_attempts && (e.is_connect() || e.is_timeout()) {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    let mapped = if e.is_timeout() {
+                        HostError::timeout("La petición HTTPS excedió el tiempo límite.")
+                    } else if e.is_connect() {
+                        HostError::new(E_OFFLINE, "No se pudo establecer la conexión HTTPS.", true)
+                    } else {
+                        HostError::backend("Error en la conexión HTTPS/TLS.")
+                    };
+                    if mapped.code == E_OFFLINE && p.cache_mode == "prefer_cache_offline" {
+                        if let Some((cmeta, cbody)) = cached {
+                            let data = parse_response_body(&p.response_type, &cbody)?;
+                            limiter.record_audit(NetAuditEntry {
+                                timestamp: chrono::Utc::now().to_rfc3339(),
+                                module_id,
+                                profile_id,
+                                method: http_method_str,
+                                host: current_host,
+                                status: Some(cmeta.status),
+                                from_cache: true,
+                                bytes: cbody.len(),
+                                error_code: None,
+                            });
+                            return Ok(json!({
+                                "status": cmeta.status,
+                                "headers": cmeta.headers,
+                                "data": data,
+                                "final_url": cmeta.final_url,
+                                "from_cache": true,
+                            }));
+                        }
+                    }
+                    limiter.record_audit(NetAuditEntry {
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        module_id,
+                        profile_id,
+                        method: http_method_str,
+                        host: current_host,
+                        status: None,
+                        from_cache: false,
+                        bytes: 0,
+                        error_code: Some(mapped.code.to_string()),
+                    });
+                    return Err(mapped);
+                }
             }
         };
 
@@ -1118,11 +1235,20 @@ async fn handle_download_and_save(
     module_id: String,
     profile_id: String,
     scope: NetScope,
+    offline_mode: bool,
     limiter: Arc<NetLimiter>,
     dialogs: Arc<dyn DialogProvider>,
+    ui_sink: Arc<dyn UiEventSink>,
     params: Value,
     cancel: CancellationToken,
 ) -> HostResult<Value> {
+    if offline_mode {
+        return Err(HostError::new(
+            E_OFFLINE,
+            "No se pueden descargar archivos mientras el modo sin conexión está activado.",
+            true,
+        ));
+    }
     let p: DownloadAndSaveParams = serde_json::from_value(params).map_err(|_| {
         HostError::invalid_params("Parámetros inválidos para net.download_and_save.")
     })?;
@@ -1272,7 +1398,9 @@ async fn handle_download_and_save(
         let mut tmp_file = File::create(&tmp_path)
             .map_err(|_| HostError::backend("No se pudo crear archivo temporal de descarga."))?;
 
+        let expected_len = resp.content_length();
         let mut total_bytes: u64 = 0;
+        let mut last_emitted_kb: u64 = 0;
         let mut stream = resp.bytes_stream();
         while let Some(chunk_res) = tokio::select! {
             _ = cancel.cancelled() => {
@@ -1296,12 +1424,28 @@ async fn handle_download_and_save(
                 let _ = fs::remove_file(&tmp_path);
                 HostError::backend("Error al escribir descarga en disco.")
             })?;
+            // QoL #64: Emit streaming progress updates
+            let kb = total_bytes / 1024;
+            if kb >= last_emitted_kb + 64 {
+                last_emitted_kb = kb;
+                let frac = expected_len
+                    .filter(|&l| l > 0)
+                    .map(|l| (total_bytes as f64 / l as f64).min(0.99))
+                    .unwrap_or(0.5);
+                ui_sink.emit_progress(
+                    &module_id,
+                    frac,
+                    &format!("Descargando ({:.1} KB)…", total_bytes as f64 / 1024.0),
+                );
+            }
         }
         let _ = tmp_file.sync_all();
         drop(tmp_file);
 
         // Move staging file to destination (EXDEV safe)
         crate::plugins::files::move_staging_to_dest(&tmp_path, &dest_path)?;
+        ui_sink.emit_progress(&module_id, 1.0, "Descarga completada");
+        ui_sink.emit_file_exported(&module_id, "Descarga guardada", &dest_path);
 
         limiter.record_audit(NetAuditEntry {
             timestamp: chrono::Utc::now().to_rfc3339(),
@@ -1445,13 +1589,16 @@ mod tests {
                 .check_rate_limit("org.a", "default", "api.ejemplo.org")
                 .is_ok());
         }
-        // 11th immediate call exceeds burst 10
-        assert_eq!(
-            limiter
-                .check_rate_limit("org.a", "default", "api.ejemplo.org")
-                .unwrap_err()
-                .code,
-            crate::error::E_QUOTA_EXCEEDED
+        // 11th immediate call exceeds burst 10 and reports retry_after_secs (#75)
+        let rl_err = limiter
+            .check_rate_limit("org.a", "default", "api.ejemplo.org")
+            .unwrap_err();
+        assert_eq!(rl_err.code, crate::error::E_QUOTA_EXCEEDED);
+        assert!(
+            rl_err.details.unwrap()["retry_after_secs"]
+                .as_u64()
+                .unwrap()
+                >= 1
         );
         // Different profile has independent bucket
         assert!(limiter

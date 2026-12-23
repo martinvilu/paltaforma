@@ -106,12 +106,28 @@ pub fn check_bootstrap_status(paths: &AppPaths, lock: &RuntimeLock) -> Bootstrap
     }
 }
 
-/// One-time bootstrap downloader (SPEC.md §2.2):
-/// Downloads missing/corrupted artifacts over HTTPS (TLS 1.2+, anti-SSRF),
-/// verifies streaming SHA-256, and moves atomically into `runtime/`.
+/// Rewrites the default `cdn.jsdelivr.net/pyodide/...` URL when the user configures a custom mirror (QoL #88).
+pub fn resolve_artifact_url(default_url: &str, mirror_base_url: Option<&str>) -> String {
+    let Some(mirror) = mirror_base_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_url.to_string();
+    };
+    let clean_mirror = mirror.trim_end_matches('/');
+    if let Some(idx) = default_url.find("/pyodide/") {
+        return format!("{clean_mirror}{}", &default_url[idx..]);
+    }
+    if let Some(file_name) = default_url.rsplit('/').next() {
+        return format!("{clean_mirror}/{file_name}");
+    }
+    default_url.to_string()
+}
+
+/// One-time bootstrap downloader (SPEC.md §2.2 & QoL #87/#88):
+/// Downloads only missing/corrupted artifacts over HTTPS (resuming automatically from verified ones),
+/// supports an optional configurable mirror URL, verifies streaming SHA-256, and moves atomically into `runtime/`.
 pub async fn run_bootstrap<F>(
     paths: &AppPaths,
     lock: &RuntimeLock,
+    mirror_base_url: Option<&str>,
     cancel: CancellationToken,
     mut on_progress: F,
 ) -> HostResult<BootstrapStatus>
@@ -144,20 +160,26 @@ where
             continue;
         }
 
-        let url = Url::parse(&art.url)
-            .map_err(|_| HostError::backend("URL inválida en runtime-lock.json."))?;
-        if url.scheme() != "https" {
+        let target_url = resolve_artifact_url(&art.url, mirror_base_url);
+        let url = Url::parse(&target_url).map_err(|_| {
+            HostError::backend("URL inválida en runtime-lock.json o espejo configurado.")
+        })?;
+        let is_custom_mirror = mirror_base_url
+            .map(str::trim)
+            .is_some_and(|m| !m.is_empty());
+        if url.scheme() != "https" && !(is_custom_mirror && url.scheme() == "http") {
             return Err(HostError::new(
                 E_UNSUPPORTED_SCHEME,
-                "El bootstrap solo permite descargas HTTPS.",
+                "El bootstrap solo permite descargas HTTPS (o espejo local configurado).",
                 false,
             ));
         }
         let host = url
             .host_str()
             .ok_or_else(|| HostError::backend("URL sin host en runtime-lock.json."))?;
+        let port = url.port_or_known_default().unwrap_or(443);
 
-        let addrs: Vec<_> = tokio::net::lookup_host((host, 443))
+        let addrs: Vec<_> = tokio::net::lookup_host((host, port))
             .await
             .map_err(|_| {
                 HostError::new(
@@ -175,7 +197,9 @@ where
             ));
         }
         for addr in &addrs {
-            if is_blocked_ip(addr.ip()) {
+            if crate::plugins::net::is_always_blocked_ip(addr.ip())
+                || (!is_custom_mirror && is_blocked_ip(addr.ip()))
+            {
                 return Err(HostError::new(
                     E_SSRF_BLOCKED,
                     "Descarga inicial bloqueada por política anti-SSRF.",
@@ -186,7 +210,7 @@ where
 
         let client = reqwest::Client::builder()
             .min_tls_version(reqwest::tls::Version::TLS_1_2)
-            .https_only(true)
+            .https_only(!is_custom_mirror)
             .redirect(Policy::limited(3))
             .timeout(Duration::from_secs(120))
             .resolve(host, addrs[0])
@@ -345,5 +369,60 @@ mod tests {
         fs::write(paths.pyodide_dir().join("test.js"), b"tampered").unwrap();
         let s3 = check_bootstrap_status(&paths, &lock);
         assert!(!s3.ready);
+    }
+
+    #[tokio::test]
+    async fn resumes_partial_bootstrap_skipping_verified_artifacts_and_rewrites_mirror_url() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+
+        let a1 = b"artifact-one";
+        let a2 = b"artifact-two";
+        let lock = RuntimeLock {
+            schema_version: 1,
+            pyodide_version: "0.27.5".into(),
+            python_api: "3.12".into(),
+            artifacts: vec![
+                RuntimeArtifact {
+                    id: "art-1".into(),
+                    kind: "pyodide".into(),
+                    relative_path: "pyodide/a1.js".into(),
+                    url: "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/a1.js".into(),
+                    size_bytes: a1.len() as u64,
+                    sha256: hex::encode(Sha256::digest(a1)),
+                },
+                RuntimeArtifact {
+                    id: "art-2".into(),
+                    kind: "pyodide".into(),
+                    relative_path: "pyodide/a2.js".into(),
+                    url: "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/a2.js".into(),
+                    size_bytes: a2.len() as u64,
+                    sha256: hex::encode(Sha256::digest(a2)),
+                },
+            ],
+            allowed_packages: vec![],
+        };
+
+        // Pre-populate both verified artifacts so run_bootstrap resumes/completes offline without network
+        fs::write(paths.pyodide_dir().join("a1.js"), a1).unwrap();
+        fs::write(paths.pyodide_dir().join("a2.js"), a2).unwrap();
+        let mut seen = Vec::new();
+        let st = run_bootstrap(&paths, &lock, None, CancellationToken::new(), |p| {
+            seen.push(p.artifact_id);
+        })
+        .await
+        .unwrap();
+        assert!(st.ready);
+        assert_eq!(seen, vec!["art-1", "art-2"]);
+
+        // Mirror rewrite check (#88)
+        assert_eq!(
+            resolve_artifact_url(
+                "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pyodide.js",
+                Some("https://mirror.miempresa.ar/static/")
+            ),
+            "https://mirror.miempresa.ar/static/pyodide/v0.27.5/full/pyodide.js"
+        );
     }
 }

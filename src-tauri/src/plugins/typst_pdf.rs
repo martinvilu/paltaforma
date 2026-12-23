@@ -1,5 +1,6 @@
 use crate::config::{AppPaths, PrintProfile, SqliteScope, TypstScope};
 use crate::error::{HostError, HostResult, E_RENDER_ERROR};
+use crate::plugins::host::UiEventSink;
 use crate::plugins::sqlite::{run_readonly_queries, DirectReadOnlyQuery};
 use crate::plugins::{save_dialog_atomic, write_file_atomic, DialogProvider};
 use chrono::{Datelike, NaiveDate, Utc};
@@ -1363,6 +1364,7 @@ pub async fn dispatch(
     params: Value,
     cancel: CancellationToken,
     dialogs: Arc<dyn DialogProvider>,
+    ui_sink: Arc<dyn UiEventSink>,
 ) -> HostResult<Value> {
     let scope = scope
         .filter(|s| s.enabled)
@@ -1432,6 +1434,9 @@ pub async fn dispatch(
                     &[".pdf".to_string()],
                     &pdf_bytes,
                 )?;
+                if let Some(ref dest) = saved {
+                    ui_sink.emit_file_exported(&module_id, "Informe PDF guardado", dest);
+                }
                 Ok::<Value, HostError>(json!({
                     "exported": saved.is_some(),
                     "cancelled": saved.is_none(),
@@ -1548,6 +1553,9 @@ pub async fn dispatch(
                             &[".pdf".to_string()],
                             &pdf_bytes,
                         )?;
+                        if let Some(ref dest) = saved {
+                            ui_sink.emit_file_exported(&module_id, "Informe PDF guardado", dest);
+                        }
                         Ok(json!({
                             "exported": saved.is_some(),
                             "cancelled": saved.is_none(),
@@ -1689,6 +1697,7 @@ mod tests {
             }),
             CancellationToken::new(),
             Arc::new(NoopDialog),
+            Arc::new(crate::plugins::host::NoopUiSink),
         )
         .await
         .unwrap();
@@ -1720,6 +1729,7 @@ mod tests {
             }),
             CancellationToken::new(),
             Arc::new(NoopDialog),
+            Arc::new(crate::plugins::host::NoopUiSink),
         )
         .await
         .unwrap();
@@ -1746,6 +1756,7 @@ mod tests {
             }),
             CancellationToken::new(),
             Arc::new(NoopDialog),
+            Arc::new(crate::plugins::host::NoopUiSink),
         )
         .await
         .unwrap_err();

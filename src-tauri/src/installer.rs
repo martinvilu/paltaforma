@@ -373,7 +373,172 @@ pub fn confirm_install_local_zip(
         .insert(manifest.module.id.clone(), record.clone());
     store.save(&paths.permissions_path())?;
 
+    // QoL #89: Keep only current + immediately previous version on disk to save space
+    if inspection.is_upgrade {
+        prune_old_module_versions(
+            paths,
+            &manifest.module.id,
+            &record.version,
+            inspection.previous_version.as_deref(),
+        );
+    }
+
     Ok(record)
+}
+
+/// Prunes old extracted module version directories, retaining only the active version
+/// and the immediately previous version (QoL #89).
+pub fn prune_old_module_versions(
+    paths: &AppPaths,
+    module_id: &str,
+    active_version: &str,
+    previous_version: Option<&str>,
+) {
+    let versions_root = paths.module_root(module_id).join("versions");
+    let Ok(entries) = fs::read_dir(&versions_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == active_version || previous_version == Some(name) {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&p);
+    }
+}
+
+/// Installs or hot-reloads an unpacked local module directory directly for developer iteration (QoL #92).
+pub fn install_or_reload_local_dir(
+    paths: &AppPaths,
+    dir_path: &Path,
+    lock: &RuntimeLock,
+) -> HostResult<InstalledModuleRecord> {
+    if !dir_path.is_dir() {
+        return Err(HostError::not_found(
+            "La carpeta de desarrollo indicada no existe.",
+        ));
+    }
+    let manifest_file = dir_path.join("module.toml");
+    let manifest_str = fs::read_to_string(&manifest_file).map_err(|_| {
+        HostError::invalid_params("La carpeta seleccionada no contiene module.toml en la raíz.")
+    })?;
+    let (manifest, mut scopes) =
+        ModuleManifest::parse_and_validate(&manifest_str, &lock.allowed_packages_set())?;
+
+    if !dir_path.join(&manifest.module.entry).is_file() {
+        return Err(HostError::invalid_params(format!(
+            "El archivo de entrada '{}' no existe en la carpeta local.",
+            manifest.module.entry
+        )));
+    }
+
+    let mut store = PermissionsStore::load(&paths.permissions_path())?;
+    let existing_rec = store.modules.get(&manifest.module.id).cloned();
+    if let (Some(prev), Some(ref mut new_net)) = (
+        existing_rec
+            .as_ref()
+            .and_then(|r| r.granted_scopes.net.as_ref()),
+        &mut scopes.net,
+    ) {
+        if new_net.allow_user_urls {
+            new_net.approved_user_hosts = prev.approved_user_hosts.clone();
+        }
+    }
+
+    let version_dir = paths.module_version_dir(&manifest.module.id, &manifest.module.version);
+    if version_dir.exists() {
+        fs::remove_dir_all(&version_dir)
+            .map_err(|_| HostError::backend("No se pudo limpiar la versión local previa."))?;
+    }
+    copy_dir_files_safe(dir_path, &version_dir, 0)?;
+
+    write_file_atomic(
+        &paths.module_manifest_path(&manifest.module.id),
+        manifest_str.as_bytes(),
+    )?;
+    fs::create_dir_all(paths.profile_db_dir(&manifest.module.id, DEFAULT_PROFILE_ID))
+        .map_err(|_| HostError::backend("No se pudo crear directorio del perfil default."))?;
+
+    let mut profiles = existing_rec
+        .as_ref()
+        .map(|r| r.profiles.clone())
+        .unwrap_or_else(default_profiles_map);
+    if !profiles.contains_key(DEFAULT_PROFILE_ID) {
+        profiles = default_profiles_map();
+    }
+
+    let dependencies: Vec<String> = manifest
+        .runtime
+        .dependencies
+        .iter()
+        .map(|d| crate::manifest::extract_package_name(d))
+        .collect();
+
+    let record = InstalledModuleRecord {
+        module_id: manifest.module.id.clone(),
+        name: manifest.module.name,
+        summary: manifest.module.summary,
+        category: manifest.module.category,
+        keywords: manifest.module.keywords,
+        version: manifest.module.version,
+        entry: manifest.module.entry,
+        ui_mode: manifest.ui.mode,
+        iframe_entry: manifest.ui.entry,
+        icon: manifest.module.icon,
+        dependencies,
+        supports_profiles: manifest.module.supports_profiles,
+        profiles,
+        installed_at: chrono::Utc::now().to_rfc3339(),
+        granted_scopes: scopes,
+    };
+
+    store
+        .modules
+        .insert(manifest.module.id.clone(), record.clone());
+    store.save(&paths.permissions_path())?;
+    Ok(record)
+}
+
+fn copy_dir_files_safe(src: &Path, dst: &Path, depth: usize) -> HostResult<()> {
+    if depth > 8 {
+        return Err(HostError::quota_exceeded(
+            "La carpeta del módulo supera la profundidad máxima permitida.",
+        ));
+    }
+    fs::create_dir_all(dst)
+        .map_err(|_| HostError::backend("No se pudo crear directorio destino del módulo."))?;
+    for entry in fs::read_dir(src)
+        .map_err(|_| HostError::backend("No se pudo leer la carpeta del módulo."))?
+        .flatten()
+    {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || name_str == "__pycache__" || name_str == "node_modules" {
+            continue;
+        }
+        let sp = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&sp) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let dp = dst.join(&name);
+        if meta.is_dir() {
+            copy_dir_files_safe(&sp, &dp, depth + 1)?;
+        } else if meta.is_file() {
+            let bytes = fs::read(&sp)
+                .map_err(|_| HostError::backend("No se pudo copiar archivo del módulo local."))?;
+            write_file_atomic(&dp, &bytes)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn uninstall_module(paths: &AppPaths, module_id: &str, delete_data: bool) -> HostResult<()> {

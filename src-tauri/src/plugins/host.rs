@@ -10,10 +10,11 @@ pub const MAX_APP_SETTINGS_BYTES: usize = 256 * 1024; // 256 KB
 pub const MAX_APP_SETTINGS_KEYS: usize = 100;
 pub const MAX_APP_SETTINGS_DEPTH: usize = 8;
 
-/// Event sink for `host.ui.progress` and `host.ui.notify` (implemented with Tauri `AppHandle::emit`).
+/// Event sink for `host.ui.progress`, `host.ui.notify`, and host-only file export notifications.
 pub trait UiEventSink: Send + Sync {
     fn emit_progress(&self, module_id: &str, fraction: f64, message: &str);
     fn emit_notify(&self, module_id: &str, level: &str, message: &str);
+    fn emit_file_exported(&self, _module_id: &str, _label: &str, _path: &std::path::Path) {}
 }
 
 #[derive(Default)]
