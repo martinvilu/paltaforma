@@ -1,0 +1,46 @@
+[module]
+id = "org.ejemplo.gestor-gastos"
+name = "Gestor de Gastos"
+summary = "Registra gastos, importa CSV, consulta cotizaciones y genera informes PDF."
+category = "Finanzas personales"
+keywords = ["gastos", "csv", "pdf"]
+version = "1.0.0"
+author = "Equipo Ejemplo"
+license = "MIT"
+min_host_version = "0.1.0"
+entry = "main.py"
+icon = "assets/icon.png"
+
+[runtime]
+python_api = "3.12"
+dependencies = [
+    "pydantic>=2.7,<3.0",
+    "python-dateutil>=2.9",
+]
+
+[typst]
+default_paper = "a4"
+
+[ui]
+mode = "declarative"
+
+[permissions.sqlite.principal]
+mode = "read_write"
+max_size_mb = 200
+description = "Almacena tus gastos y categorías en tu equipo."
+
+[permissions.typst]
+enabled = true
+allowed_templates = ["@platform/table:1.0"]
+description = "Genera informes en PDF."
+
+[permissions.net]
+allowed_hosts = ["api.dolarapi.com"]
+allowed_methods = ["GET"]
+description = "Consulta cotizaciones por HTTPS."
+
+[permissions.files]
+read_extensions = [".csv", ".txt"]
+write_extensions = [".csv", ".pdf"]
+max_file_size_mb = 25
+description = "Permite elegir archivos CSV o TXT para importar y guardar informes."
