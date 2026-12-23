@@ -39,6 +39,13 @@ export interface FilePickerHost {
 
 export interface DeclarativeFormOptions {
   draftKey?: string;
+  autoFocusFirst?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
+  onRegisterDropTarget?: (
+    el: HTMLElement,
+    accept: string[] | undefined,
+    applyFiles: (files: PickedFilePayload[]) => void
+  ) => void;
 }
 
 export function formatBytes(bytes: number): string {
@@ -289,6 +296,7 @@ export function renderDeclarativeForm(
   const onFieldInteraction = (key: string) => {
     setFieldError(key, null);
     persistDraft();
+    formOpts?.onDirtyChange?.(true);
   };
 
   for (const [key, prop] of Object.entries(properties)) {
@@ -529,6 +537,10 @@ export function renderDeclarativeForm(
         const picked = await fileHost.pickOpen(accept, isMultiple);
         if (!picked) return;
         const incoming = Array.isArray(picked) ? picked : [picked];
+        await acceptIncomingFiles(incoming);
+      });
+
+      const acceptIncomingFiles = async (incoming: PickedFilePayload[]) => {
         if (incoming.length === 0) return;
         if (isMultiple) {
           const cur = activeFileHandles.get(key) ?? [];
@@ -540,8 +552,15 @@ export function renderDeclarativeForm(
         }
         renderFileList();
         setFieldError(key, null);
+        formOpts?.onDirtyChange?.(true);
         const firstCsv = (activeFileHandles.get(key) ?? []).find((f) => f.extension === ".csv");
         void renderCsvPreview(firstCsv);
+      };
+
+      // Fase 1 #34: Allow dropping files directly onto a file-picker control
+      wrap.dataset.dropField = key;
+      formOpts?.onRegisterDropTarget?.(wrap, accept, (dropped) => {
+        void acceptIncomingFiles(dropped);
       });
 
       const clearPicked = () => {
@@ -811,6 +830,7 @@ export function renderDeclarativeForm(
     }
     if (draftKey) clearFormDraft(draftKey);
     draftNotice.hidden = true;
+    formOpts?.onDirtyChange?.(false);
   });
 
   actionsRow.append(submitBtn, resetBtn);
@@ -852,8 +872,21 @@ export function renderDeclarativeForm(
 
     if (draftKey) clearFormDraft(draftKey);
     draftNotice.hidden = true;
+    formOpts?.onDirtyChange?.(false);
     await onSubmit(payload);
   });
+
+  // Fase 1 #11: Auto-focus first editable field when opening a form view
+  if (formOpts?.autoFocusFirst !== false) {
+    queueMicrotask(() => {
+      const first = form.querySelector<HTMLElement>(
+        'input:not([type="hidden"]):not([disabled]), textarea:not([disabled]), select:not([disabled])'
+      );
+      if (first && doc.body.contains(first)) {
+        first.focus();
+      }
+    });
+  }
 
   const cleanup = async () => {
     disarmReset();

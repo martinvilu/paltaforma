@@ -571,6 +571,23 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     return callWorkerRpc(entry, "on_open_file", { files });
   }
 
+  /**
+   * Fase 1 #34: Registers OS-dropped files in the broker for an active instance
+   * without invoking `on_open_file`, so a targeted `file-picker` control receives
+   * the handles directly while keeping `instance_token` private inside the proxy.
+   */
+  async function registerDroppedFilesOnly(
+    moduleId: string,
+    filePaths: string[],
+    profileId: string = "default"
+  ): Promise<unknown[]> {
+    const entry = resolveEntry(moduleId, profileId);
+    if (!options.bridge.handleFileDrop) {
+      throw new Error("Drag & Drop no disponible en este entorno.");
+    }
+    return options.bridge.handleFileDrop(entry.launch.instance_token, filePaths);
+  }
+
   async function invokeHostCapability(
     moduleId: string,
     capability: string,
@@ -715,6 +732,7 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     readModuleAssetText,
     getInstanceMeta,
     handleFileDrop,
+    registerDroppedFilesOnly,
     invokeHostCapability,
     cancelActiveRequests,
     resetHeartbeat,

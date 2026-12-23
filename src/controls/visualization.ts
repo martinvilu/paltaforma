@@ -184,10 +184,23 @@ export function renderChart(
   card.appendChild(headBar);
 
   if (data.length === 0) {
-    const empty = doc.createElement("p");
-    empty.className = "muted";
-    empty.textContent = "Sin datos para graficar.";
-    card.appendChild(empty);
+    // Fase 1 #19: Friendly empty-state visual for charts with no data
+    const emptyBox = doc.createElement("div");
+    emptyBox.className = "chart-empty-state";
+    const iconSvg = svgEl(doc, "svg", {
+      viewBox: "0 0 64 40",
+      width: 64,
+      height: 40,
+      "aria-hidden": "true",
+    });
+    iconSvg.appendChild(svgEl(doc, "rect", { x: 6, y: 22, width: 10, height: 14, rx: 2, fill: "currentColor", opacity: 0.25 }));
+    iconSvg.appendChild(svgEl(doc, "rect", { x: 24, y: 12, width: 10, height: 24, rx: 2, fill: "currentColor", opacity: 0.25 }));
+    iconSvg.appendChild(svgEl(doc, "rect", { x: 42, y: 6, width: 10, height: 30, rx: 2, fill: "currentColor", opacity: 0.25 }));
+    const emptyMsg = doc.createElement("p");
+    emptyMsg.className = "muted";
+    emptyMsg.textContent = "Todavía no hay datos suficientes para graficar este período.";
+    emptyBox.append(iconSvg, emptyMsg);
+    card.appendChild(emptyBox);
     return card;
   }
 
@@ -297,7 +310,7 @@ export function renderChart(
   }
 
   if (spec.chart_type === "donut") {
-    const total = data.reduce((acc, d) => acc + Math.max(0, d.value), 0) || 1;
+    const hiddenIndices = new Set<number>();
     const layout = doc.createElement("div");
     layout.className = "donut-layout";
 
@@ -309,64 +322,87 @@ export function renderChart(
       "aria-label": spec.title ?? "Gráfico de anillo",
     });
 
+    const legend = doc.createElement("ul");
+    legend.className = "chart-legend";
+
     const cx = 90;
     const cy = 90;
     const r = 64;
     const circumference = 2 * Math.PI * r;
-    let offset = 0;
 
-    data.forEach((d, idx) => {
-      const ratio = Math.max(0, d.value) / total;
-      const dash = ratio * circumference;
-      const tipText = `${d.label}: ${d.value}${unit} (${Math.round(ratio * 100)}%)`;
-      const seg = svgEl(doc, "circle", {
-        cx,
-        cy,
-        r,
-        fill: "none",
-        stroke: d.color ?? CHART_PALETTE[idx % CHART_PALETTE.length],
-        "stroke-width": 26,
-        "stroke-dasharray": `${dash} ${circumference - dash}`,
-        "stroke-dashoffset": -offset,
-        transform: `rotate(-90 ${cx} ${cy})`,
+    const redrawDonut = () => {
+      svg.replaceChildren();
+      legend.replaceChildren();
+      const visible = data
+        .map((d, idx) => ({ d, idx }))
+        .filter(({ idx }) => !hiddenIndices.has(idx));
+      const total = visible.reduce((acc, x) => acc + Math.max(0, x.d.value), 0) || 1;
+      let offset = 0;
+
+      for (const { d, idx } of visible) {
+        const ratio = Math.max(0, d.value) / total;
+        const dash = ratio * circumference;
+        const tipText = `${d.label}: ${d.value}${unit} (${Math.round(ratio * 100)}%)`;
+        const seg = svgEl(doc, "circle", {
+          cx,
+          cy,
+          r,
+          fill: "none",
+          stroke: d.color ?? CHART_PALETTE[idx % CHART_PALETTE.length],
+          "stroke-width": 26,
+          "stroke-dasharray": `${dash} ${circumference - dash}`,
+          "stroke-dashoffset": -offset,
+          transform: `rotate(-90 ${cx} ${cy})`,
+        });
+        seg.addEventListener("mouseenter", () => showTip(tipText));
+        seg.addEventListener("mouseleave", hideTip);
+        const title = svgEl(doc, "title");
+        title.textContent = tipText;
+        seg.appendChild(title);
+        svg.appendChild(seg);
+        offset += dash;
+      }
+
+      const centerText = svgEl(doc, "text", {
+        x: cx,
+        y: cy + 5,
+        "text-anchor": "middle",
+        class: "chart-center-text",
       });
-      seg.addEventListener("mouseenter", () => showTip(tipText));
-      seg.addEventListener("mouseleave", hideTip);
-      const title = svgEl(doc, "title");
-      title.textContent = tipText;
-      seg.appendChild(title);
-      svg.appendChild(seg);
-      offset += dash;
-    });
+      centerText.textContent = visible.length === 0 ? "0" : `${Math.round(total)}${unit}`;
+      svg.appendChild(centerText);
 
-    const centerText = svgEl(doc, "text", {
-      x: cx,
-      y: cy + 5,
-      "text-anchor": "middle",
-      class: "chart-center-text",
-    });
-    centerText.textContent = `${Math.round(total)}${unit}`;
-    svg.appendChild(centerText);
+      // Fase 1 #20: Interactive legend buttons toggle series visibility
+      data.forEach((d, idx) => {
+        const isHidden = hiddenIndices.has(idx);
+        const li = doc.createElement("li");
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = isHidden ? "legend-toggle is-muted" : "legend-toggle";
+        btn.setAttribute("aria-pressed", isHidden ? "false" : "true");
+        const dot = doc.createElement("span");
+        dot.className = "legend-dot";
+        dot.style.backgroundColor = d.color ?? CHART_PALETTE[idx % CHART_PALETTE.length];
+        const pct = isHidden ? 0 : Math.round((Math.max(0, d.value) / total) * 100);
+        btn.append(dot, doc.createTextNode(`${d.label}: ${d.value}${unit} (${pct}%)`));
+        btn.addEventListener("click", () => {
+          if (hiddenIndices.has(idx)) hiddenIndices.delete(idx);
+          else hiddenIndices.add(idx);
+          redrawDonut();
+        });
+        li.appendChild(btn);
+        legend.appendChild(li);
+      });
+    };
 
-    const legend = doc.createElement("ul");
-    legend.className = "chart-legend";
-    data.forEach((d, idx) => {
-      const li = doc.createElement("li");
-      const dot = doc.createElement("span");
-      dot.className = "legend-dot";
-      dot.style.backgroundColor = d.color ?? CHART_PALETTE[idx % CHART_PALETTE.length];
-      const pct = Math.round((Math.max(0, d.value) / total) * 100);
-      li.append(dot, doc.createTextNode(`${d.label}: ${d.value}${unit} (${pct}%)`));
-      legend.appendChild(li);
-    });
-
+    redrawDonut();
     attachDownloadBtn(svg);
     layout.append(svg, legend);
     card.append(layout, tooltip);
     return card;
   }
 
-  // Vertical bar or line SVG chart
+  // Vertical bar or line SVG chart (with Fase 1 #20 interactive legend toggling for bars)
   const width = 520;
   const height = 220;
   const padL = 44;
@@ -376,11 +412,6 @@ export function renderChart(
   const plotW = width - padL - padR;
   const plotH = height - padT - padB;
   const targetVal = typeof spec.target === "number" && Number.isFinite(spec.target) ? spec.target : null;
-  const maxVal = Math.max(
-    ...data.map((d) => Math.max(0, d.value)),
-    targetVal ?? 0,
-    1
-  );
 
   const svg = svgEl(doc, "svg", {
     viewBox: `0 0 ${width} ${height}`,
@@ -389,130 +420,180 @@ export function renderChart(
     "aria-label": spec.title ?? "Gráfico de datos",
   });
 
-  // Horizontal guide lines
-  for (let step = 0; step <= 4; step++) {
-    const y = padT + (plotH * step) / 4;
-    svg.appendChild(
-      svgEl(doc, "line", { x1: padL, y1: y, x2: width - padR, y2: y, class: "chart-grid" })
+  const hiddenBars = new Set<number>();
+  const legendUl = doc.createElement("ul");
+  legendUl.className = "chart-legend";
+  legendUl.style.display = "flex";
+  legendUl.style.flexWrap = "wrap";
+  legendUl.style.gap = "6px 10px";
+
+  const drawCartesian = () => {
+    svg.replaceChildren();
+    legendUl.replaceChildren();
+
+    const visibleItems = data
+      .map((d, idx) => ({ d, idx }))
+      .filter(({ idx }) => !hiddenBars.has(idx));
+
+    const maxVal = Math.max(
+      ...visibleItems.map(({ d }) => Math.max(0, d.value)),
+      targetVal ?? 0,
+      1
     );
-    const labelVal = Math.round(maxVal * (1 - step / 4));
-    const txt = svgEl(doc, "text", {
-      x: padL - 6,
-      y: y + 4,
-      "text-anchor": "end",
-      class: "chart-axis-label",
-    });
-    txt.textContent = String(labelVal);
-    svg.appendChild(txt);
-  }
 
-  if (spec.chart_type === "line") {
-    const points = data.map((d, idx) => {
-      const x =
-        data.length === 1
-          ? padL + plotW / 2
-          : padL + (plotW * idx) / (data.length - 1);
-      const y = padT + plotH - (Math.max(0, d.value) / maxVal) * plotH;
-      return { x, y, d };
-    });
-
-    const polyline = svgEl(doc, "polyline", {
-      fill: "none",
-      stroke: CHART_PALETTE[0],
-      "stroke-width": 2.5,
-      points: points.map((p) => `${p.x},${p.y}`).join(" "),
-    });
-    svg.appendChild(polyline);
-
-    for (const p of points) {
-      const tipText = `${p.d.label}: ${p.d.value}${unit}`;
-      const dot = svgEl(doc, "circle", {
-        cx: p.x,
-        cy: p.y,
-        r: 5,
-        fill: p.d.color ?? CHART_PALETTE[0],
-        class: "chart-point",
-      });
-      dot.addEventListener("mouseenter", () => showTip(tipText));
-      dot.addEventListener("mouseleave", hideTip);
-      const t = svgEl(doc, "title");
-      t.textContent = tipText;
-      dot.appendChild(t);
-      svg.appendChild(dot);
-
-      const xLbl = svgEl(doc, "text", {
-        x: p.x,
-        y: height - 10,
-        "text-anchor": "middle",
+    // Horizontal guide lines
+    for (let step = 0; step <= 4; step++) {
+      const y = padT + (plotH * step) / 4;
+      svg.appendChild(
+        svgEl(doc, "line", { x1: padL, y1: y, x2: width - padR, y2: y, class: "chart-grid" })
+      );
+      const labelVal = Math.round(maxVal * (1 - step / 4));
+      const txt = svgEl(doc, "text", {
+        x: padL - 6,
+        y: y + 4,
+        "text-anchor": "end",
         class: "chart-axis-label",
       });
-      xLbl.textContent = p.d.label;
-      svg.appendChild(xLbl);
+      txt.textContent = String(labelVal);
+      svg.appendChild(txt);
     }
-  } else {
-    // Vertical bar chart
-    const slotW = plotW / data.length;
-    const barW = Math.max(12, Math.min(48, slotW * 0.62));
-    data.forEach((d, idx) => {
-      const barH = (Math.max(0, d.value) / maxVal) * plotH;
-      const x = padL + idx * slotW + (slotW - barW) / 2;
-      const y = padT + plotH - barH;
-      const tipText = `${d.label}: ${d.value}${unit}`;
 
-      const rect = svgEl(doc, "rect", {
-        x,
-        y,
-        width: barW,
-        height: Math.max(1, barH),
-        rx: 3,
-        fill: d.color ?? CHART_PALETTE[idx % CHART_PALETTE.length],
-        class: "chart-bar",
+    if (spec.chart_type === "line") {
+      const points = visibleItems.map(({ d }, pos) => {
+        const x =
+          visibleItems.length <= 1
+            ? padL + plotW / 2
+            : padL + (plotW * pos) / (visibleItems.length - 1);
+        const y = padT + plotH - (Math.max(0, d.value) / maxVal) * plotH;
+        return { x, y, d };
       });
-      rect.addEventListener("mouseenter", () => showTip(tipText));
-      rect.addEventListener("mouseleave", hideTip);
-      const t = svgEl(doc, "title");
-      t.textContent = tipText;
-      rect.appendChild(t);
-      svg.appendChild(rect);
 
-      const xLbl = svgEl(doc, "text", {
-        x: x + barW / 2,
-        y: height - 10,
-        "text-anchor": "middle",
-        class: "chart-axis-label",
+      if (points.length > 0) {
+        const polyline = svgEl(doc, "polyline", {
+          fill: "none",
+          stroke: CHART_PALETTE[0],
+          "stroke-width": 2.5,
+          points: points.map((p) => `${p.x},${p.y}`).join(" "),
+        });
+        svg.appendChild(polyline);
+      }
+
+      for (const p of points) {
+        const tipText = `${p.d.label}: ${p.d.value}${unit}`;
+        const dot = svgEl(doc, "circle", {
+          cx: p.x,
+          cy: p.y,
+          r: 5,
+          fill: p.d.color ?? CHART_PALETTE[0],
+          class: "chart-point",
+        });
+        dot.addEventListener("mouseenter", () => showTip(tipText));
+        dot.addEventListener("mouseleave", hideTip);
+        const t = svgEl(doc, "title");
+        t.textContent = tipText;
+        dot.appendChild(t);
+        svg.appendChild(dot);
+
+        const xLbl = svgEl(doc, "text", {
+          x: p.x,
+          y: height - 10,
+          "text-anchor": "middle",
+          class: "chart-axis-label",
+        });
+        xLbl.textContent = p.d.label;
+        svg.appendChild(xLbl);
+      }
+    } else if (visibleItems.length > 0) {
+      // Vertical bar chart
+      const slotW = plotW / visibleItems.length;
+      const barW = Math.max(12, Math.min(48, slotW * 0.62));
+      visibleItems.forEach(({ d, idx }, pos) => {
+        const barH = (Math.max(0, d.value) / maxVal) * plotH;
+        const x = padL + pos * slotW + (slotW - barW) / 2;
+        const y = padT + plotH - barH;
+        const tipText = `${d.label}: ${d.value}${unit}`;
+
+        const rect = svgEl(doc, "rect", {
+          x,
+          y,
+          width: barW,
+          height: Math.max(1, barH),
+          rx: 3,
+          fill: d.color ?? CHART_PALETTE[idx % CHART_PALETTE.length],
+          class: "chart-bar",
+        });
+        rect.addEventListener("mouseenter", () => showTip(tipText));
+        rect.addEventListener("mouseleave", hideTip);
+        const t = svgEl(doc, "title");
+        t.textContent = tipText;
+        rect.appendChild(t);
+        svg.appendChild(rect);
+
+        const xLbl = svgEl(doc, "text", {
+          x: x + barW / 2,
+          y: height - 10,
+          "text-anchor": "middle",
+          class: "chart-axis-label",
+        });
+        xLbl.textContent = d.label;
+        svg.appendChild(xLbl);
       });
-      xLbl.textContent = d.label;
-      svg.appendChild(xLbl);
-    });
-  }
+    }
 
-  // #39 Reference / target goal line
-  if (targetVal !== null && targetVal >= 0) {
-    const ty = padT + plotH - (targetVal / maxVal) * plotH;
-    svg.appendChild(
-      svgEl(doc, "line", {
-        x1: padL,
-        y1: ty,
-        x2: width - padR,
-        y2: ty,
-        class: "chart-target-line",
-        "stroke-dasharray": "5 4",
-      })
-    );
-    const tLbl = svgEl(doc, "text", {
-      x: width - padR - 4,
-      y: Math.max(padT + 10, ty - 4),
-      "text-anchor": "end",
-      class: "chart-target-label",
-    });
-    tLbl.textContent = spec.target_label
-      ? `${spec.target_label}: ${targetVal}${unit}`
-      : `Meta: ${targetVal}${unit}`;
-    svg.appendChild(tLbl);
-  }
+    // #39 Reference / target goal line
+    if (targetVal !== null && targetVal >= 0) {
+      const ty = padT + plotH - (targetVal / maxVal) * plotH;
+      svg.appendChild(
+        svgEl(doc, "line", {
+          x1: padL,
+          y1: ty,
+          x2: width - padR,
+          y2: ty,
+          class: "chart-target-line",
+          "stroke-dasharray": "5 4",
+        })
+      );
+      const tLbl = svgEl(doc, "text", {
+        x: width - padR - 4,
+        y: Math.max(padT + 10, ty - 4),
+        "text-anchor": "end",
+        class: "chart-target-label",
+      });
+      tLbl.textContent = spec.target_label
+        ? `${spec.target_label}: ${targetVal}${unit}`
+        : `Meta: ${targetVal}${unit}`;
+      svg.appendChild(tLbl);
+    }
 
+    // Fase 1 #20: Interactive legend buttons to hide/show individual bars/points
+    if (data.length > 1) {
+      data.forEach((d, idx) => {
+        const isHidden = hiddenBars.has(idx);
+        const li = doc.createElement("li");
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = isHidden ? "legend-toggle is-muted" : "legend-toggle";
+        btn.setAttribute("aria-pressed", isHidden ? "false" : "true");
+        const dot = doc.createElement("span");
+        dot.className = "legend-dot";
+        dot.style.backgroundColor = d.color ?? CHART_PALETTE[idx % CHART_PALETTE.length];
+        btn.append(dot, doc.createTextNode(d.label));
+        btn.addEventListener("click", () => {
+          if (hiddenBars.has(idx)) hiddenBars.delete(idx);
+          else hiddenBars.add(idx);
+          drawCartesian();
+        });
+        li.appendChild(btn);
+        legendUl.appendChild(li);
+      });
+    }
+  };
+
+  drawCartesian();
   attachDownloadBtn(svg);
-  card.append(svg, tooltip);
+  card.append(svg);
+  if (data.length > 1) card.appendChild(legendUl);
+  card.appendChild(tooltip);
   return card;
 }
 
@@ -679,6 +760,42 @@ function saveHiddenCols(storageKey: string | undefined, hidden: Set<number>): vo
   }
 }
 
+function loadSavedSort(
+  storageKey?: string
+): { colIndex: number; direction: "ascending" | "descending" } | null {
+  if (!storageKey) return null;
+  try {
+    const raw = globalThis.localStorage?.getItem(`palta_sort:${storageKey}`);
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    if (
+      typeof p?.colIndex === "number" &&
+      (p.direction === "ascending" || p.direction === "descending")
+    ) {
+      return p;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSort(
+  storageKey: string | undefined,
+  colIndex: number,
+  direction: "ascending" | "descending"
+): void {
+  if (!storageKey) return;
+  try {
+    globalThis.localStorage?.setItem(
+      `palta_sort:${storageKey}`,
+      JSON.stringify({ colIndex, direction })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
 async function copyTextSafe(text: string, customCopy?: (t: string) => void | Promise<void>) {
   if (customCopy) {
     await customCopy(text);
@@ -719,13 +836,26 @@ export function renderSortableTable(
   toolbar.className = "table-toolbar";
 
   if (opts?.searchable !== false && rows.length > 0) {
+    // Fase 1 #13: Filter input with quick clear button (×) and Escape shortcut
+    const searchWrap = doc.createElement("div");
+    searchWrap.className = "table-search-wrap";
+
     const filterInput = doc.createElement("input");
     filterInput.type = "search";
     filterInput.className = "search-input table-filter";
     filterInput.placeholder = "Filtrar filas...";
     filterInput.setAttribute("aria-label", `Filtrar ${captionText}`);
-    filterInput.addEventListener("input", () => {
+
+    const clearBtn = doc.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "btn btn-sm btn-ghost table-filter-clear";
+    clearBtn.textContent = "×";
+    clearBtn.setAttribute("aria-label", "Limpiar búsqueda");
+    clearBtn.hidden = true;
+
+    const applyFilter = () => {
       const q = filterInput.value.trim().toLowerCase();
+      clearBtn.hidden = !q;
       let visible = 0;
       for (const tr of Array.from(tbody.rows)) {
         const match = !q || (tr.textContent ?? "").toLowerCase().includes(q);
@@ -733,8 +863,24 @@ export function renderSortableTable(
         if (match) visible += 1;
       }
       status.textContent = `${visible} fila(s) visible(s)`;
+    };
+
+    filterInput.addEventListener("input", applyFilter);
+    filterInput.addEventListener("keydown", (e: KeyboardEvent) => {
+      if (e.key === "Escape" && filterInput.value) {
+        e.preventDefault();
+        filterInput.value = "";
+        applyFilter();
+      }
     });
-    toolbar.appendChild(filterInput);
+    clearBtn.addEventListener("click", () => {
+      filterInput.value = "";
+      applyFilter();
+      filterInput.focus();
+    });
+
+    searchWrap.append(filterInput, clearBtn);
+    toolbar.appendChild(searchWrap);
   }
 
   const toolsRight = doc.createElement("div");
@@ -972,16 +1118,14 @@ export function renderSortableTable(
     }
   }
 
-  function sortBy(button: HTMLButtonElement) {
-    const th = button.closest("th");
+  function applySortColumn(colIndex: number, direction: "ascending" | "descending", persist = true) {
+    const th = headRow.cells[colIndex];
     if (!th) return;
-    const direction = th.getAttribute("aria-sort") === "ascending" ? "descending" : "ascending";
     for (const h of Array.from(headRow.cells)) {
       h.removeAttribute("aria-sort");
     }
     th.setAttribute("aria-sort", direction);
 
-    const colIndex = th.cellIndex;
     const type = th.dataset.type ?? "string";
     const factor = direction === "ascending" ? 1 : -1;
     const trList = Array.from(tbody.rows);
@@ -1003,7 +1147,17 @@ export function renderSortableTable(
       }
     }
 
-    status.textContent = `Ordenado por ${button.textContent?.trim()}, ${direction}, ${keyed.length} filas`;
+    if (persist) {
+      saveSort(opts?.storageKey, colIndex, direction);
+    }
+    status.textContent = `Ordenado por ${colDefs[colIndex]?.label ?? ""}, ${direction}, ${keyed.length} filas`;
+  }
+
+  function sortBy(button: HTMLButtonElement) {
+    const th = button.closest("th");
+    if (!th) return;
+    const direction = th.getAttribute("aria-sort") === "ascending" ? "descending" : "ascending";
+    applySortColumn(th.cellIndex, direction, true);
   }
 
   colDefs.forEach((col, idx) => {
@@ -1034,6 +1188,12 @@ export function renderSortableTable(
   table.appendChild(tbody);
   region.appendChild(table);
   applyColumnVisibility();
+
+  // Fase 1 #14: Restore persisted sort state per table
+  const savedSort = loadSavedSort(opts?.storageKey);
+  if (savedSort && savedSort.colIndex >= 0 && savedSort.colIndex < colDefs.length) {
+    applySortColumn(savedSort.colIndex, savedSort.direction, false);
+  }
 
   wrapper.append(region, drawer);
   return wrapper;

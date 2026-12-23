@@ -74,6 +74,55 @@ export function renderSafeMarkdown(doc: Document, source: string): DocumentFragm
       continue;
     }
 
+    // Fase 1 #16: Fenced code blocks (```lang ... ```) with copy button
+    if (line.startsWith("```")) {
+      flushBlocks();
+      const lang = line.slice(3).trim();
+      const codeLines: string[] = [];
+      while (i + 1 < lines.length && !lines[i + 1].trim().startsWith("```")) {
+        i += 1;
+        codeLines.push(lines[i]);
+      }
+      if (i + 1 < lines.length && lines[i + 1].trim().startsWith("```")) {
+        i += 1;
+      }
+      const codeText = codeLines.join("\n");
+      const box = doc.createElement("div");
+      box.className = "md-code-block";
+
+      const head = doc.createElement("div");
+      head.className = "md-code-head";
+      const langSpan = doc.createElement("span");
+      langSpan.className = "muted";
+      langSpan.textContent = lang || "código";
+      const copyBtn = doc.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-sm btn-ghost md-copy-code";
+      copyBtn.textContent = "Copiar código";
+      copyBtn.addEventListener("click", async () => {
+        try {
+          if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(codeText);
+          }
+          copyBtn.textContent = "Copiado ✓";
+          setTimeout(() => {
+            copyBtn.textContent = "Copiar código";
+          }, 1400);
+        } catch {
+          // ignore clipboard errors
+        }
+      });
+      head.append(langSpan, copyBtn);
+
+      const pre = doc.createElement("pre");
+      const codeEl = doc.createElement("code");
+      codeEl.textContent = codeText;
+      pre.appendChild(codeEl);
+      box.append(head, pre);
+      frag.appendChild(box);
+      continue;
+    }
+
     // #34 GFM Table detection: header row with `|` followed by separator row `| --- |`
     if (line.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
       flushBlocks();
@@ -223,7 +272,14 @@ export function renderSearchableMarkdown(doc: Document, source: string): HTMLEle
   count.className = "muted";
   count.setAttribute("role", "status");
 
-  bar.append(input, count);
+  // Fase 1 #18: Estimated reading time in rendered Markdown views
+  const words = countWords(source);
+  const readMins = Math.max(1, Math.ceil(words / 200));
+  const readTime = doc.createElement("span");
+  readTime.className = "muted md-read-time";
+  readTime.textContent = `~${readMins} min de lectura · ${words} palabra(s)`;
+
+  bar.append(input, count, readTime);
 
   const body = doc.createElement("div");
   body.className = "md-document-body";
@@ -551,6 +607,25 @@ export function createMarkdownEditorControl(
         applyWrap("[", "](https://ejemplo.org)", "enlace");
       }
     }
+  });
+
+  // Fase 1 #17: Pasting an HTTPS URL onto selected text turns it into [selection](url)
+  textarea.addEventListener("paste", (e: ClipboardEvent) => {
+    const start = textarea.selectionStart ?? 0;
+    const end = textarea.selectionEnd ?? 0;
+    if (start >= end) return;
+    const pasted = e.clipboardData?.getData("text/plain")?.trim() ?? "";
+    if (!/^https?:\/\/\S+$/i.test(pasted)) return;
+    const safeUrl = sanitizeLinkHref(pasted);
+    if (!safeUrl) return;
+    e.preventDefault();
+    const selected = textarea.value.slice(start, end);
+    const before = textarea.value.slice(0, start);
+    const after = textarea.value.slice(end);
+    const replacement = `[${selected}](${safeUrl})`;
+    textarea.value = `${before}${replacement}${after}`;
+    textarea.setSelectionRange(start + replacement.length, start + replacement.length);
+    onContentChanged();
   });
 
   textarea.addEventListener("input", onContentChanged);

@@ -12,8 +12,11 @@ export interface PaletteCommand {
   id: string;
   label: string;
   category: string;
+  shortcut?: string;
   keywords?: string[];
   run: () => void | Promise<void>;
+  runSecondary?: () => void | Promise<void>;
+  secondaryHint?: string;
 }
 
 export interface PaletteUsageTracker {
@@ -139,29 +142,53 @@ export function bindCommandPalette(
       lbl.className = "palette-label";
       lbl.textContent = cmd.label;
 
+      const right = doc.createElement("span");
+      right.className = "palette-right";
+
       const cat = doc.createElement("span");
       cat.className = "badge";
       const isRecent = !input.value.trim() && tracker.recent.includes(cmd.id);
       cat.textContent = isRecent ? `Reciente · ${cmd.category}` : cmd.category;
+      right.appendChild(cat);
 
-      li.append(lbl, cat);
+      // Fase 1 #6: Render keyboard shortcut chip on right side
+      if (cmd.shortcut) {
+        const kbd = doc.createElement("kbd");
+        kbd.className = "palette-kbd";
+        kbd.textContent = cmd.shortcut;
+        right.appendChild(kbd);
+      }
+
+      // Fase 1 #7: Secondary action hint when Shift+Enter is available
+      if (cmd.runSecondary && idx === selectedIdx) {
+        const sec = doc.createElement("span");
+        sec.className = "palette-sec-hint";
+        sec.textContent = cmd.secondaryHint ?? "Shift+Enter: secundaria";
+        right.appendChild(sec);
+      }
+
+      li.append(lbl, right);
       li.addEventListener("mouseenter", () => {
         selectedIdx = idx;
         render();
       });
-      li.addEventListener("click", () => {
-        void executeIndex(idx);
+      li.addEventListener("click", (ev) => {
+        void executeIndex(idx, ev.shiftKey);
       });
       listEl.appendChild(li);
     });
   }
 
-  async function executeIndex(idx: number) {
+  async function executeIndex(idx: number, secondary = false) {
     const cmd = filtered[idx];
     if (!cmd) return;
     tracker.record(cmd.id);
     dialog.close();
-    await cmd.run();
+    if (secondary && cmd.runSecondary) {
+      await cmd.runSecondary();
+    } else {
+      await cmd.run();
+    }
   }
 
   function open() {
@@ -194,7 +221,7 @@ export function bindCommandPalette(
       }
     } else if (e.key === "Enter") {
       e.preventDefault();
-      void executeIndex(selectedIdx);
+      void executeIndex(selectedIdx, e.shiftKey);
     }
   });
 
