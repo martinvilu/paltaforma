@@ -1034,3 +1034,78 @@ dialog.dialog-wide:modal {
   border-bottom: 1px solid var(--border);
   padding-bottom: 0.25rem;
 }
+
+/* --- Phase 3: Command Palette, Sandboxed Iframe & Typst Template Manager --- */
+
+dialog.palette-dialog:modal {
+  max-width: 580px;
+  width: min(94vw, 580px);
+  padding: 0.85rem;
+}
+
+.palette-input {
+  width: 100%;
+  padding: 0.65rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.96rem;
+}
+
+.palette-list {
+  list-style: none;
+  margin: 0.65rem 0 0;
+  padding: 0;
+  max-height: 52vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.palette-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.55rem 0.75rem;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.palette-item.is-selected {
+  background: var(--primary);
+  color: #ffffff;
+}
+
+.palette-item.is-selected .badge {
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.4);
+}
+
+.palette-empty {
+  padding: 0.75rem;
+  text-align: center;
+}
+
+.sandboxed-app-frame {
+  width: 100%;
+  min-height: 560px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.templates-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr;
+  gap: 1rem;
+  align-items: start;
+}
+
+@media (max-width: 720px) {
+  .templates-grid {
+    grid-template-columns: 1fr;
+  }
+}

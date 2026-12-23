@@ -18,8 +18,11 @@ export interface LaunchInfo {
   profile_id: string;
   profile_label?: string;
   safe_mode?: boolean;
+  tainted?: boolean;
   version: string;
   entry: string;
+  ui_mode?: string;
+  iframe_entry?: string | null;
   dependencies: string[];
 }
 
@@ -55,6 +58,7 @@ export interface HostBridge {
   cancelRequest(requestId: string): Promise<boolean>;
   launchModule(moduleId: string, profileId?: string, safeMode?: boolean): Promise<LaunchInfo>;
   unloadModule(instanceToken: string): Promise<void>;
+  setInstanceTainted?(instanceToken: string, tainted: boolean): Promise<void>;
   handleFileDrop?(instanceToken: string, filePaths: string[]): Promise<unknown[]>;
 }
 
@@ -452,6 +456,43 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     return callWorkerRpc(entry, "run_action", { action, payload });
   }
 
+  async function setInstanceTainted(
+    moduleId: string,
+    tainted: boolean,
+    profileId: string = "default"
+  ): Promise<void> {
+    const entry = resolveEntry(moduleId, profileId);
+    if (options.bridge.setInstanceTainted) {
+      await options.bridge.setInstanceTainted(entry.launch.instance_token, tainted);
+      entry.launch.tainted = tainted;
+    }
+  }
+
+  async function readModuleAssetText(
+    moduleId: string,
+    relPath: string,
+    profileId: string = "default"
+  ): Promise<string> {
+    const entry = resolveEntry(moduleId, profileId);
+    const bytes = await options.bridge.readRuntimeAsset(
+      `/inst/${entry.launch.ephemeral_prefix}/${relPath.replace(/^\/+/, "")}`
+    );
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+
+  function getInstanceMeta(
+    moduleId: string,
+    profileId: string = "default"
+  ): { ui_mode: string; iframe_entry: string | null; tainted: boolean } | null {
+    const entry = managedByKey.get(instanceKey(moduleId, profileId));
+    if (!entry) return null;
+    return {
+      ui_mode: entry.launch.ui_mode ?? "declarative",
+      iframe_entry: entry.launch.iframe_entry ?? null,
+      tainted: Boolean(entry.launch.tainted),
+    };
+  }
+
   async function handleFileDrop(
     moduleId: string,
     filePaths: string[],
@@ -583,6 +624,9 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     closeAllProfilesOf,
     getUiSchema,
     runAction,
+    setInstanceTainted,
+    readModuleAssetText,
+    getInstanceMeta,
     handleFileDrop,
     invokeHostCapability,
     cancelActiveRequests,

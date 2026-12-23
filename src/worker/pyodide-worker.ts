@@ -185,8 +185,38 @@ class _Files:
     async def copy_to_profile_asset(self, file_handle: str, asset_slot: str):
         return await _call("native.files", "copy_to_profile_asset", {"file_handle": file_handle, "asset_slot": asset_slot})
 
+    async def pick_folder(self, title=None):
+        p = {}
+        if title is not None: p["title"] = title
+        return await _call("native.files", "pick_folder", p)
+
+    async def folder_list_granted(self):
+        return await _call("native.files", "folder_list_granted", {})
+
+    async def folder_list(self, folder_id: str, subpath=None):
+        p = {"folder_id": folder_id}
+        if subpath is not None: p["subpath"] = subpath
+        return await _call("native.files", "folder_list", p)
+
+    async def folder_read_text(self, folder_id: str, rel_path: str, offset: int = 0, max_bytes=None):
+        p = {"folder_id": folder_id, "rel_path": rel_path, "offset": offset}
+        if max_bytes is not None: p["max_bytes"] = max_bytes
+        return await _call("native.files", "folder_read_text", p)
+
+    async def folder_write_text(self, folder_id: str, rel_path: str, text: str):
+        return await _call("native.files", "folder_write_text", {"folder_id": folder_id, "rel_path": rel_path, "text": text})
+
+    async def folder_revoke(self, folder_id: str):
+        return await _call("native.files", "folder_revoke", {"folder_id": folder_id})
+
     async def release(self, file_handle: str):
         return await _call("native.files", "release", {"file_handle": file_handle})
+
+class _Sidecar:
+    async def call(self, sidecar: str, method: str, params=None, timeout_ms=None):
+        p = {"sidecar": sidecar, "method": method, "params": params if params is not None else {}}
+        if timeout_ms is not None: p["timeout_ms"] = timeout_ms
+        return await _call("native.sidecar", "call", p)
 
 class _Ui:
     async def progress(self, fraction: float, message: str):
@@ -212,6 +242,7 @@ def sqlite(alias: str) -> _SqliteAlias:
 reports = _Reports()
 net = _Net()
 files = _Files()
+sidecar = _Sidecar()
 ui = _Ui()
 app = _App()
 `;

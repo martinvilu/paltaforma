@@ -16,6 +16,8 @@ import {
 } from "./declarative";
 import { createMessageHistory, renderHistoryList } from "./history";
 import { createSafeSvgPreviewHost, type PreviewPage } from "./print-preview";
+import { bindCommandPalette, type PaletteCommand } from "./command-palette";
+import { mountSandboxedIframe } from "./sandbox-iframe";
 
 interface ProfileRecord {
   profile_id: string;
@@ -38,6 +40,8 @@ interface InstalledModule {
   keywords: string[];
   version: string;
   entry: string;
+  ui_mode?: string;
+  iframe_entry?: string | null;
   supports_profiles?: boolean;
   profiles?: Record<string, ProfileRecord>;
   granted_scopes: {
@@ -46,15 +50,36 @@ interface InstalledModule {
       enabled: boolean;
       allowed_templates?: string[];
       allowed_standards?: string[];
+      allowed_packages?: string[];
+      allow_custom_templates?: boolean;
     };
     net?: {
       allowed_hosts: string[];
       allow_user_urls?: boolean;
       approved_user_hosts?: string[];
+      allowed_local_hosts?: string[];
       auth_profiles?: Record<string, AuthProfileConfig>;
     };
     files?: { read_extensions: string[] };
+    folders?: { max_folders: number; read_only: boolean };
+    sidecar?: { allowed_sidecars: string[] };
   };
+}
+
+interface ParsedDeepLink {
+  module_id: string;
+  profile_id: string;
+  action?: string | null;
+  params: Record<string, string>;
+  raw_uri: string;
+  tainted: boolean;
+}
+
+interface TypstTemplateInfo {
+  id: string;
+  name: string;
+  builtin: boolean;
+  size_bytes: number;
 }
 
 interface PrintProfile {
@@ -117,11 +142,15 @@ const elBtnProfiles = document.getElementById("btn-profiles") as HTMLButtonEleme
 const elPrivacyBadge = document.getElementById("privacy-badge") as HTMLElement;
 const elSafeModeBadge = document.getElementById("safe-mode-badge") as HTMLElement;
 const elBtnHome = document.getElementById("btn-home") as HTMLButtonElement;
+const elBtnPalette = document.getElementById("btn-palette") as HTMLButtonElement;
 const elBtnHistory = document.getElementById("btn-history") as HTMLButtonElement;
 const elBtnInstallZip = document.getElementById("btn-install-zip") as HTMLButtonElement;
+const elBtnTemplates = document.getElementById("btn-templates") as HTMLButtonElement;
 const elBtnPrintSettings = document.getElementById("btn-print-settings") as HTMLButtonElement;
 const elBtnMyData = document.getElementById("btn-my-data") as HTMLButtonElement;
 const elBtnSettings = document.getElementById("btn-app-settings") as HTMLButtonElement;
+const elTaintBanner = document.getElementById("taint-banner") as HTMLElement;
+const elTaintText = document.getElementById("taint-text") as HTMLElement;
 const elAppTabs = document.getElementById("app-tabs") as HTMLElement;
 const elAppContent = document.getElementById("app-content") as HTMLElement;
 const elProgressFooter = document.getElementById("progress-bar") as HTMLElement;
@@ -139,6 +168,10 @@ const dlgPrintPreview = document.getElementById("print-preview-dialog") as HTMLD
 const dlgData = document.getElementById("data-dialog") as HTMLDialogElement;
 const dlgSettings = document.getElementById("settings-dialog") as HTMLDialogElement;
 const dlgHistory = document.getElementById("history-dialog") as HTMLDialogElement;
+const dlgPalette = document.getElementById("command-palette-dialog") as HTMLDialogElement;
+const dlgTemplates = document.getElementById("templates-dialog") as HTMLDialogElement;
+const elPaletteInput = document.getElementById("palette-input") as HTMLInputElement;
+const elPaletteList = document.getElementById("palette-list") as HTMLElement;
 const elHistoryContainer = document.getElementById("history-container") as HTMLElement;
 const elPreviewPagesContainer = document.getElementById("preview-pages-container") as HTMLElement;
 
@@ -203,6 +236,8 @@ const proxy = createWorkerProxyManager({
       invoke<LaunchInfo>("launch_module", { moduleId, profileId, safeMode }),
     unloadModule: (instanceToken) =>
       invoke<void>("unload_module", { instanceToken }),
+    setInstanceTainted: (instanceToken, tainted) =>
+      invoke<void>("set_instance_tainted", { instanceToken, tainted }),
     handleFileDrop: (instanceToken, filePaths) =>
       invoke<unknown[]>("handle_file_drop", { instanceToken, filePaths }),
   },
@@ -358,26 +393,54 @@ async function openApp(
     await proxy.openModule(moduleId, profileId, safeMode);
     activeModuleId = moduleId;
     activeProfileId = profileId;
-    activeSchema = await proxy.getUiSchema(moduleId, profileId);
+
+    const meta = proxy.getInstanceMeta(moduleId, profileId);
+    const isIframeMode = meta?.ui_mode === "sandboxed_iframe" && Boolean(meta.iframe_entry);
 
     elLauncherView.hidden = true;
     elAppView.hidden = false;
     elBtnMyData.hidden = false;
     elBtnSettings.hidden = false;
     elBtnPrintSettings.hidden = !mod.granted_scopes.typst?.enabled;
+    elBtnTemplates.hidden = !mod.granted_scopes.typst?.enabled;
     elRecoveryBanner.hidden = true;
     elSafeModeBadge.hidden = !safeMode;
+    elTaintBanner.hidden = !meta?.tainted;
     elActiveTitle.textContent = mod.name;
     renderProfileSelector();
 
     const netHosts = mod.granted_scopes.net?.allowed_hosts.length ?? 0;
+    const localHosts = mod.granted_scopes.net?.allowed_local_hosts?.length ?? 0;
     elPrivacyBadge.textContent =
-      netHosts > 0 ? `Red: ${netHosts} dominio(s) HTTPS` : "Solo local";
+      netHosts > 0 || localHosts > 0
+        ? `Red: ${netHosts} HTTPS${localHosts > 0 ? ` · ${localHosts} LAN` : ""}`
+        : "Solo local";
     elPrivacyBadge.hidden = false;
 
-    renderAppTabs();
-    if (activeSchema.views.length > 0) {
-      await renderView(activeSchema.views[0]);
+    if (currentViewCleanup) {
+      await currentViewCleanup();
+      currentViewCleanup = null;
+    }
+
+    if (isIframeMode && meta?.iframe_entry) {
+      elAppTabs.replaceChildren();
+      activeSchema = { views: [] };
+      const htmlContent = await proxy.readModuleAssetText(moduleId, meta.iframe_entry, profileId);
+      const frameHandle = mountSandboxedIframe({
+        doc: document,
+        win: window,
+        container: elAppContent,
+        htmlContent,
+        title: mod.name,
+        onAction: (action, payload) => executeAction(moduleId, action, payload),
+      });
+      currentViewCleanup = async () => frameHandle.cleanup();
+    } else {
+      activeSchema = await proxy.getUiSchema(moduleId, profileId);
+      renderAppTabs();
+      if (activeSchema.views.length > 0) {
+        await renderView(activeSchema.views[0]);
+      }
     }
   } catch (err: any) {
     showToast("error", `No se pudo abrir ${mod.name}: ${err?.message ?? err}`, mod.name);
@@ -793,10 +856,12 @@ elBtnHome.addEventListener("click", async () => {
   elBtnMyData.hidden = true;
   elBtnSettings.hidden = true;
   elBtnPrintSettings.hidden = true;
+  elBtnTemplates.hidden = true;
   elProfileSelect.hidden = true;
   elBtnProfiles.hidden = true;
   elPrivacyBadge.hidden = true;
   elSafeModeBadge.hidden = true;
+  elTaintBanner.hidden = true;
   elRecoveryBanner.hidden = true;
   elActiveTitle.textContent = "paltaforma";
   renderLauncher();
@@ -1012,7 +1077,14 @@ elBtnSettings.addEventListener("click", async () => {
   const mod = getActiveModuleRecord();
   const container = document.getElementById("settings-permissions") as HTMLElement;
   container.replaceChildren();
-  for (const cap of ["native.net", "native.files", "native.typst", "native.sqlite"]) {
+  for (const cap of [
+    "native.net",
+    "native.files",
+    "native.folders",
+    "native.typst",
+    "native.sqlite",
+    "native.sidecar",
+  ]) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn";
@@ -1229,6 +1301,265 @@ document.getElementById("btn-recovery-restore")?.addEventListener("click", () =>
   dlgData.showModal();
 });
 
+// --- Phase 3: Command Palette (Ctrl+K / Cmd+K), Template Manager, Deep Links & Shortcuts ---
+
+const commandPalette = bindCommandPalette(
+  document,
+  dlgPalette,
+  elPaletteInput,
+  elPaletteList,
+  (): PaletteCommand[] => {
+    const cmds: PaletteCommand[] = [];
+    for (const mod of modules) {
+      cmds.push({
+        id: `open:${mod.module_id}`,
+        label: `Abrir ${mod.name}`,
+        category: "App",
+        keywords: [mod.module_id, mod.category ?? "", ...mod.keywords],
+        run: () => openApp(mod.module_id, "default", false),
+      });
+    }
+    if (activeModuleId) {
+      const mod = getActiveModuleRecord();
+      for (const view of activeSchema.views) {
+        cmds.push({
+          id: `view:${view.id}`,
+          label: `Ir a vista: ${view.title ?? view.id}`,
+          category: "Vista",
+          run: () => renderView(view),
+        });
+      }
+      if (mod?.profiles) {
+        for (const p of Object.values(mod.profiles)) {
+          cmds.push({
+            id: `prof:${p.profile_id}`,
+            label: `Cambiar al perfil: ${p.label}`,
+            category: "Perfil",
+            run: () => openApp(mod.module_id, p.profile_id, false),
+          });
+        }
+      }
+      if (mod?.granted_scopes.typst?.enabled) {
+        cmds.push({
+          id: "act:templates",
+          label: "Gestor de plantillas Typst",
+          category: "Impresión",
+          keywords: ["typst", "preview", "plantillas"],
+          run: () => openTemplatesModal(),
+        });
+        cmds.push({
+          id: "act:print",
+          label: "Ajustes de membrete e impresión",
+          category: "Impresión",
+          run: () => openPrintPreviewModal(null),
+        });
+      }
+      cmds.push(
+        {
+          id: "act:backup",
+          label: "Mis datos y copias de seguridad (.appbackup)",
+          category: "Datos",
+          run: () => dlgData.showModal(),
+        },
+        {
+          id: "act:shortcut",
+          label: "Crear acceso directo en el escritorio (paltaforma://)",
+          category: "Acceso",
+          run: () => createShortcutForActive(),
+        },
+        {
+          id: "act:safe",
+          label: "Reiniciar aplicación en modo seguro (solo lectura)",
+          category: "Seguridad",
+          run: async () => {
+            if (!activeModuleId) return;
+            const id = activeModuleId;
+            const pid = activeProfileId;
+            await proxy.closeModule(id, pid);
+            await openApp(id, pid, true);
+          },
+        }
+      );
+    }
+    cmds.push(
+      {
+        id: "act:install",
+        label: "Instalar paquete de aplicación (.palta)",
+        category: "Host",
+        run: () => elBtnInstallZip.click(),
+      },
+      {
+        id: "act:history",
+        label: "Ver historial de mensajes",
+        category: "Host",
+        run: () => elBtnHistory.click(),
+      },
+      {
+        id: "act:home",
+        label: "Volver al lanzador de aplicaciones",
+        category: "Host",
+        run: () => elBtnHome.click(),
+      }
+    );
+    return cmds;
+  }
+);
+
+elBtnPalette.addEventListener("click", () => commandPalette.open());
+window.addEventListener("keydown", (e: KeyboardEvent) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    commandPalette.open();
+  }
+});
+
+async function openTemplatesModal() {
+  if (!activeModuleId) return;
+  const listEl = document.getElementById("templates-list") as HTMLElement;
+  const pkgsEl = document.getElementById("typst-packages-list") as HTMLElement;
+  const nameIn = document.getElementById("tpl-name-input") as HTMLInputElement;
+  const srcIn = document.getElementById("tpl-source-input") as HTMLTextAreaElement;
+
+  const [templates, pkgs] = await Promise.all([
+    invoke<TypstTemplateInfo[]>("list_typst_templates", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    }),
+    invoke<string[]>("list_typst_packages"),
+  ]);
+
+  listEl.replaceChildren();
+  for (const tpl of templates) {
+    const li = document.createElement("li");
+    li.className = "profile-row";
+    const lbl = document.createElement("span");
+    lbl.textContent = tpl.builtin ? `${tpl.id} (integrada)` : `${tpl.id} (${tpl.size_bytes} B)`;
+    const acts = document.createElement("div");
+    acts.className = "inline-actions";
+    if (!tpl.builtin) {
+      const btnEdit = document.createElement("button");
+      btnEdit.type = "button";
+      btnEdit.className = "btn btn-sm";
+      btnEdit.textContent = "Editar";
+      btnEdit.addEventListener("click", async () => {
+        if (!activeModuleId) return;
+        const src = await invoke<string>("read_typst_template", {
+          moduleId: activeModuleId,
+          profileId: activeProfileId,
+          name: tpl.name,
+        });
+        nameIn.value = tpl.name;
+        srcIn.value = src;
+      });
+      const btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "btn btn-sm btn-danger";
+      btnDel.textContent = "Borrar";
+      btnDel.addEventListener("click", async () => {
+        if (!activeModuleId) return;
+        await invoke("delete_typst_template", {
+          moduleId: activeModuleId,
+          profileId: activeProfileId,
+          name: tpl.name,
+        });
+        showToast("info", `Plantilla '${tpl.id}' eliminada.`);
+        await openTemplatesModal();
+      });
+      acts.append(btnEdit, btnDel);
+    }
+    li.append(lbl, acts);
+    listEl.appendChild(li);
+  }
+
+  pkgsEl.textContent =
+    pkgs.length > 0
+      ? pkgs.join(", ")
+      : "No hay paquetes @preview/* espejados en runtime/typst_packages/packages-lock.json.";
+
+  if (!dlgTemplates.open) dlgTemplates.showModal();
+}
+
+elBtnTemplates.addEventListener("click", () => {
+  void openTemplatesModal();
+});
+
+document.getElementById("btn-tpl-save")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const name = (document.getElementById("tpl-name-input") as HTMLInputElement).value.trim();
+  const source = (document.getElementById("tpl-source-input") as HTMLTextAreaElement).value;
+  try {
+    const saved = await invoke<TypstTemplateInfo>("save_typst_template", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+      name,
+      source,
+    });
+    showToast("success", `Plantilla '${saved.id}' guardada.`);
+    await openTemplatesModal();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+document.getElementById("btn-tpl-preview")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const name = (document.getElementById("tpl-name-input") as HTMLInputElement).value.trim();
+  if (!name) {
+    showToast("warning", "Ingresá un nombre y guardá la plantilla antes de previsualizar.");
+    return;
+  }
+  dlgTemplates.close();
+  await openPrintPreviewModal({
+    template: `templates/${name.replace(/\.typ$/, "")}.typ`,
+    data: { title: `Vista previa: ${name}` },
+    suggested_name: `${name}.pdf`,
+    title: name,
+    startPage: 1,
+    totalPages: 1,
+  });
+});
+
+async function createShortcutForActive() {
+  if (!activeModuleId) return;
+  try {
+    const dest = await invoke<string>("create_desktop_shortcut", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    });
+    showToast("success", `Acceso directo creado en ${dest}.`);
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+}
+
+document.getElementById("btn-create-shortcut")?.addEventListener("click", () => {
+  void createShortcutForActive();
+});
+
+document.getElementById("btn-clear-taint")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  await proxy.setInstanceTainted(activeModuleId, false, activeProfileId);
+  elTaintBanner.hidden = true;
+  showToast("success", "Confirmación registrada: escritura habilitada en esta sesión.");
+});
+
+async function handleDeepLink(dl: ParsedDeepLink) {
+  await openApp(dl.module_id, dl.profile_id, false);
+  if (dl.tainted) {
+    await proxy.setInstanceTainted(dl.module_id, true, dl.profile_id);
+    elTaintText.textContent = `Sesión abierta desde enlace externo (${dl.raw_uri}): escritura y sidecars bloqueados hasta confirmar.`;
+    elTaintBanner.hidden = false;
+  }
+  if (dl.action) {
+    try {
+      const res = await executeAction(dl.module_id, dl.action, dl.params);
+      await handleActionResponse(res);
+    } catch (e: any) {
+      showToast("warning", e?.message ?? String(e));
+    }
+  }
+}
+
 // Listen to host UI & Tauri Drag & Drop events
 async function initShell() {
   await listen<{ module_id?: string; fraction: number; message: string }>(
@@ -1274,11 +1605,22 @@ async function initShell() {
       showToast("error", err?.message ?? "No se pudieron abrir los archivos arrastrados.");
     }
   });
+  await listen("paltaforma://open-palette", () => {
+    commandPalette.open();
+  });
+  await listen<ParsedDeepLink>("paltaforma://deep-link", async (e) => {
+    await handleDeepLink(e.payload);
+  });
 
   await refreshModules();
   const bs = await invoke<BootstrapStatus>("bootstrap_status");
   if (!bs.ready) {
     openBootstrapModal(bs);
+  } else {
+    const pendingDl = await invoke<ParsedDeepLink | null>("take_pending_deeplink");
+    if (pendingDl) {
+      await handleDeepLink(pendingDl);
+    }
   }
 }
 
