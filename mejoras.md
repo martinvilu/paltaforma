@@ -2,16 +2,16 @@
 
 Este documento funciona como **ledger vivo de trabajo** para las **100 mejoras concretas de calidad de vida (QoL)** de `paltaforma`, organizadas en **10 categorías** de 10 ítems cada una y clasificadas por **Estado** (`[x]` implementada / `[ ]` pendiente), **Prioridad** y **Esfuerzo**.
 
-## Progreso General del Ledger: **20 / 100** (20%)
+## Progreso General del Ledger: **40 / 100** (40%)
 
 | Categoría | Rango | Progreso | Estado |
 | --- | --- | --- | --- |
 | 1. Lanzador, Navegación y Experiencia del Shell | 1–10 | **10 / 10** | Completada (`v0.3.0`) |
 | 2. Paleta Rápida (`Ctrl+K`), Bandeja y Accesos Directos | 11–20 | 0 / 10 | Pendiente |
 | 3. Controles Declarativos, Formularios y Tablas | 21–30 | **10 / 10** | Completada (`v0.3.0`) |
-| 4. Redacción Markdown y Visualización de Datos | 31–40 | 0 / 10 | Pendiente |
+| 4. Redacción Markdown y Visualización de Datos | 31–40 | **10 / 10** | Completada (`v0.3.0`) |
 | 5. Perfiles, Datos Locales y Respaldos `.appbackup` | 41–50 | 0 / 10 | Pendiente |
-| 6. Typst, Vista Previa e Impresión | 51–60 | 0 / 10 | Pendiente |
+| 6. Typst, Vista Previa e Impresión | 51–60 | **10 / 10** | Completada (`v0.3.0`) |
 | 7. Archivos, Carpetas Persistentes y Drag & Drop | 61–70 | 0 / 10 | Pendiente |
 | 8. Red, Offline, Credenciales y Privacidad | 71–80 | 0 / 10 | Pendiente |
 | 9. Rendimiento, Estabilidad y Recuperación | 81–90 | 0 / 10 | Pendiente |
@@ -64,20 +64,20 @@ Este documento funciona como **ledger vivo de trabajo** para las **100 mejoras c
 | 29 | `[x]` | Exportar la vista filtrada de cualquier tabla a CSV desde el shell | Botón nativo "Exportar CSV visible" respetando filtro y columnas visibles. | Media | Bajo | Botón **Exportar CSV visible** (RFC 4180) en `renderSortableTable` (`visualization.ts`) |
 | 30 | `[x]` | Vista de detalle lateral (*drawer*) para registros largos | Abrir un registro completo (incluyendo columnas ocultas) sin perder filtro ni orden de la tabla. | Baja | Medio | Botón **Detalle** + `<aside class="detail-drawer">` en `visualization.ts` |
 
-## 4. Redacción Markdown y Visualización de Datos (31–40) — 0 / 10
+## 4. Redacción Markdown y Visualización de Datos (31–40) — **10 / 10**
 
-| # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
-| --- | --- | --- | --- | --- | --- |
-| 31 | `[ ]` | Sincronización de scroll en editor Markdown dividido | Al desplazar el editor de la izquierda, acompañar proporcionalmente la vista previa de la derecha. | Media | Bajo |
-| 32 | `[ ]` | Modo pantalla completa sin distracciones para `markdown-editor` | Botón para expandir el editor ocupando todo el viewport al redactar documentos largos. | Media | Bajo |
-| 33 | `[ ]` | Atajos estándar en `markdown-editor` (`Ctrl+B`, `Ctrl+I`, `Ctrl+K`) | Aplicar negrita, cursiva y enlaces con atajos de teclado sobre la selección actual. | Alta | Bajo |
-| 34 | `[ ]` | Soporte de tablas GFM y listas de tareas (`- [x]`) en vista previa Markdown | Ampliar el renderizador seguro sin HTML crudo para soportar tablas y checklists. | Alta | Medio |
-| 35 | `[ ]` | Tooltips interactivos al pasar el mouse sobre gráficos SVG | Mostrar etiqueta exacta y valor formateado en gráficos de barras, líneas y dona. | Alta | Medio |
-| 36 | `[ ]` | Descargar gráfico como PNG/SVG limpio | Botón en cada tarjeta `chart` para guardar el gráfico listo para pegar en informes. | Baja | Medio |
-| 37 | `[ ]` | Paleta daltónica (*colorblind-safe*) para gráficos | Usar esquemas Okabe-Ito con patrones o etiquetas directas para accesibilidad visual. | Media | Bajo |
-| 38 | `[ ]` | Indicador de tendencia en tarjetas KPI (flecha + variación %) | Resaltar visualmente mejoras o caídas respecto al período anterior. | Baja | Bajo |
-| 39 | `[ ]` | Línea de referencia / meta en gráficos de barras y líneas | Permitir dibujar una línea punteada de objetivo (ej. presupuesto mensual). | Baja | Medio |
-| 40 | `[ ]` | Búsqueda rápida dentro de vistas `markdown` extensas | Barra de filtro interno para encontrar secciones dentro de documentación o reportes largos. | Baja | Bajo |
+| # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo | Notas de implementación |
+| --- | --- | --- | --- | --- | --- | --- |
+| 31 | `[x]` | Sincronización de scroll en editor Markdown dividido | Al desplazar el editor de la izquierda, acompañar proporcionalmente la vista previa de la derecha. | Media | Bajo | Listener `scroll` proporcional en `createMarkdownEditorControl` (`text-editor.ts`) |
+| 32 | `[x]` | Modo pantalla completa sin distracciones para `markdown-editor` | Botón para expandir el editor ocupando todo el viewport al redactar documentos largos (`Escape` sale). | Media | Bajo | `.md-editor.is-fullscreen` + botón toggle en `text-editor.ts` y `styles.css` |
+| 33 | `[x]` | Atajos estándar en `markdown-editor` (`Ctrl+B`, `Ctrl+I`, `Ctrl+K`) | Aplicar negrita, cursiva y enlaces con atajos de teclado sobre la selección actual. | Alta | Bajo | Listener `keydown` en `createMarkdownEditorControl` (`text-editor.ts`) |
+| 34 | `[x]` | Soporte de tablas GFM y listas de tareas (`- [x]`) en vista previa Markdown | Ampliar el renderizador seguro sin HTML crudo para soportar tablas y checklists. | Alta | Medio | Tablas GFM alineadas + `.md-task-list` DOM puro en `renderSafeMarkdown` (`text-editor.ts`) |
+| 35 | `[x]` | Tooltips interactivos al pasar el mouse sobre gráficos SVG | Mostrar etiqueta exacta y valor formateado en gráficos de barras, líneas, dona y barras horizontales. | Alta | Medio | `.chart-tooltip` (`role="tooltip"`) en `renderChart` (`visualization.ts`) |
+| 36 | `[x]` | Descargar gráfico como SVG limpio | Botón en cada tarjeta `chart` para guardar el gráfico listo para pegar en informes. | Baja | Medio | Botón **Descargar SVG** + `XMLSerializer` en `renderChart` (`visualization.ts`) |
+| 37 | `[x]` | Paleta daltónica (*colorblind-safe*) para gráficos | Usar esquema Okabe-Ito de alto contraste en todos los gráficos SVG. | Media | Bajo | `CHART_PALETTE` Okabe-Ito exportada en `visualization.ts` |
+| 38 | `[x]` | Indicador de tendencia en tarjetas KPI (flecha + variación %) | Resaltar visualmente mejoras (`▲`) o caídas (`▼`) respecto al período anterior. | Baja | Bajo | `trend` inferido o explícito + `.trend-up`/`.trend-down` en `renderKpiCards` |
+| 39 | `[x]` | Línea de referencia / meta en gráficos de barras y líneas | Permitir dibujar una línea punteada de objetivo (`target`, `target_label`). | Baja | Medio | `.chart-target-line` punteada + `.chart-target-label` en `renderChart` (`visualization.ts`) |
+| 40 | `[x]` | Búsqueda rápida dentro de vistas `markdown` extensas | Barra de filtro interno con contador de coincidencias en vistas `markdown`. | Baja | Bajo | `renderSearchableMarkdown()` en `text-editor.ts`, `visualization.ts` y `main.ts` |
 
 ## 5. Perfiles, Datos Locales y Respaldos `.appbackup` (41–50) — 0 / 10
 
@@ -94,20 +94,20 @@ Este documento funciona como **ledger vivo de trabajo** para las **100 mejoras c
 | 49 | `[ ]` | Historial de respaldos pre-migración en UI | Permitir ver y restaurar cualquiera de los últimos 3 respaldos automáticos `backups/*.db`. | Media | Medio |
 | 50 | `[ ]` | Compactación segura (`VACUUM` controlado) bajo demanda | Botón "Optimizar base de datos" ejecutado desde Rust tras un respaldo online previo. | Baja | Medio |
 
-## 6. Typst, Vista Previa e Impresión (51–60) — 0 / 10
+## 6. Typst, Vista Previa e Impresión (51–60) — **10 / 10**
 
-| # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
-| --- | --- | --- | --- | --- | --- |
-| 51 | `[ ]` | Controles de zoom (Ajustar al ancho / 75% / 100% / 150%) en Vista previa | Inspeccionar detalles chicos en tickets o tablas anchas dentro del modal de vista previa. | Alta | Bajo |
-| 52 | `[ ]` | Miniaturas laterales de páginas en informes largos | Navegar rápido a cualquier página en reportes de 20+ páginas. | Media | Medio |
-| 53 | `[ ]` | Carga directa de logo desde el modal de Membrete | Botón "Elegir imagen de logo" integrado en `print_profile.json` sin pasar por la app. | Alta | Bajo |
-| 54 | `[ ]` | Vista previa instantánea al editar `templates/*.typ` (debounce 400 ms) | Ver errores de compilación Typst con línea/columna y resultado en vivo dentro del Gestor de plantillas. | Alta | Medio |
-| 55 | `[ ]` | Plantillas base clonables en el Gestor de plantillas | Botón "Duplicar desde `@platform/report:1.0`" para arrancar una plantilla personalizada sin empezar de cero. | Media | Bajo |
-| 56 | `[ ]` | Botón "Imprimir directamente" (cola nativa del SO) | Enviar el PDF/página al diálogo nativo de impresión sin tener que guardar primero un archivo intermedio. | Alta | Alto |
-| 57 | `[ ]` | Presets de impresión guardados por perfil | Guardar combinaciones rápidas (ej. "Ticket mostrador 80 mm", "Reporte directorio A4 apaisado"). | Media | Bajo |
-| 58 | `[ ]` | Indicador de tamaño estimado y cumplimiento PDF/A-2b / PDF/UA-1 | Mostrar badge confirmando el estándar embebido y el peso final antes de guardar. | Baja | Bajo |
-| 59 | `[ ]` | Soporte de marca de agua opcional ("BORRADOR" / "COPIA") | Casilla en el modal de impresión para estampar una marca diagonal sutil en cada página. | Baja | Bajo |
-| 60 | `[ ]` | Instalador guiado de paquetes `@preview/*` espejados | Mostrar estado SHA-256 de cada paquete espejo y permitir verificar o importar bundles offline. | Baja | Medio |
+| # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo | Notas de implementación |
+| --- | --- | --- | --- | --- | --- | --- |
+| 51 | `[x]` | Controles de zoom (Ajustar al ancho / 75% / 100% / 150%) en Vista previa | Inspeccionar detalles chicos en tickets o tablas anchas dentro del modal de vista previa. | Alta | Bajo | `setZoom()` en `print-preview.ts` + `#preview-zoom` en `index.html` y `main.ts` |
+| 52 | `[x]` | Miniaturas laterales de páginas en informes largos | Navegar rápido a cualquier página en informes multipágina reutilizando las mismas `blob:` URLs. | Media | Medio | `.preview-thumbs` + `.preview-thumb-btn` en `print-preview.ts` y `styles.css` |
+| 53 | `[x]` | Carga directa de logo desde el modal de Membrete | Botón "Elegir imagen de logo" integrado en `print_profile.json` con sanitizador SVG. | Alta | Bajo | `pick_and_set_profile_logo` en `lib.rs` + `#btn-pick-logo` en `index.html` y `main.ts` |
+| 54 | `[x]` | Vista previa instantánea al editar `templates/*.typ` (debounce 400 ms) | Ver errores de compilación Typst con línea/columna y vista previa SVG en vivo. | Alta | Medio | `preview_typst_draft` (`typst_pdf.rs`, `lib.rs`) + debounce 400 ms en `#templates-dialog` |
+| 55 | `[x]` | Plantillas base clonables en el Gestor de plantillas | Botón "Duplicar" en cada plantilla `@platform/*:1.0` para arrancar desde su código Typst real. | Media | Bajo | `get_builtin_typst_template` (`typst_pdf.rs`, `lib.rs`) + botón **Duplicar** |
+| 56 | `[x]` | Botón "Imprimir directamente" (cola nativa del SO) | Enviar el PDF a la cola `lp`/`lpr` o abrirlo listo para imprimir en el visor del sistema. | Alta | Alto | `print_typst_pdf` + `compile_to_temp_pdf` (`typst_pdf.rs`, `lib.rs`) + `#btn-preview-print` |
+| 57 | `[x]` | Presets de impresión guardados por perfil | Guardar y aplicar combinaciones de papel, estándar PDF, membrete y marca de agua. | Media | Bajo | `PrintPreset` en `config.rs` (`print_profile.json`) + `#preview-preset-select` |
+| 58 | `[x]` | Indicador de tamaño estimado y cumplimiento PDF/A-2b / PDF/UA-1 | Mostrar badge confirmando estándar, páginas y peso estimado antes de guardar. | Baja | Bajo | `estimated_pdf_bytes` / `standard_compliant` en `typst_pdf.rs` + `#preview-meta-badge` |
+| 59 | `[x]` | Soporte de marca de agua opcional ("BORRADOR" / "COPIA" / "CONFIDENCIAL") | Selector en el modal de impresión para estampar marca diagonal en cada página. | Baja | Bajo | `watermark` en `PAGE_PREAMBLE`, `ExportPdfOptions`, `PrintProfile` y `#preview-watermark` |
+| 60 | `[x]` | Instalador guiado de paquetes `@preview/*` espejados | Mostrar estado SHA-256 verificado por paquete e importar bundles `.zip` offline. | Baja | Medio | `import_typst_package_dialog` + `list_typst_packages_detailed` (`typst_pdf.rs`, `lib.rs`) |
 
 ## 7. Archivos, Carpetas Persistentes y Drag & Drop (61–70) — 0 / 10
 
