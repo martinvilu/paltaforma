@@ -145,13 +145,15 @@ pub fn register_os_scheme_handler() -> HostResult<String> {
     }
 }
 
-/// Creates a desktop shortcut that opens `(module_id, profile_id)` directly via `paltaforma://`.
+/// Creates a desktop shortcut that opens `(module_id, profile_id)` directly via `paltaforma://`,
+/// embedding the app's custom PNG icon when available (QoL #20).
 pub fn create_app_shortcut(
     target_dir: &Path,
     module_id: &str,
     module_name: &str,
     profile_id: &str,
     profile_label: &str,
+    icon_path: Option<&Path>,
 ) -> HostResult<PathBuf> {
     validate_module_id(module_id)?;
     validate_profile_id(profile_id)?;
@@ -162,10 +164,15 @@ pub fn create_app_shortcut(
     );
 
     #[cfg(target_os = "windows")]
-    let (file_name, content) = (
-        format!("{safe_base}.url"),
-        format!("[InternetShortcut]\r\nURL={uri}\r\n"),
-    );
+    let (file_name, content) = {
+        let icon_line = icon_path
+            .map(|p| format!("IconFile={}\r\nIconIndex=0\r\n", p.display()))
+            .unwrap_or_default();
+        (
+            format!("{safe_base}.url"),
+            format!("[InternetShortcut]\r\nURL={uri}\r\n{icon_line}"),
+        )
+    };
 
     #[cfg(target_os = "macos")]
     let (file_name, content) = (
@@ -185,6 +192,9 @@ pub fn create_app_shortcut(
             })
             .unwrap_or_else(|| "paltaforma".to_string());
         let label = format!("{module_name} ({profile_label})");
+        let icon_line = icon_path
+            .map(|p| format!("Icon={}\n", p.display()))
+            .unwrap_or_default();
         (
             format!("{safe_base}.desktop"),
             format!(
@@ -192,6 +202,7 @@ pub fn create_app_shortcut(
                  Type=Application\n\
                  Name={label}\n\
                  Exec=\"{exec_path}\" \"{uri}\"\n\
+                 {icon_line}\
                  Terminal=false\n\
                  Categories=Utility;\n"
             ),
@@ -232,16 +243,19 @@ mod tests {
     #[test]
     fn creates_desktop_shortcut_file() {
         let dir = tempdir().unwrap();
+        let icon = dir.path().join("icon.png");
         let path = create_app_shortcut(
             dir.path(),
             "org.ejemplo.gestor-gastos",
             "Gestor de Gastos",
             "default",
             "Principal",
+            Some(&icon),
         )
         .unwrap();
         assert!(path.is_file());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("paltaforma://open/org.ejemplo.gestor-gastos?profile=default"));
+        assert!(text.contains("icon.png"));
     }
 }

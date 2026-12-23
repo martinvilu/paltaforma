@@ -1,8 +1,11 @@
 /**
- * Quick Command Palette (`Ctrl+K` / `Cmd+K` — SPEC.md Apéndice A — Fase 3).
+ * Quick Command Palette (`Ctrl+K` / `Cmd+K` — SPEC.md Fase 3 + QoL #11–#14).
  *
- * Provides instant keyboard navigation across installed apps, profiles,
- * active app views, and host commands.
+ * Enhancements:
+ * - #11 Frequency ranking (most-used commands appear higher)
+ * - #12 Recent command history (last 5 executed commands surfaced first when query is empty)
+ * - #13 Accent-insensitive fuzzy matching via Unicode NFD normalization (`facturacion` -> `Facturación`)
+ * - #14 Category prefixes: `>` actions, `@` profiles, `#` views
  */
 
 export interface PaletteCommand {
@@ -13,18 +16,90 @@ export interface PaletteCommand {
   run: () => void | Promise<void>;
 }
 
+export interface PaletteUsageTracker {
+  counts: Map<string, number>;
+  recent: string[];
+  record(id: string): void;
+}
+
+export function createPaletteUsageTracker(): PaletteUsageTracker {
+  const counts = new Map<string, number>();
+  const recent: string[] = [];
+  return {
+    counts,
+    recent,
+    record(id: string) {
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+      const idx = recent.indexOf(id);
+      if (idx !== -1) recent.splice(idx, 1);
+      recent.unshift(id);
+      if (recent.length > 5) recent.length = 5;
+    },
+  };
+}
+
+/** Normalizes text to lowercase ASCII without diacritical marks (QoL #13). */
+export function normalizeForSearch(text: string): string {
+  return text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
 export function filterPaletteCommands(
   commands: PaletteCommand[],
-  query: string
+  query: string,
+  tracker?: PaletteUsageTracker
 ): PaletteCommand[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return commands;
-  const terms = q.split(/\s+/).filter(Boolean);
-  return commands.filter((cmd) => {
-    const haystack = [cmd.label, cmd.category, ...(cmd.keywords ?? [])]
-      .join(" ")
-      .toLowerCase();
-    return terms.every((t) => haystack.includes(t));
+  let raw = query.trim();
+  let scopeFilter: "all" | "actions" | "profiles" | "views" = "all";
+
+  // #14 Prefix filtering
+  if (raw.startsWith(">")) {
+    scopeFilter = "actions";
+    raw = raw.slice(1).trim();
+  } else if (raw.startsWith("@")) {
+    scopeFilter = "profiles";
+    raw = raw.slice(1).trim();
+  } else if (raw.startsWith("#")) {
+    scopeFilter = "views";
+    raw = raw.slice(1).trim();
+  }
+
+  let pool = commands.filter((cmd) => {
+    const cat = normalizeForSearch(cmd.category);
+    if (scopeFilter === "profiles") return cat === "perfil";
+    if (scopeFilter === "views") return cat === "vista";
+    if (scopeFilter === "actions") return cat !== "app" && cat !== "perfil" && cat !== "vista";
+    return true;
+  });
+
+  if (raw) {
+    const terms = normalizeForSearch(raw).split(/\s+/).filter(Boolean);
+    pool = pool.filter((cmd) => {
+      const haystack = normalizeForSearch(
+        [cmd.label, cmd.category, ...(cmd.keywords ?? [])].join(" ")
+      );
+      return terms.every((t) => haystack.includes(t));
+    });
+  }
+
+  if (!tracker) return pool;
+
+  // #11 Frequency ranking & #12 Recent commands surfaced first when query is empty
+  return [...pool].sort((a, b) => {
+    if (!raw) {
+      const ra = tracker.recent.indexOf(a.id);
+      const rb = tracker.recent.indexOf(b.id);
+      if (ra !== -1 || rb !== -1) {
+        if (ra === -1) return 1;
+        if (rb === -1) return -1;
+        return ra - rb;
+      }
+    }
+    const fa = tracker.counts.get(a.id) ?? 0;
+    const fb = tracker.counts.get(b.id) ?? 0;
+    return fb - fa;
   });
 }
 
@@ -33,13 +108,14 @@ export function bindCommandPalette(
   dialog: HTMLDialogElement,
   input: HTMLInputElement,
   listEl: HTMLElement,
-  getCommands: () => PaletteCommand[]
+  getCommands: () => PaletteCommand[],
+  tracker: PaletteUsageTracker = createPaletteUsageTracker()
 ) {
   let filtered: PaletteCommand[] = [];
   let selectedIdx = 0;
 
   function render() {
-    filtered = filterPaletteCommands(getCommands(), input.value);
+    filtered = filterPaletteCommands(getCommands(), input.value, tracker);
     if (selectedIdx >= filtered.length) {
       selectedIdx = Math.max(0, filtered.length - 1);
     }
@@ -65,7 +141,8 @@ export function bindCommandPalette(
 
       const cat = doc.createElement("span");
       cat.className = "badge";
-      cat.textContent = cmd.category;
+      const isRecent = !input.value.trim() && tracker.recent.includes(cmd.id);
+      cat.textContent = isRecent ? `Reciente · ${cmd.category}` : cmd.category;
 
       li.append(lbl, cat);
       li.addEventListener("mouseenter", () => {
@@ -82,6 +159,7 @@ export function bindCommandPalette(
   async function executeIndex(idx: number) {
     const cmd = filtered[idx];
     if (!cmd) return;
+    tracker.record(cmd.id);
     dialog.close();
     await cmd.run();
   }
@@ -120,5 +198,5 @@ export function bindCommandPalette(
     }
   });
 
-  return { open, render };
+  return { open, render, tracker };
 }
