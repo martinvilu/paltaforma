@@ -1,4 +1,4 @@
-use crate::config::{AppPaths, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_LABEL};
+use crate::config::{AppPaths, PermissionsStore, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_LABEL};
 use crate::error::{HostError, HostResult};
 use crate::plugins::write_file_atomic;
 use serde::Deserialize;
@@ -88,10 +88,23 @@ pub async fn dispatch(
             sink.emit_notify(&module_id, &p.level, &p.message);
             Ok(json!({ "ok": true }))
         }
-        "app_profile_name" => Ok(json!({
-            "profile_id": DEFAULT_PROFILE_ID,
-            "label": DEFAULT_PROFILE_LABEL,
-        })),
+        "app_profile_name" => {
+            let label = PermissionsStore::load(&paths.permissions_path())
+                .ok()
+                .and_then(|s| s.modules.get(&module_id).cloned())
+                .and_then(|m| m.profiles.get(&profile_id).map(|p| p.label.clone()))
+                .unwrap_or_else(|| {
+                    if profile_id == DEFAULT_PROFILE_ID {
+                        DEFAULT_PROFILE_LABEL.to_string()
+                    } else {
+                        profile_id.clone()
+                    }
+                });
+            Ok(json!({
+                "profile_id": profile_id,
+                "label": label,
+            }))
+        }
         "app_settings_get" => {
             let p: SettingsGetParams = serde_json::from_value(params).map_err(|_| {
                 HostError::invalid_params("Parámetros inválidos para app_settings_get.")

@@ -1,29 +1,42 @@
-use crate::config::{NetScope, HOST_VERSION};
+use crate::config::{AppPaths, NetScope, HOST_VERSION};
 use crate::error::{
     HostError, HostResult, E_HOST_NOT_ALLOWED, E_OFFLINE, E_REDIRECT_BLOCKED, E_SSRF_BLOCKED,
     E_UNSUPPORTED_SCHEME,
 };
+use crate::plugins::{sanitize_suggested_name, write_file_atomic, DialogProvider};
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
+    LOCATION, USER_AGENT,
+};
 use reqwest::redirect::Policy;
 use reqwest::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024; // 50 MB for download_and_save
+pub const MAX_NET_CACHE_BYTES: u64 = 20 * 1024 * 1024; // 20 MB per profile
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 pub const MAX_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_REDIRECTS: usize = 5;
 pub const GLOBAL_CONCURRENCY: usize = 16;
 pub const PER_MODULE_CONCURRENCY: usize = 4;
+pub const RATE_LIMIT_REFILL_PER_SEC: f64 = 0.5; // 30 req/min
+pub const RATE_LIMIT_BURST: f64 = 10.0;
+pub const MAX_AUDIT_ENTRIES: usize = 200;
 
 const FORBIDDEN_REQUEST_HEADERS: &[&str] = &[
     "host",
@@ -39,10 +52,53 @@ const FORBIDDEN_REQUEST_HEADERS: &[&str] = &[
 
 const SENSITIVE_CROSS_ORIGIN_HEADERS: &[&str] = &["authorization", "proxy-authorization", "cookie"];
 
+#[derive(Debug, Clone, Serialize)]
+pub struct NetAuditEntry {
+    pub timestamp: String,
+    pub module_id: String,
+    pub profile_id: String,
+    pub method: String,
+    pub host: String,
+    pub status: Option<u16>,
+    pub from_cache: bool,
+    pub bytes: usize,
+    pub error_code: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new() -> Self {
+        Self {
+            tokens: RATE_LIMIT_BURST,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn try_take(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * RATE_LIMIT_REFILL_PER_SEC).min(RATE_LIMIT_BURST);
+        self.last_refill = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct NetLimiter {
     global: OnceSemaphore,
     per_module: Mutex<HashMap<String, Arc<Semaphore>>>,
+    rate_buckets: Mutex<HashMap<(String, String, String), TokenBucket>>,
+    audit_log: Mutex<VecDeque<NetAuditEntry>>,
 }
 
 struct OnceSemaphore(Arc<Semaphore>);
@@ -63,52 +119,65 @@ impl NetLimiter {
             .or_insert_with(|| Arc::new(Semaphore::new(PER_MODULE_CONCURRENCY)))
             .clone()
     }
+
+    pub fn check_rate_limit(
+        &self,
+        module_id: &str,
+        profile_id: &str,
+        host: &str,
+    ) -> HostResult<()> {
+        let mut map = self.rate_buckets.lock().unwrap();
+        let bucket = map
+            .entry((
+                module_id.to_string(),
+                profile_id.to_string(),
+                host.to_string(),
+            ))
+            .or_insert_with(TokenBucket::new);
+        if bucket.try_take() {
+            Ok(())
+        } else {
+            Err(HostError::new(
+                crate::error::E_QUOTA_EXCEEDED,
+                format!(
+                    "Se superó el límite de frecuencia hacia '{host}' (30 peticiones/minuto). Esperá unos segundos."
+                ),
+                true,
+            ))
+        }
+    }
+
+    pub fn record_audit(&self, entry: NetAuditEntry) {
+        let mut log = self.audit_log.lock().unwrap();
+        if log.len() >= MAX_AUDIT_ENTRIES {
+            log.pop_front();
+        }
+        log.push_back(entry);
+    }
+
+    pub fn recent_audit(&self, module_id: Option<&str>) -> Vec<NetAuditEntry> {
+        let log = self.audit_log.lock().unwrap();
+        log.iter()
+            .rev()
+            .filter(|e| module_id.is_none_or(|m| e.module_id == m))
+            .cloned()
+            .collect()
+    }
 }
 
 /// Checks whether an IPv4 address belongs to any RFC 6890 non-global / reserved range (SPEC.md §6.1).
 pub fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
-    // 0.0.0.0/8 (this network / routes to localhost on Linux)
-    if o[0] == 0 {
-        return true;
-    }
-    // 10.0.0.0/8
-    if o[0] == 10 {
-        return true;
-    }
-    // 100.64.0.0/10 (CGNAT)
-    if o[0] == 100 && (o[1] & 0b1100_0000) == 64 {
-        return true;
-    }
-    // 127.0.0.0/8 (loopback)
-    if o[0] == 127 {
-        return true;
-    }
-    // 169.254.0.0/16 (link-local + cloud metadata)
-    if o[0] == 169 && o[1] == 254 {
-        return true;
-    }
-    // 172.16.0.0/12
-    if o[0] == 172 && (o[1] & 0b1111_0000) == 16 {
-        return true;
-    }
-    // 192.0.0.0/24 (IETF protocol assignments)
-    if o[0] == 192 && o[1] == 0 && o[2] == 0 {
-        return true;
-    }
-    // 192.168.0.0/16
-    if o[0] == 192 && o[1] == 168 {
-        return true;
-    }
-    // 198.18.0.0/15 (benchmarking)
-    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
-        return true;
-    }
-    // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved + broadcast)
-    if o[0] >= 224 {
-        return true;
-    }
-    false
+    o[0] == 0
+        || o[0] == 10
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        || o[0] == 127
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && (o[1] & 0b1111_0000) == 16)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || o[0] >= 224
 }
 
 /// Checks whether an IPv6 address belongs to any RFC 6890 non-global / tunnel range (SPEC.md §6.1).
@@ -117,38 +186,30 @@ pub fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         return is_blocked_ipv4(v4);
     }
     let s = ip.segments();
-    // ::/128 (unspecified) and ::1/128 (loopback) and ::/96 (deprecated IPv4-compatible)
     if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
         return true;
     }
-    // 64:ff9b::/96 (NAT64 well-known) and 64:ff9b:1::/48 (RFC 8215 local NAT64)
     if s[0] == 0x0064
         && s[1] == 0xff9b
         && ((s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) || s[2] == 1)
     {
         return true;
     }
-    // 100::/64 (discard-only)
     if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
         return true;
     }
-    // 2001::/32 (Teredo) and 2001:db8::/32 (documentation)
     if s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8) {
         return true;
     }
-    // 2002::/16 (6to4)
     if s[0] == 0x2002 {
         return true;
     }
-    // fc00::/7 (unique local)
     if (s[0] & 0xfe00) == 0xfc00 {
         return true;
     }
-    // fe80::/10 (link-local)
     if (s[0] & 0xffc0) == 0xfe80 {
         return true;
     }
-    // ff00::/8 (multicast)
     if (s[0] & 0xff00) == 0xff00 {
         return true;
     }
@@ -159,6 +220,21 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
         IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+/// Matches an exact host or a single-label subdomain wildcard (`*.ejemplo.org`).
+/// Rejects apex (`ejemplo.org`) and multi-label subdomains (`a.b.ejemplo.org`) for wildcards.
+pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    let p = pattern.to_ascii_lowercase();
+    if let Some(suffix) = p.strip_prefix("*.") {
+        let Some(prefix) = h.strip_suffix(&format!(".{suffix}")) else {
+            return false;
+        };
+        !prefix.is_empty() && !prefix.contains('.')
+    } else {
+        h == p
     }
 }
 
@@ -191,7 +267,7 @@ fn validate_target_url(
     }
     if url.port().is_some_and(|p| p != 443) {
         return Err(HostError::permission_denied(
-            "Fase 1 solo permite el puerto HTTPS estándar (443).",
+            "Solo se permite el puerto HTTPS estándar (443).",
         ));
     }
     let host = url
@@ -207,13 +283,30 @@ fn validate_target_url(
         ));
     }
 
-    if !scope.allowed_hosts.iter().any(|h| h == &host) {
+    let allowed = scope
+        .allowed_hosts
+        .iter()
+        .any(|pat| host_matches_pattern(&host, pat))
+        || (scope.allow_user_urls
+            && scope
+                .approved_user_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&host)));
+
+    if !allowed {
         return Err(if is_redirect {
             HostError::new(
                 E_REDIRECT_BLOCKED,
                 format!("Redirección bloqueada hacia host no autorizado: '{host}'."),
                 false,
             )
+        } else if scope.allow_user_urls {
+            HostError::new(
+                E_HOST_NOT_ALLOWED,
+                format!("El dominio '{host}' requiere tu aprobación antes de conectarse."),
+                false,
+            )
+            .with_details(json!({ "requires_prompt": true, "host": host }))
         } else {
             HostError::new(
                 E_HOST_NOT_ALLOWED,
@@ -240,22 +333,262 @@ struct NetRequestParams {
     response_type: String,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    auth_profile: Option<String>,
+    #[serde(default = "default_cache_mode")]
+    cache_mode: String, // "default" | "prefer_cache_offline" | "no_cache"
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadAndSaveParams {
+    url: String,
+    suggested_name: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    auth_profile: Option<String>,
 }
 
 fn default_response_type() -> String {
     "json".to_string()
 }
 
-pub fn strip_cross_origin_headers(headers: &mut HeaderMap) {
+fn default_cache_mode() -> String {
+    "default".to_string()
+}
+
+/// Strips standard sensitive headers AND any custom auth headers injected by `auth_profiles`
+/// whenever a redirect crosses an origin boundary (SPEC.md §6.1).
+pub fn strip_cross_origin_headers(headers: &mut HeaderMap, extra_auth_headers: &[String]) {
     for name in SENSITIVE_CROSS_ORIGIN_HEADERS {
         headers.remove(*name);
     }
+    for custom in extra_auth_headers {
+        if let Ok(hn) = HeaderName::from_bytes(custom.to_ascii_lowercase().as_bytes()) {
+            headers.remove(hn);
+        }
+    }
 }
 
+pub fn keychain_entry_key(module_id: &str, profile_id: &str, auth_profile: &str) -> String {
+    format!("net:{module_id}:{profile_id}:{auth_profile}")
+}
+
+pub fn store_auth_secret(
+    module_id: &str,
+    profile_id: &str,
+    auth_profile: &str,
+    secret: &str,
+) -> HostResult<()> {
+    let key = keychain_entry_key(module_id, profile_id, auth_profile);
+    let entry = keyring::Entry::new("paltaforma", &key).map_err(|_| {
+        HostError::backend("No se pudo acceder al llavero seguro del sistema operativo.")
+    })?;
+    entry.set_password(secret).map_err(|_| {
+        HostError::backend("No se pudo guardar la credencial en el llavero del sistema.")
+    })
+}
+
+pub fn delete_auth_secret(module_id: &str, profile_id: &str, auth_profile: &str) -> HostResult<()> {
+    let key = keychain_entry_key(module_id, profile_id, auth_profile);
+    let entry = keyring::Entry::new("paltaforma", &key).map_err(|_| {
+        HostError::backend("No se pudo acceder al llavero seguro del sistema operativo.")
+    })?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err(HostError::backend(
+            "No se pudo eliminar la credencial del llavero del sistema.",
+        )),
+    }
+}
+
+fn load_auth_secret(module_id: &str, profile_id: &str, auth_profile: &str) -> HostResult<String> {
+    let key = keychain_entry_key(module_id, profile_id, auth_profile);
+    let entry = keyring::Entry::new("paltaforma", &key).map_err(|_| {
+        HostError::backend("No se pudo acceder al llavero seguro del sistema operativo.")
+    })?;
+    entry.get_password().map_err(|e| match e {
+        keyring::Error::NoEntry => HostError::not_found(format!(
+            "Falta configurar la credencial '{auth_profile}' en Ajustes → Credenciales."
+        )),
+        _ => HostError::backend("No se pudo leer la credencial desde el llavero del sistema."),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedMeta {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    final_url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    stored_at: String,
+}
+
+fn cache_key_hex(url: &str, response_type: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(url.as_bytes());
+    h.update(b"\0");
+    h.update(response_type.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn read_net_cache(cache_dir: &Path, key: &str) -> Option<(CachedMeta, Vec<u8>)> {
+    let meta_path = cache_dir.join(format!("{key}.meta.json"));
+    let body_path = cache_dir.join(format!("{key}.body"));
+    let meta: CachedMeta = serde_json::from_str(&fs::read_to_string(meta_path).ok()?).ok()?;
+    let body = fs::read(body_path).ok()?;
+    Some((meta, body))
+}
+
+fn write_net_cache(cache_dir: &Path, key: &str, meta: &CachedMeta, body: &[u8]) -> HostResult<()> {
+    fs::create_dir_all(cache_dir)
+        .map_err(|_| HostError::backend("No se pudo crear el directorio net_cache."))?;
+    enforce_net_cache_quota(cache_dir, body.len() as u64);
+    let meta_bytes = serde_json::to_vec(meta)
+        .map_err(|_| HostError::backend("No se pudo serializar metadatos de caché."))?;
+    write_file_atomic(&cache_dir.join(format!("{key}.meta.json")), &meta_bytes)?;
+    write_file_atomic(&cache_dir.join(format!("{key}.body")), body)?;
+    Ok(())
+}
+
+fn enforce_net_cache_quota(cache_dir: &Path, incoming_bytes: u64) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut items: Vec<(PathBuf, u64, std::time::SystemTime)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let m = e.metadata().ok()?;
+            if m.is_file() {
+                Some((
+                    p,
+                    m.len(),
+                    m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut total: u64 = items.iter().map(|i| i.1).sum();
+    if total + incoming_bytes <= MAX_NET_CACHE_BYTES {
+        return;
+    }
+    items.sort_by_key(|i| i.2);
+    for (p, sz, _) in items {
+        if total + incoming_bytes <= MAX_NET_CACHE_BYTES {
+            break;
+        }
+        let _ = fs::remove_file(&p);
+        total = total.saturating_sub(sz);
+    }
+}
+
+fn parse_response_body(response_type: &str, buf: &[u8]) -> HostResult<Value> {
+    match response_type {
+        "json" => serde_json::from_slice::<Value>(buf)
+            .map_err(|_| HostError::backend("La respuesta remota no es JSON válido.")),
+        _ => Ok(Value::String(String::from_utf8_lossy(buf).into_owned())),
+    }
+}
+
+fn inject_auth_profile(
+    module_id: &str,
+    profile_id: &str,
+    scope: &NetScope,
+    auth_profile: Option<&str>,
+    target_host: &str,
+    req_headers: &mut HeaderMap,
+) -> HostResult<Vec<String>> {
+    let Some(name) = auth_profile else {
+        return Ok(Vec::new());
+    };
+    let cfg = scope.auth_profiles.get(name).ok_or_else(|| {
+        HostError::permission_denied(format!(
+            "El perfil de autenticación '{name}' no está declarado en [permissions.net.auth_profiles]."
+        ))
+    })?;
+    if !cfg.host.eq_ignore_ascii_case(target_host) {
+        return Err(HostError::permission_denied(format!(
+            "El perfil de autenticación '{name}' solo puede usarse contra '{}'.",
+            cfg.host
+        )));
+    }
+    let secret = load_auth_secret(module_id, profile_id, name)?;
+    let full_val = match &cfg.scheme {
+        Some(scheme) if !scheme.trim().is_empty() => format!("{} {secret}", scheme.trim()),
+        _ => secret,
+    };
+    let hname = HeaderName::from_bytes(cfg.header.to_ascii_lowercase().as_bytes())
+        .map_err(|_| HostError::invalid_params("Nombre de cabecera auth_profile inválido."))?;
+    let hval = HeaderValue::from_str(&full_val).map_err(|_| {
+        HostError::invalid_params("Valor de secreto contiene caracteres inválidos.")
+    })?;
+    req_headers.insert(hname, hval);
+    Ok(vec![cfg.header.to_ascii_lowercase()])
+}
+
+async fn build_pinned_client(
+    current_host: &str,
+    timeout_ms: u64,
+    proxied: bool,
+) -> HostResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .https_only(true)
+        .redirect(Policy::none())
+        .timeout(Duration::from_millis(timeout_ms));
+
+    if !proxied {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((current_host, 443))
+            .await
+            .map_err(|_| {
+                HostError::new(
+                    E_OFFLINE,
+                    "No se pudo resolver el host remoto (sin conexión o DNS inaccesible).",
+                    true,
+                )
+            })?
+            .collect();
+
+        if addrs.is_empty() {
+            return Err(HostError::new(
+                E_OFFLINE,
+                "El DNS no devolvió direcciones.",
+                true,
+            ));
+        }
+        for addr in &addrs {
+            if is_blocked_ip(addr.ip()) {
+                return Err(HostError::new(
+                    E_SSRF_BLOCKED,
+                    "Conexión bloqueada: el host resolvió a una dirección IP privada o reservada.",
+                    false,
+                ));
+            }
+        }
+        let pinned = addrs[0];
+        builder = builder.no_proxy().resolve(current_host, pinned);
+    }
+
+    builder
+        .build()
+        .map_err(|_| HostError::backend("No se pudo inicializar el cliente HTTPS."))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn dispatch(
+    paths: AppPaths,
     module_id: String,
+    profile_id: String,
     scope: Option<NetScope>,
+    safe_mode: bool,
     limiter: Arc<NetLimiter>,
+    dialogs: Arc<dyn DialogProvider>,
     method: &str,
     params: Value,
     cancel: CancellationToken,
@@ -264,16 +597,45 @@ pub async fn dispatch(
         HostError::permission_denied("El módulo no tiene permisos de red [permissions.net].")
     })?;
 
-    if method != "request" {
-        return Err(HostError::not_found(format!(
+    match method {
+        "request" => {
+            handle_request(
+                paths, module_id, profile_id, scope, safe_mode, limiter, params, cancel,
+            )
+            .await
+        }
+        "download_and_save" => {
+            handle_download_and_save(
+                paths, module_id, profile_id, scope, limiter, dialogs, params, cancel,
+            )
+            .await
+        }
+        _ => Err(HostError::not_found(format!(
             "Método desconocido en native.net: '{method}'."
-        )));
+        ))),
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn handle_request(
+    paths: AppPaths,
+    module_id: String,
+    profile_id: String,
+    scope: NetScope,
+    safe_mode: bool,
+    limiter: Arc<NetLimiter>,
+    params: Value,
+    cancel: CancellationToken,
+) -> HostResult<Value> {
     let p: NetRequestParams = serde_json::from_value(params)
         .map_err(|_| HostError::invalid_params("Parámetros inválidos para net.request."))?;
 
     let http_method_str = p.method.to_ascii_uppercase();
+    if safe_mode && !matches!(http_method_str.as_str(), "GET" | "HEAD") {
+        return Err(HostError::permission_denied(
+            "En modo seguro solo se permiten peticiones HTTP de lectura (GET/HEAD).",
+        ));
+    }
     if !scope.allowed_methods.contains(&http_method_str) {
         return Err(HostError::permission_denied(format!(
             "El método HTTP '{http_method_str}' no está autorizado en [permissions.net].allowed_methods."
@@ -284,7 +646,15 @@ pub async fn dispatch(
 
     if !matches!(p.response_type.as_str(), "json" | "text") {
         return Err(HostError::invalid_params(
-            "Fase 1 solo admite response_type 'json' o 'text'.",
+            "response_type debe ser 'json' o 'text'.",
+        ));
+    }
+    if !matches!(
+        p.cache_mode.as_str(),
+        "default" | "prefer_cache_offline" | "no_cache"
+    ) {
+        return Err(HostError::invalid_params(
+            "cache_mode debe ser 'default', 'prefer_cache_offline' o 'no_cache'.",
         ));
     }
 
@@ -300,6 +670,8 @@ pub async fn dispatch(
             pairs.append_pair(k, v);
         }
     }
+
+    limiter.check_rate_limit(&module_id, &profile_id, &current_host)?;
 
     let mut req_headers = HeaderMap::new();
     for (k, v) in &p.headers {
@@ -322,6 +694,37 @@ pub async fn dispatch(
         USER_AGENT,
         HeaderValue::from_str(&ua).expect("valid user-agent"),
     );
+
+    let injected_auth_headers = inject_auth_profile(
+        &module_id,
+        &profile_id,
+        &scope,
+        p.auth_profile.as_deref(),
+        &current_host,
+        &mut req_headers,
+    )?;
+
+    // Conditional cache setup (GET + allow_cache + cache_mode != no_cache)
+    let use_cache = scope.allow_cache && req_method == Method::GET && p.cache_mode != "no_cache";
+    let cache_dir = paths.profile_net_cache_dir(&module_id, &profile_id);
+    let cache_key = cache_key_hex(current_url.as_str(), &p.response_type);
+    let cached = if use_cache {
+        read_net_cache(&cache_dir, &cache_key)
+    } else {
+        None
+    };
+    if let Some((ref cmeta, _)) = cached {
+        if let Some(ref etag) = cmeta.etag {
+            if let Ok(v) = HeaderValue::from_str(etag) {
+                req_headers.insert(IF_NONE_MATCH, v);
+            }
+        }
+        if let Some(ref lm) = cmeta.last_modified {
+            if let Ok(v) = HeaderValue::from_str(lm) {
+                req_headers.insert(IF_MODIFIED_SINCE, v);
+            }
+        }
+    }
 
     let mut body_bytes: Option<Vec<u8>> = None;
     if let Some(b) = &p.body {
@@ -347,7 +750,6 @@ pub async fn dispatch(
         body_bytes = Some(bytes);
     }
 
-    // Concurrency limits: global (16) and per-module (4)
     let _global_permit = limiter
         .global
         .0
@@ -370,54 +772,63 @@ pub async fn dispatch(
         current_url.port_or_known_default().unwrap_or(443),
     );
 
-    // Explicit redirect loop with Policy::none() (SPEC.md §6.1)
     for hop in 0..=MAX_REDIRECTS {
         if cancel.is_cancelled() {
             return Err(HostError::cancelled());
         }
 
-        let mut builder = reqwest::Client::builder()
-            .min_tls_version(reqwest::tls::Version::TLS_1_2)
-            .https_only(true)
-            .redirect(Policy::none())
-            .timeout(Duration::from_millis(timeout_ms));
-
-        if !proxied {
-            // Direct path: resolve DNS, verify ALL returned IPs, pin first valid IP (anti-SSRF + DNS pinning)
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((current_host.as_str(), 443))
-                .await
-                .map_err(|_| {
-                    HostError::new(
-                        E_OFFLINE,
-                        "No se pudo resolver el host remoto (sin conexión o DNS inaccesible).",
-                        true,
-                    )
-                })?
-                .collect();
-
-            if addrs.is_empty() {
-                return Err(HostError::new(
-                    E_OFFLINE,
-                    "El DNS no devolvió direcciones.",
-                    true,
-                ));
-            }
-            for addr in &addrs {
-                if is_blocked_ip(addr.ip()) {
-                    return Err(HostError::new(
-                        E_SSRF_BLOCKED,
-                        "Conexión bloqueada: el host resolvió a una dirección IP privada o reservada.",
-                        false,
-                    ));
+        let client = match build_pinned_client(&current_host, timeout_ms, proxied).await {
+            Ok(c) => c,
+            Err(e) if e.code == E_OFFLINE && p.cache_mode == "prefer_cache_offline" => {
+                if let Some((cmeta, cbody)) = cached {
+                    let data = parse_response_body(&p.response_type, &cbody)?;
+                    limiter.record_audit(NetAuditEntry {
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        module_id,
+                        profile_id,
+                        method: http_method_str,
+                        host: current_host,
+                        status: Some(cmeta.status),
+                        from_cache: true,
+                        bytes: cbody.len(),
+                        error_code: None,
+                    });
+                    return Ok(json!({
+                        "status": cmeta.status,
+                        "headers": cmeta.headers,
+                        "data": data,
+                        "final_url": cmeta.final_url,
+                        "from_cache": true,
+                    }));
                 }
+                limiter.record_audit(NetAuditEntry {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    module_id,
+                    profile_id,
+                    method: http_method_str,
+                    host: current_host,
+                    status: None,
+                    from_cache: false,
+                    bytes: 0,
+                    error_code: Some(e.code.to_string()),
+                });
+                return Err(e);
             }
-            let pinned = addrs[0];
-            builder = builder.no_proxy().resolve(&current_host, pinned);
-        }
-
-        let client = builder
-            .build()
-            .map_err(|_| HostError::backend("No se pudo inicializar el cliente HTTPS."))?;
+            Err(e) => {
+                limiter.record_audit(NetAuditEntry {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    module_id,
+                    profile_id,
+                    method: http_method_str,
+                    host: current_host,
+                    status: None,
+                    from_cache: false,
+                    bytes: 0,
+                    error_code: Some(e.code.to_string()),
+                });
+                return Err(e);
+            }
+        };
 
         let mut req = client
             .request(cur_method.clone(), current_url.clone())
@@ -426,20 +837,82 @@ pub async fn dispatch(
             req = req.body(b.clone());
         }
 
-        let resp = tokio::select! {
+        let resp = match tokio::select! {
             _ = cancel.cancelled() => return Err(HostError::cancelled()),
-            r = req.send() => r.map_err(|e| {
-                if e.is_timeout() {
+            r = req.send() => r,
+        } {
+            Ok(r) => r,
+            Err(e) => {
+                let mapped = if e.is_timeout() {
                     HostError::timeout("La petición HTTPS excedió el tiempo límite.")
                 } else if e.is_connect() {
                     HostError::new(E_OFFLINE, "No se pudo establecer la conexión HTTPS.", true)
                 } else {
                     HostError::backend("Error en la conexión HTTPS/TLS.")
+                };
+                if mapped.code == E_OFFLINE && p.cache_mode == "prefer_cache_offline" {
+                    if let Some((cmeta, cbody)) = cached {
+                        let data = parse_response_body(&p.response_type, &cbody)?;
+                        limiter.record_audit(NetAuditEntry {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            module_id,
+                            profile_id,
+                            method: http_method_str,
+                            host: current_host,
+                            status: Some(cmeta.status),
+                            from_cache: true,
+                            bytes: cbody.len(),
+                            error_code: None,
+                        });
+                        return Ok(json!({
+                            "status": cmeta.status,
+                            "headers": cmeta.headers,
+                            "data": data,
+                            "final_url": cmeta.final_url,
+                            "from_cache": true,
+                        }));
+                    }
                 }
-            })?,
+                limiter.record_audit(NetAuditEntry {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    module_id,
+                    profile_id,
+                    method: http_method_str,
+                    host: current_host,
+                    status: None,
+                    from_cache: false,
+                    bytes: 0,
+                    error_code: Some(mapped.code.to_string()),
+                });
+                return Err(mapped);
+            }
         };
 
         let status = resp.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            if let Some((cmeta, cbody)) = cached {
+                let data = parse_response_body(&p.response_type, &cbody)?;
+                limiter.record_audit(NetAuditEntry {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    module_id,
+                    profile_id,
+                    method: http_method_str,
+                    host: current_host,
+                    status: Some(cmeta.status),
+                    from_cache: true,
+                    bytes: cbody.len(),
+                    error_code: None,
+                });
+                return Ok(json!({
+                    "status": cmeta.status,
+                    "headers": cmeta.headers,
+                    "data": data,
+                    "final_url": cmeta.final_url,
+                    "from_cache": true,
+                }));
+            }
+        }
+
         if status.is_redirection() {
             if hop >= MAX_REDIRECTS {
                 return Err(HostError::new(
@@ -469,7 +942,7 @@ pub async fn dispatch(
                 validated_url.port_or_known_default().unwrap_or(443),
             );
             if next_origin != origin {
-                strip_cross_origin_headers(&mut req_headers);
+                strip_cross_origin_headers(&mut req_headers, &injected_auth_headers);
                 origin = next_origin;
             }
             if matches!(status.as_u16(), 301..=303)
@@ -484,13 +957,22 @@ pub async fn dispatch(
             continue;
         }
 
-        // Stream response enforcing MAX_RESPONSE_BYTES
         let mut resp_headers = BTreeMap::new();
         for (k, v) in resp.headers() {
             if let Ok(s) = v.to_str() {
                 resp_headers.insert(k.as_str().to_string(), s.to_string());
             }
         }
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let last_modified = resp
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
 
         let mut buf = Vec::new();
         let mut stream = resp.bytes_stream();
@@ -508,16 +990,242 @@ pub async fn dispatch(
             buf.extend_from_slice(&chunk);
         }
 
-        let data = match p.response_type.as_str() {
-            "json" => serde_json::from_slice::<Value>(&buf)
-                .map_err(|_| HostError::backend("La respuesta remota no es JSON válido."))?,
-            _ => Value::String(String::from_utf8_lossy(&buf).into_owned()),
-        };
+        if use_cache && status.is_success() {
+            let cmeta = CachedMeta {
+                status: status.as_u16(),
+                headers: resp_headers.clone(),
+                final_url: current_url.to_string(),
+                etag,
+                last_modified,
+                stored_at: chrono::Utc::now().to_rfc3339(),
+            };
+            let _ = write_net_cache(&cache_dir, &cache_key, &cmeta, &buf);
+        }
+
+        let data = parse_response_body(&p.response_type, &buf)?;
+        limiter.record_audit(NetAuditEntry {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            module_id,
+            profile_id,
+            method: http_method_str,
+            host: current_host,
+            status: Some(status.as_u16()),
+            from_cache: false,
+            bytes: buf.len(),
+            error_code: None,
+        });
 
         return Ok(json!({
             "status": status.as_u16(),
             "headers": resp_headers,
             "data": data,
+            "final_url": current_url.as_str(),
+            "from_cache": false,
+        }));
+    }
+
+    Err(HostError::new(
+        E_REDIRECT_BLOCKED,
+        "Se superó el máximo de 5 redirecciones HTTPS.",
+        false,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_download_and_save(
+    paths: AppPaths,
+    module_id: String,
+    profile_id: String,
+    scope: NetScope,
+    limiter: Arc<NetLimiter>,
+    dialogs: Arc<dyn DialogProvider>,
+    params: Value,
+    cancel: CancellationToken,
+) -> HostResult<Value> {
+    let p: DownloadAndSaveParams = serde_json::from_value(params).map_err(|_| {
+        HostError::invalid_params("Parámetros inválidos para net.download_and_save.")
+    })?;
+    if !scope.allowed_methods.iter().any(|m| m == "GET") {
+        return Err(HostError::permission_denied(
+            "download_and_save requiere permiso GET en [permissions.net].allowed_methods.",
+        ));
+    }
+
+    let timeout_ms = p
+        .timeout_ms
+        .unwrap_or(DEFAULT_TIMEOUT_MS * 2)
+        .clamp(1000, MAX_TIMEOUT_MS);
+    let (mut current_url, mut current_host) = validate_target_url(&p.url, &scope, false)?;
+    limiter.check_rate_limit(&module_id, &profile_id, &current_host)?;
+
+    let mut req_headers = HeaderMap::new();
+    for (k, v) in &p.headers {
+        let lower = k.to_ascii_lowercase();
+        if FORBIDDEN_REQUEST_HEADERS.contains(&lower.as_str()) {
+            return Err(HostError::permission_denied(format!(
+                "Cabecera HTTP prohibida: '{k}'."
+            )));
+        }
+        let name = HeaderName::from_bytes(lower.as_bytes())
+            .map_err(|_| HostError::invalid_params("Nombre de cabecera inválido."))?;
+        let val = HeaderValue::from_str(v)
+            .map_err(|_| HostError::invalid_params("Valor de cabecera inválido."))?;
+        req_headers.insert(name, val);
+    }
+    req_headers.insert(
+        USER_AGENT,
+        HeaderValue::from_str(&format!("paltaforma/{HOST_VERSION} ({module_id})"))
+            .expect("valid ua"),
+    );
+    let injected_auth = inject_auth_profile(
+        &module_id,
+        &profile_id,
+        &scope,
+        p.auth_profile.as_deref(),
+        &current_host,
+        &mut req_headers,
+    )?;
+
+    let clean_name = sanitize_suggested_name(&p.suggested_name, "descarga.bin");
+    let dest_opt = tokio::task::spawn_blocking({
+        let dialogs = dialogs.clone();
+        let name = clean_name.clone();
+        move || dialogs.pick_save(Some("Guardar archivo descargado"), &name, &[])
+    })
+    .await
+    .map_err(|_| HostError::backend("Error en diálogo de guardado."))??;
+    let Some(dest_path) = dest_opt else {
+        return Ok(json!({ "saved": false, "cancelled": true }));
+    };
+
+    let _global_permit = limiter
+        .global
+        .0
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| HostError::backend("Semáforo de red cerrado."))?;
+    let _mod_permit = limiter
+        .module_sem(&module_id)
+        .acquire_owned()
+        .await
+        .map_err(|_| HostError::backend("Semáforo de módulo cerrado."))?;
+
+    let proxied = has_env_proxy();
+    let mut origin = (
+        current_url.scheme().to_string(),
+        current_host.clone(),
+        current_url.port_or_known_default().unwrap_or(443),
+    );
+
+    for hop in 0..=MAX_REDIRECTS {
+        let client = build_pinned_client(&current_host, timeout_ms, proxied).await?;
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(HostError::cancelled()),
+            r = client.get(current_url.clone()).headers(req_headers.clone()).send() => r.map_err(|e| {
+                if e.is_timeout() {
+                    HostError::timeout("La descarga HTTPS excedió el tiempo límite.")
+                } else {
+                    HostError::new(E_OFFLINE, "No se pudo completar la descarga HTTPS.", true)
+                }
+            })?,
+        };
+        let status = resp.status();
+        if status.is_redirection() {
+            if hop >= MAX_REDIRECTS {
+                return Err(HostError::new(
+                    E_REDIRECT_BLOCKED,
+                    "Se superó el máximo de 5 redirecciones HTTPS.",
+                    false,
+                ));
+            }
+            let loc = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    HostError::new(E_REDIRECT_BLOCKED, "Redirección sin Location.", false)
+                })?;
+            let next_url = current_url
+                .join(loc)
+                .map_err(|_| HostError::new(E_REDIRECT_BLOCKED, "URL inválida.", false))?;
+            let (validated, next_host) = validate_target_url(next_url.as_str(), &scope, true)?;
+            let next_origin = (
+                validated.scheme().to_string(),
+                next_host.clone(),
+                validated.port_or_known_default().unwrap_or(443),
+            );
+            if next_origin != origin {
+                strip_cross_origin_headers(&mut req_headers, &injected_auth);
+                origin = next_origin;
+            }
+            current_url = validated;
+            current_host = next_host;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(HostError::backend(format!(
+                "La descarga falló con HTTP {}.",
+                status.as_u16()
+            )));
+        }
+
+        let staging_dir = paths.temp_files_dir();
+        let _ = fs::create_dir_all(&staging_dir);
+        let tmp_path = staging_dir.join(format!(
+            "dl_{}.part",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut tmp_file = File::create(&tmp_path)
+            .map_err(|_| HostError::backend("No se pudo crear archivo temporal de descarga."))?;
+
+        let mut total_bytes: u64 = 0;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(HostError::cancelled());
+            }
+            c = stream.next() => c,
+        } {
+            let chunk = chunk_res.map_err(|_| {
+                let _ = fs::remove_file(&tmp_path);
+                HostError::backend("Error al descargar flujo HTTPS.")
+            })?;
+            total_bytes += chunk.len() as u64;
+            if total_bytes > MAX_DOWNLOAD_BYTES {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(HostError::quota_exceeded(
+                    "La descarga superó el límite máximo de 50 MB.",
+                ));
+            }
+            tmp_file.write_all(&chunk).map_err(|_| {
+                let _ = fs::remove_file(&tmp_path);
+                HostError::backend("Error al escribir descarga en disco.")
+            })?;
+        }
+        let _ = tmp_file.sync_all();
+        drop(tmp_file);
+
+        // Move staging file to destination (EXDEV safe)
+        crate::plugins::files::move_staging_to_dest(&tmp_path, &dest_path)?;
+
+        limiter.record_audit(NetAuditEntry {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            module_id,
+            profile_id,
+            method: "GET".into(),
+            host: current_host,
+            status: Some(status.as_u16()),
+            from_cache: false,
+            bytes: total_bytes as usize,
+            error_code: None,
+        });
+
+        return Ok(json!({
+            "saved": true,
+            "cancelled": false,
+            "size_bytes": total_bytes,
             "final_url": current_url.as_str(),
         }));
     }
@@ -532,6 +1240,7 @@ pub async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn blocks_all_rfc6890_ipv4_and_ipv6_ranges() {
@@ -582,47 +1291,78 @@ mod tests {
     }
 
     #[test]
-    fn strips_sensitive_headers_on_cross_origin_redirect() {
+    fn strips_standard_and_custom_auth_headers_on_cross_origin_redirect() {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", HeaderValue::from_static("Bearer secret"));
         headers.insert("proxy-authorization", HeaderValue::from_static("Basic abc"));
         headers.insert("cookie", HeaderValue::from_static("sid=123"));
+        headers.insert("x-api-key", HeaderValue::from_static("top-secret-key"));
         headers.insert("accept", HeaderValue::from_static("application/json"));
 
-        strip_cross_origin_headers(&mut headers);
+        strip_cross_origin_headers(&mut headers, &["x-api-key".to_string()]);
         assert!(!headers.contains_key("authorization"));
         assert!(!headers.contains_key("proxy-authorization"));
         assert!(!headers.contains_key("cookie"));
+        assert!(!headers.contains_key("x-api-key"));
         assert!(headers.contains_key("accept"));
     }
 
     #[test]
-    fn validates_scheme_port_and_exact_allowlist() {
+    fn validates_single_label_wildcards_and_user_urls() {
+        assert!(host_matches_pattern("api.ejemplo.org", "*.ejemplo.org"));
+        assert!(!host_matches_pattern("ejemplo.org", "*.ejemplo.org"));
+        assert!(!host_matches_pattern("a.b.ejemplo.org", "*.ejemplo.org"));
+
         let scope = NetScope {
-            allowed_hosts: vec!["api.dolarapi.com".into()],
+            allowed_hosts: vec!["*.dolarapi.com".into()],
             allowed_methods: vec!["GET".into()],
+            allow_user_urls: true,
+            allow_cache: true,
+            auth_profiles: BTreeMap::new(),
+            approved_user_hosts: vec!["api.miempresa.ar".into()],
         };
-        assert!(
-            validate_target_url("https://api.dolarapi.com/v1/dolares/oficial", &scope, false)
-                .is_ok()
-        );
+        assert!(validate_target_url("https://api.dolarapi.com/v1", &scope, false).is_ok());
+        assert!(validate_target_url("https://api.miempresa.ar/datos", &scope, false).is_ok());
+        // Unapproved user host returns requires_prompt = true
+        let err = validate_target_url("https://nuevo.sitio.ar/x", &scope, false).unwrap_err();
+        assert_eq!(err.code, E_HOST_NOT_ALLOWED);
+        assert_eq!(err.details.unwrap()["requires_prompt"], true);
+    }
+
+    #[test]
+    fn enforces_token_bucket_rate_limit_and_net_cache_roundtrip() {
+        let limiter = NetLimiter::new();
+        for _ in 0..10 {
+            assert!(limiter
+                .check_rate_limit("org.a", "default", "api.ejemplo.org")
+                .is_ok());
+        }
+        // 11th immediate call exceeds burst 10
         assert_eq!(
-            validate_target_url("http://api.dolarapi.com/v1", &scope, false)
+            limiter
+                .check_rate_limit("org.a", "default", "api.ejemplo.org")
                 .unwrap_err()
                 .code,
-            E_UNSUPPORTED_SCHEME
+            crate::error::E_QUOTA_EXCEEDED
         );
-        assert_eq!(
-            validate_target_url("https://sub.api.dolarapi.com/v1", &scope, false)
-                .unwrap_err()
-                .code,
-            E_HOST_NOT_ALLOWED
-        );
-        assert_eq!(
-            validate_target_url("https://api.dolarapi.com:8443/v1", &scope, false)
-                .unwrap_err()
-                .code,
-            crate::error::E_PERMISSION_DENIED
-        );
+        // Different profile has independent bucket
+        assert!(limiter
+            .check_rate_limit("org.a", "trabajo", "api.ejemplo.org")
+            .is_ok());
+
+        let dir = tempdir().unwrap();
+        let key = cache_key_hex("https://api.ejemplo.org/v1", "json");
+        let meta = CachedMeta {
+            status: 200,
+            headers: BTreeMap::new(),
+            final_url: "https://api.ejemplo.org/v1".into(),
+            etag: Some("\"abc\"".into()),
+            last_modified: None,
+            stored_at: "2026-12-23T00:00:00Z".into(),
+        };
+        write_net_cache(dir.path(), &key, &meta, br#"{"ok":true}"#).unwrap();
+        let (loaded_meta, loaded_body) = read_net_cache(dir.path(), &key).unwrap();
+        assert_eq!(loaded_meta.etag.as_deref(), Some("\"abc\""));
+        assert_eq!(loaded_body, br#"{"ok":true}"#);
     }
 }

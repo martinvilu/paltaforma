@@ -7,18 +7,23 @@ pub mod installer;
 pub mod manifest;
 pub mod plugins;
 pub mod protocol;
+pub mod registry;
 
-use crate::backup::{create_appbackup, restore_appbackup, BackupMetadata};
+use crate::backup::{create_appbackup_for_profile, restore_appbackup_for_profile, BackupMetadata};
 use crate::bootstrap::{check_bootstrap_status, run_bootstrap, BootstrapStatus, RuntimeLock};
 use crate::broker::{CapabilityBroker, LaunchInfo};
-use crate::config::{AppPaths, GlobalSettings, InstalledModuleRecord, PermissionsStore};
+use crate::config::{
+    create_profile, delete_profile, duplicate_profile, rename_profile, AppPaths, GlobalSettings,
+    InstalledModuleRecord, PermissionsStore, PrintProfile, ProfileRecord, DEFAULT_PROFILE_ID,
+};
 use crate::error::{CapabilityRequest, CapabilityResponse, HostError};
 use crate::installer::{
     confirm_install_local_zip, inspect_local_zip, uninstall_module, InstallInspection,
 };
 use crate::plugins::host::UiEventSink;
+use crate::plugins::net::{delete_auth_secret, store_auth_secret, NetAuditEntry};
 use crate::plugins::DialogProvider;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -130,6 +135,23 @@ async fn capability_call(
     request: CapabilityRequest,
 ) -> Result<CapabilityResponse, String> {
     Ok(state.broker.handle_call(request).await)
+}
+
+#[tauri::command]
+async fn capability_call_binary(
+    state: State<'_, HostState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<tauri::ipc::Response, HostError> {
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err(HostError::invalid_params(
+                "capability_call_binary requiere un cuerpo binario (ArrayBuffer/Uint8Array).",
+            ))
+        }
+    };
+    let out = state.broker.handle_binary_call(raw).await?;
+    Ok(tauri::ipc::Response::new(out))
 }
 
 #[tauri::command]
@@ -266,8 +288,17 @@ async fn confirm_install_zip(
 }
 
 #[tauri::command]
-fn launch_module(state: State<'_, HostState>, module_id: String) -> Result<LaunchInfo, HostError> {
-    state.broker.launch_instance(&module_id)
+fn launch_module(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    safe_mode: Option<bool>,
+) -> Result<LaunchInfo, HostError> {
+    state.broker.launch_instance(
+        &module_id,
+        profile_id.as_deref(),
+        safe_mode.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
@@ -318,13 +349,182 @@ fn revoke_module_permissions(
 }
 
 #[tauri::command]
+async fn create_app_profile(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: String,
+    label: String,
+) -> Result<ProfileRecord, HostError> {
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || create_profile(&paths, &module_id, &profile_id, &label))
+        .await
+        .map_err(|_| HostError::backend("Error al crear perfil."))?
+}
+
+#[tauri::command]
+async fn rename_app_profile(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: String,
+    new_label: String,
+) -> Result<ProfileRecord, HostError> {
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || rename_profile(&paths, &module_id, &profile_id, &new_label))
+        .await
+        .map_err(|_| HostError::backend("Error al renombrar perfil."))?
+}
+
+#[tauri::command]
+async fn duplicate_app_profile(
+    state: State<'_, HostState>,
+    module_id: String,
+    src_profile_id: String,
+    dst_profile_id: String,
+    dst_label: String,
+) -> Result<ProfileRecord, HostError> {
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        duplicate_profile(
+            &paths,
+            &module_id,
+            &src_profile_id,
+            &dst_profile_id,
+            &dst_label,
+        )
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al duplicar perfil."))?
+}
+
+#[tauri::command]
+async fn delete_app_profile(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: String,
+) -> Result<(), HostError> {
+    state.broker.unload_profile(&module_id, &profile_id);
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || delete_profile(&paths, &module_id, &profile_id))
+        .await
+        .map_err(|_| HostError::backend("Error al eliminar perfil."))?
+}
+
+#[tauri::command]
+fn get_print_profile(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> PrintProfile {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    PrintProfile::load_or_default(
+        &state
+            .broker
+            .paths
+            .profile_print_profile_path(&module_id, pid),
+    )
+}
+
+#[tauri::command]
+fn save_print_profile(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    profile: PrintProfile,
+) -> Result<(), HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    profile.save(
+        &state
+            .broker
+            .paths
+            .profile_print_profile_path(&module_id, pid),
+    )
+}
+
+#[tauri::command]
+async fn set_auth_profile_secret(
+    module_id: String,
+    profile_id: Option<String>,
+    auth_profile: String,
+    secret: String,
+) -> Result<(), HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    tokio::task::spawn_blocking(move || store_auth_secret(&module_id, &pid, &auth_profile, &secret))
+        .await
+        .map_err(|_| HostError::backend("Error al guardar secreto."))?
+}
+
+#[tauri::command]
+async fn delete_auth_profile_secret(
+    module_id: String,
+    profile_id: Option<String>,
+    auth_profile: String,
+) -> Result<(), HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    tokio::task::spawn_blocking(move || delete_auth_secret(&module_id, &pid, &auth_profile))
+        .await
+        .map_err(|_| HostError::backend("Error al eliminar secreto."))?
+}
+
+#[tauri::command]
+fn approve_net_host(
+    state: State<'_, HostState>,
+    module_id: String,
+    host: String,
+) -> Result<InstalledModuleRecord, HostError> {
+    let clean = host.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.contains('/') || clean.contains('*') {
+        return Err(HostError::invalid_params("Nombre de host inválido."));
+    }
+    let mut store = PermissionsStore::load(&state.broker.paths.permissions_path())?;
+    let rec = store.modules.get_mut(&module_id).ok_or_else(|| {
+        HostError::not_found(format!("La aplicación '{module_id}' no está instalada."))
+    })?;
+    let net =
+        rec.granted_scopes.net.as_mut().ok_or_else(|| {
+            HostError::permission_denied("La aplicación no tiene permisos de red.")
+        })?;
+    if !net.allow_user_urls {
+        return Err(HostError::permission_denied(
+            "La aplicación no tiene habilitado allow_user_urls.",
+        ));
+    }
+    if !net.approved_user_hosts.contains(&clean) {
+        net.approved_user_hosts.push(clean);
+    }
+    let updated = rec.clone();
+    store.save(&state.broker.paths.permissions_path())?;
+    Ok(updated)
+}
+
+#[tauri::command]
+fn get_network_audit(state: State<'_, HostState>, module_id: Option<String>) -> Vec<NetAuditEntry> {
+    state.broker.net_limiter.recent_audit(module_id.as_deref())
+}
+
+#[tauri::command]
+async fn handle_file_drop(
+    state: State<'_, HostState>,
+    instance_token: String,
+    file_paths: Vec<String>,
+) -> Result<Vec<Value>, HostError> {
+    let broker = state.broker.clone();
+    let paths: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
+    tokio::task::spawn_blocking(move || broker.handle_file_drop(&instance_token, paths))
+        .await
+        .map_err(|_| HostError::backend("Error al procesar archivos arrastrados."))?
+}
+
+#[tauri::command]
 async fn create_backup_dialog(
     app: AppHandle,
     state: State<'_, HostState>,
     module_id: String,
+    profile_id: Option<String>,
+    passphrase: Option<String>,
 ) -> Result<Option<BackupMetadata>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
     let stamp = chrono::Utc::now().format("%Y-%m-%d");
-    let suggested = format!("{module_id}-default-{stamp}.appbackup");
+    let suggested = format!("{module_id}-{pid}-{stamp}.appbackup");
     let (tx, rx) = oneshot::channel();
     app.dialog()
         .file()
@@ -343,9 +543,12 @@ async fn create_backup_dialog(
         .ok_or_else(|| HostError::invalid_params("Ruta de destino inválida."))?;
 
     let paths = state.broker.paths.clone();
-    let meta = tokio::task::spawn_blocking(move || create_appbackup(&paths, &module_id, &path))
-        .await
-        .map_err(|_| HostError::backend("Error al crear respaldo."))??;
+    let pass = passphrase.filter(|s| !s.is_empty());
+    let meta = tokio::task::spawn_blocking(move || {
+        create_appbackup_for_profile(&paths, &module_id, &pid, &path, pass.as_deref())
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al crear respaldo."))??;
     Ok(Some(meta))
 }
 
@@ -354,7 +557,10 @@ async fn restore_backup_dialog(
     app: AppHandle,
     state: State<'_, HostState>,
     module_id: String,
+    profile_id: Option<String>,
+    passphrase: Option<String>,
 ) -> Result<Option<BackupMetadata>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
     let (tx, rx) = oneshot::channel();
     app.dialog()
         .file()
@@ -372,9 +578,12 @@ async fn restore_backup_dialog(
         .ok_or_else(|| HostError::invalid_params("Ruta de respaldo inválida."))?;
 
     let paths = state.broker.paths.clone();
-    let meta = tokio::task::spawn_blocking(move || restore_appbackup(&paths, &module_id, &path))
-        .await
-        .map_err(|_| HostError::backend("Error al restaurar respaldo."))??;
+    let pass = passphrase.filter(|s| !s.is_empty());
+    let meta = tokio::task::spawn_blocking(move || {
+        restore_appbackup_for_profile(&paths, &module_id, &pid, &path, pass.as_deref())
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al restaurar respaldo."))??;
     Ok(Some(meta))
 }
 
@@ -430,6 +639,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             capability_call,
+            capability_call_binary,
             capability_cancel,
             read_runtime_asset,
             bootstrap_status,
@@ -442,6 +652,17 @@ pub fn run() {
             unload_module,
             uninstall_app,
             revoke_module_permissions,
+            create_app_profile,
+            rename_app_profile,
+            duplicate_app_profile,
+            delete_app_profile,
+            get_print_profile,
+            save_print_profile,
+            set_auth_profile_secret,
+            delete_auth_profile_secret,
+            approve_net_host,
+            get_network_audit,
+            handle_file_drop,
             create_backup_dialog,
             restore_backup_dialog,
             get_global_settings,

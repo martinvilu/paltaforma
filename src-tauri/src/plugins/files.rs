@@ -1,18 +1,22 @@
-use crate::config::FilesScope;
+use crate::config::{AppPaths, FilesScope};
 use crate::error::{HostError, HostResult, E_FILE_HANDLE_EXPIRED, E_FILE_TYPE_NOT_ALLOWED};
-use crate::plugins::DialogProvider;
+use crate::plugins::{sanitize_suggested_name, write_file_atomic, DialogProvider};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const HANDLE_TTL: Duration = Duration::from_secs(30 * 60);
 pub const MAX_READ_TEXT_BYTES: usize = 1_500_000; // 1.5 MB per call
+pub const MAX_READ_BYTES_CHUNK: usize = 2 * 1024 * 1024; // 2 MB per call
+pub const MAX_ASSET_BYTES: u64 = 2 * 1024 * 1024; // 2 MB per profile asset
 
 #[derive(Debug, Clone)]
 struct FileHandleEntry {
@@ -26,9 +30,21 @@ struct FileHandleEntry {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct WriteHandleEntry {
+    module_id: String,
+    profile_id: String,
+    dest_path: PathBuf,
+    temp_path: PathBuf,
+    max_bytes: u64,
+    current_len: u64,
+    expires_at: Instant,
+}
+
 #[derive(Default)]
 pub struct FileHandleStore {
     entries: Mutex<HashMap<String, FileHandleEntry>>,
+    write_entries: Mutex<HashMap<String, WriteHandleEntry>>,
 }
 
 impl FileHandleStore {
@@ -37,8 +53,21 @@ impl FileHandleStore {
     }
 
     pub fn revoke_instance(&self, module_id: &str, profile_id: &str) {
-        let mut map = self.entries.lock().unwrap();
-        map.retain(|_, v| !(v.module_id == module_id && v.profile_id == profile_id));
+        self.entries
+            .lock()
+            .unwrap()
+            .retain(|_, v| !(v.module_id == module_id && v.profile_id == profile_id));
+        let mut wmap = self.write_entries.lock().unwrap();
+        let to_remove: Vec<String> = wmap
+            .iter()
+            .filter(|(_, v)| v.module_id == module_id && v.profile_id == profile_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in to_remove {
+            if let Some(entry) = wmap.remove(&k) {
+                let _ = fs::remove_file(&entry.temp_path);
+            }
+        }
     }
 
     pub fn register_verified(
@@ -117,6 +146,24 @@ impl FileHandleStore {
         }))
     }
 
+    pub fn register_dropped_file(
+        &self,
+        module_id: &str,
+        profile_id: &str,
+        path: PathBuf,
+        scope: &FilesScope,
+    ) -> HostResult<Value> {
+        let max_bytes = (scope.max_file_size_mb as u64) * 1024 * 1024;
+        self.register_verified(
+            module_id,
+            profile_id,
+            path,
+            scope,
+            &scope.read_extensions,
+            max_bytes,
+        )
+    }
+
     fn get_and_renew(
         &self,
         module_id: &str,
@@ -160,6 +207,196 @@ impl FileHandleStore {
         }
         Ok(())
     }
+
+    fn register_write_handle(
+        &self,
+        paths: &AppPaths,
+        module_id: &str,
+        profile_id: &str,
+        dest_path: PathBuf,
+        max_bytes: u64,
+    ) -> HostResult<String> {
+        let mut rand_bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut rand_bytes);
+        let handle = format!("wh_{}", hex::encode(rand_bytes));
+
+        let staging_dir = paths.temp_files_dir();
+        fs::create_dir_all(&staging_dir)
+            .map_err(|_| HostError::backend("No se pudo crear el directorio temporal."))?;
+        let temp_path = staging_dir.join(format!("{handle}.part"));
+        File::create(&temp_path).map_err(|_| {
+            HostError::backend("No se pudo crear el archivo temporal de escritura.")
+        })?;
+
+        let entry = WriteHandleEntry {
+            module_id: module_id.to_string(),
+            profile_id: profile_id.to_string(),
+            dest_path,
+            temp_path,
+            max_bytes,
+            current_len: 0,
+            expires_at: Instant::now() + HANDLE_TTL,
+        };
+        self.write_entries
+            .lock()
+            .unwrap()
+            .insert(handle.clone(), entry);
+        Ok(handle)
+    }
+
+    pub fn write_to_handle(
+        &self,
+        module_id: &str,
+        profile_id: &str,
+        handle: &str,
+        offset: Option<u64>,
+        data: &[u8],
+    ) -> HostResult<u64> {
+        let mut map = self.write_entries.lock().unwrap();
+        let entry = map.get_mut(handle).ok_or_else(|| {
+            HostError::new(
+                E_FILE_HANDLE_EXPIRED,
+                "El write_handle no existe o ya fue confirmado.",
+                false,
+            )
+        })?;
+        if entry.module_id != module_id || entry.profile_id != profile_id {
+            return Err(HostError::permission_denied(
+                "El write_handle no pertenece a esta instancia.",
+            ));
+        }
+        if Instant::now() > entry.expires_at {
+            let expired = map.remove(handle).unwrap();
+            let _ = fs::remove_file(&expired.temp_path);
+            return Err(HostError::new(
+                E_FILE_HANDLE_EXPIRED,
+                "El write_handle venció por inactividad.",
+                true,
+            ));
+        }
+
+        let target_offset = offset.unwrap_or(entry.current_len);
+        let end_pos = target_offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| HostError::quota_exceeded("Desbordamiento de offset en escritura."))?;
+        // Prevents sparse-file quota bypass (SPEC.md §6.2)
+        let new_len = entry.current_len.max(end_pos);
+        if new_len > entry.max_bytes {
+            return Err(HostError::quota_exceeded(format!(
+                "La escritura supera el tamaño máximo permitido ({} MB).",
+                entry.max_bytes / (1024 * 1024)
+            )));
+        }
+
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(&entry.temp_path)
+            .map_err(|_| HostError::backend("No se pudo abrir el archivo temporal."))?;
+        f.seek(SeekFrom::Start(target_offset))
+            .map_err(|_| HostError::backend("Error al posicionar offset de escritura."))?;
+        f.write_all(data)
+            .map_err(|_| HostError::backend("Error al escribir bytes en el archivo temporal."))?;
+
+        entry.current_len = new_len;
+        entry.expires_at = Instant::now() + HANDLE_TTL;
+        Ok(new_len)
+    }
+
+    pub fn read_bytes_raw(
+        &self,
+        module_id: &str,
+        profile_id: &str,
+        handle: &str,
+        offset: u64,
+        length: usize,
+    ) -> HostResult<(Vec<u8>, u64, bool)> {
+        let entry = self.get_and_renew(module_id, profile_id, handle)?;
+        let cap = length.clamp(1, MAX_READ_BYTES_CHUNK);
+        if offset >= entry.size_bytes {
+            return Ok((Vec::new(), entry.size_bytes, true));
+        }
+        let mut f = open_nofollow(&entry.path)
+            .map_err(|_| HostError::backend("No se pudo abrir el archivo del handle."))?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|_| HostError::backend("Error al posicionar offset en el archivo."))?;
+        let mut buf = vec![0u8; cap];
+        let mut read_total = 0usize;
+        while read_total < cap {
+            let n = f
+                .read(&mut buf[read_total..])
+                .map_err(|_| HostError::backend("Error al leer bytes del archivo."))?;
+            if n == 0 {
+                break;
+            }
+            read_total += n;
+        }
+        buf.truncate(read_total);
+        let next_offset = offset + (read_total as u64);
+        let eof = next_offset >= entry.size_bytes;
+        Ok((buf, next_offset, eof))
+    }
+
+    fn commit_write_handle(
+        &self,
+        module_id: &str,
+        profile_id: &str,
+        handle: &str,
+    ) -> HostResult<u64> {
+        let entry = {
+            let mut map = self.write_entries.lock().unwrap();
+            let Some(e) = map.get(handle) else {
+                return Err(HostError::new(
+                    E_FILE_HANDLE_EXPIRED,
+                    "El write_handle no existe o ya fue confirmado.",
+                    false,
+                ));
+            };
+            if e.module_id != module_id || e.profile_id != profile_id {
+                return Err(HostError::permission_denied(
+                    "El write_handle no pertenece a esta instancia.",
+                ));
+            }
+            // Single-commit: remove handle before moving (SPEC.md §6.2)
+            map.remove(handle).unwrap()
+        };
+
+        if let Ok(f) = OpenOptions::new().write(true).open(&entry.temp_path) {
+            let _ = f.sync_all();
+        }
+        move_staging_to_dest(&entry.temp_path, &entry.dest_path)?;
+        Ok(entry.current_len)
+    }
+}
+
+/// Moves a staging file into `dest_path`, falling back to atomic copy-and-rename on cross-device (`EXDEV`).
+pub fn move_staging_to_dest(staging_path: &Path, dest_path: &Path) -> HostResult<()> {
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|_| HostError::backend("No se pudo crear el directorio destino."))?;
+    }
+    match fs::rename(staging_path, dest_path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Handle EXDEV (errno 18 on Unix / CrossesDevices) by atomic temp write in destination dir
+            let is_exdev = e.raw_os_error() == Some(18)
+                || e.kind() == std::io::ErrorKind::CrossesDevices
+                || e.kind() == std::io::ErrorKind::PermissionDenied;
+            if is_exdev {
+                let bytes = fs::read(staging_path).map_err(|_| {
+                    let _ = fs::remove_file(staging_path);
+                    HostError::backend("No se pudo leer el archivo temporal para moverlo.")
+                })?;
+                let res = write_file_atomic(dest_path, &bytes);
+                let _ = fs::remove_file(staging_path);
+                res
+            } else {
+                let _ = fs::remove_file(staging_path);
+                Err(HostError::backend(
+                    "No se pudo guardar el archivo destino de forma atómica.",
+                ))
+            }
+        }
+    }
 }
 
 fn open_nofollow(path: &Path) -> std::io::Result<File> {
@@ -168,9 +405,8 @@ fn open_nofollow(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x20000); // O_NOFOLLOW on Linux; verified below via symlink_metadata
+        opts.custom_flags(0x20000); // O_NOFOLLOW on Linux
     }
-    // Note: portable symlink_metadata check runs before opening
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -231,8 +467,23 @@ pub fn validate_file_signature(path: &Path, ext: &str) -> HostResult<()> {
                 ));
             }
         }
+        ".svg" => {
+            let text = std::str::from_utf8(slice).map_err(|_| {
+                HostError::new(
+                    E_FILE_TYPE_NOT_ALLOWED,
+                    "El archivo SVG no es UTF-8 válido.",
+                    false,
+                )
+            })?;
+            if !text.to_ascii_lowercase().contains("<svg") {
+                return Err(HostError::new(
+                    E_FILE_TYPE_NOT_ALLOWED,
+                    "El archivo no contiene un elemento raíz <svg>.",
+                    false,
+                ));
+            }
+        }
         ".csv" | ".txt" | ".md" | ".json" => {
-            // Reject binary NUL bytes in text formats (SPEC.md §6.2)
             if slice.contains(&0) {
                 return Err(HostError::new(
                     E_FILE_TYPE_NOT_ALLOWED,
@@ -240,7 +491,6 @@ pub fn validate_file_signature(path: &Path, ext: &str) -> HostResult<()> {
                     false,
                 ));
             }
-            // Validate UTF-8 up to last codepoint boundary in the sampled prefix
             let valid_len = utf8_valid_prefix_len(slice)?;
             if n > 0 && valid_len == 0 {
                 return Err(HostError::new(
@@ -255,14 +505,74 @@ pub fn validate_file_signature(path: &Path, ext: &str) -> HostResult<()> {
     Ok(())
 }
 
-/// Returns the largest prefix length <= `bytes.len()` that ends on a valid UTF-8 codepoint boundary.
-/// Errors if invalid UTF-8 bytes appear before the trailing incomplete sequence.
+/// Strict allowlist SVG sanitizer for `copy_to_profile_asset` (SPEC.md §5.1 / §6.2).
+/// Rejects active scripts, event handlers, `<foreignObject>`, DTD/XXE entities, and external references.
+pub fn sanitize_svg_allowlist(raw: &str) -> HostResult<String> {
+    let lower = raw.to_ascii_lowercase();
+    if !lower.contains("<svg") {
+        return Err(HostError::new(
+            E_FILE_TYPE_NOT_ALLOWED,
+            "SVG inválido: falta elemento <svg>.",
+            false,
+        ));
+    }
+    for forbidden in [
+        "<!doctype",
+        "<!entity",
+        "<script",
+        "</script",
+        "<foreignobject",
+        "<iframe",
+        "<object",
+        "<embed",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+    ] {
+        if lower.contains(forbidden) {
+            return Err(HostError::new(
+                E_FILE_TYPE_NOT_ALLOWED,
+                format!("SVG rechazado por contener contenido activo prohibido ('{forbidden}')."),
+                false,
+            ));
+        }
+    }
+    // Reject inline event handlers (`on*=`) and external URLs in href/xlink:href
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len().saturating_sub(3) {
+        if bytes[i].is_ascii_whitespace() && bytes[i + 1] == b'o' && bytes[i + 2] == b'n' {
+            // Check for `on<alpha>=`
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j > i + 3 && j < bytes.len() && bytes[j] == b'=' {
+                return Err(HostError::new(
+                    E_FILE_TYPE_NOT_ALLOWED,
+                    "SVG rechazado por contener manejadores de eventos inline (on*).",
+                    false,
+                ));
+            }
+        }
+    }
+    if lower.contains("http://") || lower.contains("https://") || lower.contains("file://") {
+        return Err(HostError::new(
+            E_FILE_TYPE_NOT_ALLOWED,
+            "SVG rechazado por contener referencias externas (http/https/file).",
+            false,
+        ));
+    }
+    Ok(raw.to_string())
+}
+
 pub fn utf8_valid_prefix_len(bytes: &[u8]) -> HostResult<usize> {
     match std::str::from_utf8(bytes) {
         Ok(_) => Ok(bytes.len()),
         Err(e) => {
             let valid = e.valid_up_to();
-            // If error_len() is None, the remaining 1..3 bytes are simply an incomplete UTF-8 char at the cut boundary
             if e.error_len().is_none() {
                 Ok(valid)
             } else {
@@ -285,8 +595,61 @@ fn guess_mime(ext: &str) -> &'static str {
         ".pdf" => "application/pdf",
         ".png" => "image/png",
         ".jpg" | ".jpeg" => "image/jpeg",
+        ".svg" => "image/svg+xml",
         _ => "application/octet-stream",
     }
+}
+
+fn validate_private_key(key: &str) -> HostResult<PathBuf> {
+    if key.is_empty() || key.len() > 128 || key.contains('\\') || key.starts_with('/') {
+        return Err(HostError::invalid_params(
+            "Clave de archivo privado inválida.",
+        ));
+    }
+    let mut out = PathBuf::new();
+    for c in Path::new(key).components() {
+        match c {
+            Component::Normal(s) => {
+                let st = s.to_string_lossy();
+                if !st
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                {
+                    return Err(HostError::invalid_params(
+                        "La clave de archivo privado solo admite [A-Za-z0-9._-/].",
+                    ));
+                }
+                out.push(s);
+            }
+            _ => {
+                return Err(HostError::permission_denied(
+                    "Ruta de archivo privado prohibida ('..').",
+                ));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(HostError::invalid_params("Clave de archivo privado vacía."));
+    }
+    Ok(out)
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if m.is_file() {
+                total = total.saturating_add(m.len());
+            } else if m.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            }
+        }
+    }
+    total
 }
 
 #[derive(Debug, Deserialize)]
@@ -302,8 +665,24 @@ struct PickOpenParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct PickSaveParams {
+    suggested_name: String,
+    #[serde(default)]
+    extensions: Option<Vec<String>>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct HandleOnlyParams {
     file_handle: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WriteHandleOnlyParams {
+    write_handle: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -317,7 +696,61 @@ struct ReadTextParams {
     encoding: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ReadBytesParams {
+    file_handle: String,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    length: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WriteTextParams {
+    write_handle: String,
+    text: String,
+    #[serde(default)]
+    offset: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WriteBytesParams {
+    write_handle: String,
+    data_base64: String,
+    #[serde(default)]
+    offset: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrivatePutParams {
+    key: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    data_base64: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrivateGetParams {
+    key: String,
+    #[serde(default)]
+    as_text: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrivateKeyParams {
+    key: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CopyToAssetParams {
+    file_handle: String,
+    asset_slot: String,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn dispatch(
+    paths: AppPaths,
     module_id: String,
     profile_id: String,
     scope: Option<FilesScope>,
@@ -333,10 +766,10 @@ pub async fn dispatch(
 
     tokio::task::spawn_blocking(move || match method.as_str() {
         "pick_open" => {
-            let p: PickOpenParams = serde_json::from_value(params)
-                .map_err(|_| HostError::invalid_params("Parámetros inválidos para files.pick_open."))?;
+            let p: PickOpenParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.pick_open.")
+            })?;
 
-            // Per-call extensions and max_bytes can ONLY narrow [permissions.files] (SPEC.md §6.2)
             let allowed_exts: Vec<String> = match p.extensions {
                 Some(req) => {
                     let mut filtered = Vec::new();
@@ -362,12 +795,12 @@ pub async fn dispatch(
             let effective_max = p.max_bytes.map(|b| b.min(scope_max)).unwrap_or(scope_max);
 
             let picked = dialogs.pick_open(p.title.as_deref(), &allowed_exts, p.multiple)?;
-            let Some(paths) = picked else {
+            let Some(file_paths) = picked else {
                 return Ok(json!({ "cancelled": true, "files": [] }));
             };
 
-            let mut files = Vec::with_capacity(paths.len());
-            for path in paths {
+            let mut files = Vec::with_capacity(file_paths.len());
+            for path in file_paths {
                 let item = store.register_verified(
                     &module_id,
                     &profile_id,
@@ -379,6 +812,111 @@ pub async fn dispatch(
                 files.push(item);
             }
             Ok(json!({ "cancelled": false, "files": files }))
+        }
+        "pick_save" => {
+            let p: PickSaveParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.pick_save.")
+            })?;
+            if scope.write_extensions.is_empty() {
+                return Err(HostError::permission_denied(
+                    "El módulo no tiene extensiones habilitadas en [permissions.files].write_extensions.",
+                ));
+            }
+            let allowed_exts: Vec<String> = match p.extensions {
+                Some(req) => {
+                    let mut filtered = Vec::new();
+                    for e in req {
+                        let norm = e.to_ascii_lowercase();
+                        if !scope.write_extensions.contains(&norm) {
+                            return Err(HostError::permission_denied(format!(
+                                "La extensión '{norm}' no está autorizada en write_extensions."
+                            )));
+                        }
+                        filtered.push(norm);
+                    }
+                    if filtered.is_empty() {
+                        scope.write_extensions.clone()
+                    } else {
+                        filtered
+                    }
+                }
+                None => scope.write_extensions.clone(),
+            };
+
+            let clean_name = sanitize_suggested_name(&p.suggested_name, "archivo.txt");
+            let picked = dialogs.pick_save(p.title.as_deref(), &clean_name, &allowed_exts)?;
+            let Some(dest_path) = picked else {
+                return Ok(json!({ "cancelled": true, "write_handle": Value::Null }));
+            };
+            let ext = dest_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                .unwrap_or_default();
+            if !allowed_exts.contains(&ext) {
+                return Err(HostError::new(
+                    E_FILE_TYPE_NOT_ALLOWED,
+                    format!("La extensión destino '{ext}' no está permitida."),
+                    false,
+                ));
+            }
+
+            let scope_max = (scope.max_file_size_mb as u64) * 1024 * 1024;
+            let effective_max = p.max_bytes.map(|b| b.min(scope_max)).unwrap_or(scope_max);
+            let display_name = dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("archivo")
+                .to_string();
+            let wh = store.register_write_handle(
+                &paths,
+                &module_id,
+                &profile_id,
+                dest_path,
+                effective_max,
+            )?;
+            Ok(json!({
+                "cancelled": false,
+                "write_handle": wh,
+                "display_name": display_name,
+                "extension": ext,
+            }))
+        }
+        "write_text" => {
+            let p: WriteTextParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.write_text.")
+            })?;
+            let total = store.write_to_handle(
+                &module_id,
+                &profile_id,
+                &p.write_handle,
+                p.offset,
+                p.text.as_bytes(),
+            )?;
+            Ok(json!({ "written_bytes": p.text.len(), "total_bytes": total }))
+        }
+        "write_bytes" => {
+            let p: WriteBytesParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.write_bytes.")
+            })?;
+            let bytes = B64
+                .decode(&p.data_base64)
+                .map_err(|_| HostError::invalid_params("data_base64 inválido."))?;
+            let total = store.write_to_handle(
+                &module_id,
+                &profile_id,
+                &p.write_handle,
+                p.offset,
+                &bytes,
+            )?;
+            Ok(json!({ "written_bytes": bytes.len(), "total_bytes": total }))
+        }
+        "commit_save" => {
+            let p: WriteHandleOnlyParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.commit_save.")
+            })?;
+            let size = store.commit_write_handle(&module_id, &profile_id, &p.write_handle)?;
+            Ok(json!({ "committed": true, "size_bytes": size }))
         }
         "stat" => {
             let p: HandleOnlyParams = serde_json::from_value(params)
@@ -397,12 +935,13 @@ pub async fn dispatch(
             }))
         }
         "read_text" => {
-            let p: ReadTextParams = serde_json::from_value(params)
-                .map_err(|_| HostError::invalid_params("Parámetros inválidos para files.read_text."))?;
+            let p: ReadTextParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.read_text.")
+            })?;
             if let Some(enc) = &p.encoding {
                 if !enc.eq_ignore_ascii_case("utf-8") && !enc.eq_ignore_ascii_case("utf8") {
                     return Err(HostError::invalid_params(
-                        "Fase 1 solo admite encoding = 'utf-8' en read_text.",
+                        "read_text solo admite encoding = 'utf-8'.",
                     ));
                 }
             }
@@ -450,9 +989,179 @@ pub async fn dispatch(
                 "next_offset": next_offset,
             }))
         }
+        "read_bytes" => {
+            let p: ReadBytesParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.read_bytes.")
+            })?;
+            let len = p.length.unwrap_or(MAX_READ_BYTES_CHUNK);
+            let (bytes, next_offset, eof) =
+                store.read_bytes_raw(&module_id, &profile_id, &p.file_handle, p.offset, len)?;
+            Ok(json!({
+                "data_base64": B64.encode(&bytes),
+                "bytes_read": bytes.len(),
+                "next_offset": next_offset,
+                "eof": eof,
+            }))
+        }
+        "private_put" => {
+            if scope.private_storage_mb == 0 {
+                return Err(HostError::permission_denied(
+                    "El módulo no tiene cuota private_storage_mb en [permissions.files].",
+                ));
+            }
+            let p: PrivatePutParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.private_put.")
+            })?;
+            let rel = validate_private_key(&p.key)?;
+            let bytes = match (p.text, p.data_base64) {
+                (Some(t), None) => t.into_bytes(),
+                (None, Some(b64)) => B64
+                    .decode(b64)
+                    .map_err(|_| HostError::invalid_params("data_base64 inválido."))?,
+                _ => {
+                    return Err(HostError::invalid_params(
+                        "Enviá 'text' o 'data_base64' (no ambos) en files.private_put.",
+                    ))
+                }
+            };
+            let base = paths.profile_files_dir(&module_id, &profile_id);
+            fs::create_dir_all(&base)
+                .map_err(|_| HostError::backend("No se pudo crear directorio privado de archivos."))?;
+            let target = base.join(&rel);
+            let existing_len = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+            let current_total = dir_size_bytes(&base).saturating_sub(existing_len);
+            let quota_bytes = (scope.private_storage_mb as u64) * 1024 * 1024;
+            if current_total + (bytes.len() as u64) > quota_bytes {
+                return Err(HostError::quota_exceeded(format!(
+                    "El almacenamiento privado superó el límite de {} MB.",
+                    scope.private_storage_mb
+                )));
+            }
+            write_file_atomic(&target, &bytes)?;
+            Ok(json!({ "stored": true, "key": p.key, "size_bytes": bytes.len() }))
+        }
+        "private_get" => {
+            if scope.private_storage_mb == 0 {
+                return Err(HostError::permission_denied(
+                    "El módulo no tiene cuota private_storage_mb en [permissions.files].",
+                ));
+            }
+            let p: PrivateGetParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.private_get.")
+            })?;
+            let rel = validate_private_key(&p.key)?;
+            let base = paths.profile_files_dir(&module_id, &profile_id);
+            let target = base.join(&rel);
+            if !target.is_file() {
+                return Err(HostError::not_found(format!(
+                    "El archivo privado '{}' no existe.",
+                    p.key
+                )));
+            }
+            let bytes = fs::read(&target)
+                .map_err(|_| HostError::backend("No se pudo leer el archivo privado."))?;
+            if bytes.len() > MAX_READ_BYTES_CHUNK {
+                return Err(HostError::quota_exceeded(
+                    "El archivo privado supera los 2 MB por lectura.",
+                ));
+            }
+            if p.as_text {
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| HostError::invalid_params("El archivo no es UTF-8 válido."))?;
+                Ok(json!({ "key": p.key, "text": text }))
+            } else {
+                Ok(json!({
+                    "key": p.key,
+                    "data_base64": B64.encode(&bytes),
+                    "size_bytes": bytes.len(),
+                }))
+            }
+        }
+        "private_delete" => {
+            if scope.private_storage_mb == 0 {
+                return Err(HostError::permission_denied(
+                    "El módulo no tiene cuota private_storage_mb en [permissions.files].",
+                ));
+            }
+            let p: PrivateKeyParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.private_delete.")
+            })?;
+            let rel = validate_private_key(&p.key)?;
+            let target = paths.profile_files_dir(&module_id, &profile_id).join(&rel);
+            if target.is_file() {
+                fs::remove_file(&target)
+                    .map_err(|_| HostError::backend("No se pudo eliminar el archivo privado."))?;
+                Ok(json!({ "deleted": true }))
+            } else {
+                Ok(json!({ "deleted": false }))
+            }
+        }
+        "copy_to_profile_asset" => {
+            let p: CopyToAssetParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.copy_to_profile_asset.")
+            })?;
+            if p.asset_slot.is_empty()
+                || p.asset_slot.len() > 32
+                || !p
+                    .asset_slot
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+            {
+                return Err(HostError::invalid_params(
+                    "asset_slot debe cumplir [a-z0-9_-]{1,32}.",
+                ));
+            }
+            let entry = store.get_and_renew(&module_id, &profile_id, &p.file_handle)?;
+            if !matches!(entry.extension.as_str(), ".png" | ".jpg" | ".jpeg" | ".svg") {
+                return Err(HostError::new(
+                    E_FILE_TYPE_NOT_ALLOWED,
+                    "copy_to_profile_asset solo admite .png, .jpg, .jpeg o .svg.",
+                    false,
+                ));
+            }
+            if entry.size_bytes > MAX_ASSET_BYTES {
+                return Err(HostError::quota_exceeded(
+                    "El asset de perfil supera el límite de 2 MB.",
+                ));
+            }
+            let mut raw = Vec::new();
+            open_nofollow(&entry.path)
+                .map_err(|_| HostError::backend("No se pudo abrir el archivo origen."))?
+                .read_to_end(&mut raw)
+                .map_err(|_| HostError::backend("No se pudo leer el archivo origen."))?;
+
+            let out_bytes = if entry.extension == ".svg" {
+                let s = String::from_utf8(raw).map_err(|_| {
+                    HostError::new(E_FILE_TYPE_NOT_ALLOWED, "SVG no es UTF-8 válido.", false)
+                })?;
+                sanitize_svg_allowlist(&s)?.into_bytes()
+            } else {
+                raw
+            };
+
+            let assets_dir = paths.profile_assets_dir(&module_id, &profile_id);
+            fs::create_dir_all(&assets_dir)
+                .map_err(|_| HostError::backend("No se pudo crear directorio de assets."))?;
+            // Clean previous extensions for the same slot
+            for ext in [".png", ".jpg", ".jpeg", ".svg"] {
+                let old = assets_dir.join(format!("{}{ext}", p.asset_slot));
+                if old.is_file() {
+                    let _ = fs::remove_file(old);
+                }
+            }
+            let file_name = format!("{}{}", p.asset_slot, entry.extension);
+            write_file_atomic(&assets_dir.join(&file_name), &out_bytes)?;
+            Ok(json!({
+                "copied": true,
+                "asset_slot": p.asset_slot,
+                "file_name": file_name,
+                "size_bytes": out_bytes.len(),
+            }))
+        }
         "release" => {
-            let p: HandleOnlyParams = serde_json::from_value(params)
-                .map_err(|_| HostError::invalid_params("Parámetros inválidos para files.release."))?;
+            let p: HandleOnlyParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.release.")
+            })?;
             store.release(&module_id, &profile_id, &p.file_handle)?;
             Ok(json!({ "released": true }))
         }
@@ -469,37 +1178,46 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    struct PickOnce(PathBuf);
-    impl DialogProvider for PickOnce {
+    struct MockDialogs {
+        open_path: Option<PathBuf>,
+        save_path: Option<PathBuf>,
+    }
+    impl DialogProvider for MockDialogs {
         fn pick_open(
             &self,
             _: Option<&str>,
             _: &[String],
             _: bool,
         ) -> HostResult<Option<Vec<PathBuf>>> {
-            Ok(Some(vec![self.0.clone()]))
+            Ok(self.open_path.clone().map(|p| vec![p]))
         }
         fn pick_save(&self, _: Option<&str>, _: &str, _: &[String]) -> HostResult<Option<PathBuf>> {
-            Ok(None)
+            Ok(self.save_path.clone())
         }
     }
 
     #[tokio::test]
     async fn reads_multibyte_utf8_across_offset_boundaries() {
         let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
         let csv_path = dir.path().join("gastos.csv");
-        // "café,ñandú\n" contains multi-byte UTF-8 chars (é = 2 bytes, ñ = 2 bytes, ú = 2 bytes)
         fs::write(&csv_path, "café,ñandú\n").unwrap();
 
         let scope = FilesScope {
             read_extensions: vec![".csv".into(), ".txt".into()],
             write_extensions: vec![".csv".into()],
             max_file_size_mb: 25,
+            private_storage_mb: 1,
         };
         let store = Arc::new(FileHandleStore::new());
-        let dialogs = Arc::new(PickOnce(csv_path));
+        let dialogs = Arc::new(MockDialogs {
+            open_path: Some(csv_path),
+            save_path: None,
+        });
 
         let picked = dispatch(
+            paths.clone(),
             "org.test.app".into(),
             "default".into(),
             Some(scope.clone()),
@@ -515,11 +1233,11 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // Read in 4-byte chunks; "café" is 5 bytes so chunk 1 cuts cleanly at "caf" (3 bytes)
         let mut offset = 0u64;
         let mut reconstructed = String::new();
         loop {
             let chunk = dispatch(
+                paths.clone(),
                 "org.test.app".into(),
                 "default".into(),
                 Some(scope.clone()),
@@ -538,8 +1256,8 @@ mod tests {
         }
         assert_eq!(reconstructed, "café,ñandú\n");
 
-        // Release and verify handle expires
         dispatch(
+            paths.clone(),
             "org.test.app".into(),
             "default".into(),
             Some(scope.clone()),
@@ -552,6 +1270,7 @@ mod tests {
         .unwrap();
 
         let err = dispatch(
+            paths,
             "org.test.app".into(),
             "default".into(),
             Some(scope),
@@ -565,8 +1284,155 @@ mod tests {
         assert_eq!(err.code, E_FILE_HANDLE_EXPIRED);
     }
 
+    #[tokio::test]
+    async fn enforces_write_handle_sparse_quota_single_commit_and_private_storage() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+        let out_csv = dir.path().join("salida.csv");
+
+        let scope = FilesScope {
+            read_extensions: vec![".csv".into(), ".svg".into()],
+            write_extensions: vec![".csv".into()],
+            max_file_size_mb: 1, // 1 MB cap
+            private_storage_mb: 1,
+        };
+        let store = Arc::new(FileHandleStore::new());
+        let dialogs = Arc::new(MockDialogs {
+            open_path: None,
+            save_path: Some(out_csv.clone()),
+        });
+
+        let picked = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            Some(scope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "pick_save",
+            json!({"suggested_name": "salida.csv"}),
+        )
+        .await
+        .unwrap();
+        let wh = picked["write_handle"].as_str().unwrap().to_string();
+
+        // Sparse-file bypass attempt (offset 5 MB > 1 MB cap) rejected
+        let sparse_err = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            Some(scope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "write_text",
+            json!({"write_handle": wh, "text": "x", "offset": 5 * 1024 * 1024}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(sparse_err.code, crate::error::E_QUOTA_EXCEEDED);
+
+        // Valid write + single commit
+        dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            Some(scope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "write_text",
+            json!({"write_handle": wh, "text": "a,b\n1,2\n"}),
+        )
+        .await
+        .unwrap();
+        dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            Some(scope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "commit_save",
+            json!({"write_handle": wh}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&out_csv).unwrap(), "a,b\n1,2\n");
+
+        // Reusing committed handle fails
+        let reuse = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            Some(scope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "write_text",
+            json!({"write_handle": wh, "text": "more"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(reuse.code, E_FILE_HANDLE_EXPIRED);
+
+        // Private storage roundtrip + quota check
+        dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            Some(scope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "private_put",
+            json!({"key": "notas/resumen.txt", "text": "hola mundo"}),
+        )
+        .await
+        .unwrap();
+        let got = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            Some(scope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "private_get",
+            json!({"key": "notas/resumen.txt", "as_text": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got["text"], "hola mundo");
+
+        // Quota exceeded (> 1 MB)
+        let too_big = "a".repeat(1_200_000);
+        let qerr = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            Some(scope.clone()),
+            store.clone(),
+            dialogs.clone(),
+            "private_put",
+            json!({"key": "big.txt", "text": too_big}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(qerr.code, crate::error::E_QUOTA_EXCEEDED);
+
+        dispatch(
+            paths,
+            "org.test.app".into(),
+            "default".into(),
+            Some(scope),
+            store,
+            dialogs,
+            "private_delete",
+            json!({"key": "notas/resumen.txt"}),
+        )
+        .await
+        .unwrap();
+    }
+
     #[test]
-    fn rejects_binary_nul_in_csv_and_bad_png_magic() {
+    fn rejects_binary_nul_bad_png_and_unsafe_svg() {
         let dir = tempdir().unwrap();
         let fake_csv = dir.path().join("bad.csv");
         fs::write(&fake_csv, b"a,b\x00c").unwrap();
@@ -581,5 +1447,11 @@ mod tests {
             validate_file_signature(&fake_png, ".png").unwrap_err().code,
             E_FILE_TYPE_NOT_ALLOWED
         );
+
+        assert!(sanitize_svg_allowlist("<svg><circle cx='5' cy='5' r='4'/></svg>").is_ok());
+        assert!(sanitize_svg_allowlist("<svg><script>alert(1)</script></svg>").is_err());
+        assert!(sanitize_svg_allowlist("<svg onload='alert(1)'></svg>").is_err());
+        assert!(sanitize_svg_allowlist("<svg><foreignObject></foreignObject></svg>").is_err());
+        assert!(sanitize_svg_allowlist("<!DOCTYPE svg><svg></svg>").is_err());
     }
 }

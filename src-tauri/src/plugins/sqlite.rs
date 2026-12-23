@@ -17,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 pub const MAX_QUERY_ROWS: usize = 1000;
 pub const MAX_QUERY_BYTES: usize = 1_500_000; // 1.5 MB
+pub const MAX_DIRECT_TYPST_ROWS: usize = 10_000;
+pub const MAX_DIRECT_TYPST_BYTES: usize = 4 * 1024 * 1024; // 4 MB
 pub const MAX_TX_STATEMENTS: usize = 500;
 pub const MAX_SQL_LENGTH_BYTES: i32 = 16 * 1024 * 1024; // 16 MB
 pub const STATEMENT_TIMEOUT_MS: u64 = 5_000;
@@ -195,9 +197,25 @@ fn configure_connection(
 
 fn install_authorizer(conn: &Connection) {
     conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-        AuthAction::Attach { .. } | AuthAction::Detach { .. } | AuthAction::Pragma { .. } => {
-            Authorization::Deny
+        AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+        // Allow SQLite's built-in FTS5 read-only internal pragmas (no value mutation),
+        // while still denying all other PRAGMAs from module SQL (SPEC.md §4.2).
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value: None,
+        } if matches!(
+            pragma_name.to_ascii_lowercase().as_str(),
+            "data_version"
+                | "page_size"
+                | "table_info"
+                | "table_xinfo"
+                | "index_list"
+                | "index_info"
+        ) =>
+        {
+            Authorization::Allow
         }
+        AuthAction::Pragma { .. } => Authorization::Deny,
         AuthAction::Function { function_name }
             if function_name.eq_ignore_ascii_case("load_extension") =>
         {
@@ -316,6 +334,116 @@ pub fn online_backup_file(src_path: &Path, dst_path: &Path) -> HostResult<()> {
         .run_to_completion(100, Duration::from_millis(10), None)
         .map_err(|e| map_sqlite_error(e, false, false))?;
     Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DirectReadOnlyQuery {
+    pub sql: String,
+    #[serde(default)]
+    pub args: Vec<Value>,
+}
+
+/// Executes a named map of read-only SQLite queries strictly inside Rust for `native.typst::render_from_sqlite`.
+/// Enforces `SQLITE_OPEN_READ_ONLY`, `sqlite3_stmt_readonly()`, authorizer, and total row/byte limits (SPEC.md §5.2).
+pub fn run_readonly_queries(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    db_alias: &str,
+    queries: &std::collections::BTreeMap<String, DirectReadOnlyQuery>,
+    cancel: CancellationToken,
+) -> HostResult<serde_json::Map<String, Value>> {
+    let db_path = paths
+        .profile_db_dir(module_id, profile_id)
+        .join(format!("{db_alias}.db"));
+    let ro_scope = SqliteScope {
+        mode: SqliteMode::ReadOnly,
+        max_size_mb: 1,
+    };
+    let conn = open_db(&db_path, &ro_scope, false)?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    install_progress_guard(&conn, cancel, cancelled.clone(), timed_out.clone());
+
+    let mut out = serde_json::Map::new();
+    let mut total_rows = 0usize;
+    let mut total_bytes = 0usize;
+
+    for (name, q) in queries {
+        reject_vacuum_into(&q.sql)?;
+        let mut stmt = conn.prepare(&q.sql).map_err(|e| {
+            map_sqlite_error(
+                e,
+                cancelled.load(Ordering::SeqCst),
+                timed_out.load(Ordering::SeqCst),
+            )
+        })?;
+        if !stmt.readonly() {
+            return Err(HostError::permission_denied(format!(
+                "render_from_sqlite solo admite consultas SELECT de solo lectura (consulta '{name}')."
+            )));
+        }
+
+        let sql_params: Vec<rusqlite::types::Value> = q
+            .args
+            .iter()
+            .map(json_to_sql_param)
+            .collect::<HostResult<_>>()?;
+        let columns: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
+        let col_count = columns.len();
+
+        let mut rows_iter = stmt
+            .query(rusqlite::params_from_iter(sql_params.iter()))
+            .map_err(|e| {
+                map_sqlite_error(
+                    e,
+                    cancelled.load(Ordering::SeqCst),
+                    timed_out.load(Ordering::SeqCst),
+                )
+            })?;
+
+        let mut rows_out: Vec<Vec<Value>> = Vec::new();
+        let mut truncated = false;
+
+        while let Some(row) = rows_iter.next().map_err(|e| {
+            map_sqlite_error(
+                e,
+                cancelled.load(Ordering::SeqCst),
+                timed_out.load(Ordering::SeqCst),
+            )
+        })? {
+            if total_rows >= MAX_DIRECT_TYPST_ROWS {
+                truncated = true;
+                break;
+            }
+            let mut vals = Vec::with_capacity(col_count);
+            for idx in 0..col_count {
+                let vref = row
+                    .get_ref(idx)
+                    .map_err(|e| map_sqlite_error(e, false, false))?;
+                vals.push(sql_ref_to_json(vref));
+            }
+            let row_bytes = serde_json::to_vec(&vals).map(|b| b.len()).unwrap_or(0);
+            if total_bytes + row_bytes > MAX_DIRECT_TYPST_BYTES {
+                truncated = true;
+                break;
+            }
+            total_rows += 1;
+            total_bytes += row_bytes;
+            rows_out.push(vals);
+        }
+
+        out.insert(
+            name.clone(),
+            json!({
+                "columns": columns,
+                "rows": rows_out,
+                "truncated": truncated,
+            }),
+        );
+    }
+
+    Ok(out)
 }
 
 fn prune_old_backups(backups_dir: &Path, alias: &str) {
@@ -961,5 +1089,174 @@ mod tests {
         .unwrap();
         assert_eq!(ok_export["exported"], true);
         assert!(fs::read_to_string(csv_dest).unwrap().contains("cafe"));
+    }
+
+    #[tokio::test]
+    async fn supports_fts5_json1_profile_isolation_and_direct_readonly_queries() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+        let dialogs = Arc::new(MockDialog(None));
+
+        // Create FTS5 virtual table + JSON column in profile "default"
+        dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "migrate",
+            json!({
+                "db": "principal",
+                "target_version": 1,
+                "migrations": [{
+                    "version": 1,
+                    "sql": "CREATE TABLE notas (id INTEGER PRIMARY KEY, payload TEXT);
+                            CREATE VIRTUAL TABLE notas_fts USING fts5(titulo, cuerpo);"
+                }]
+            }),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await
+        .unwrap();
+
+        dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "execute",
+            json!({
+                "db": "principal",
+                "sql": "INSERT INTO notas (payload) VALUES (?1)",
+                "args": ["{\"tag\":\"urgente\",\"monto\":120}"]
+            }),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await
+        .unwrap();
+
+        dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "execute",
+            json!({
+                "db": "principal",
+                "sql": "INSERT INTO notas_fts (titulo, cuerpo) VALUES ('Factura Luz', 'Vence el viernes')"
+            }),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await
+        .unwrap();
+
+        // JSON1 query
+        let jq = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "query",
+            json!({
+                "db": "principal",
+                "sql": "SELECT json_extract(payload, '$.tag') FROM notas"
+            }),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(jq["rows"][0][0], "urgente");
+
+        // FTS5 query
+        let fq = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "query",
+            json!({
+                "db": "principal",
+                "sql": "SELECT titulo FROM notas_fts WHERE notas_fts MATCH 'viernes'"
+            }),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fq["rows"][0][0], "Factura Luz");
+
+        // Profile isolation: profile "trabajo" has its own empty database
+        dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "trabajo".into(),
+            rw_scopes(),
+            "migrate",
+            json!({
+                "db": "principal",
+                "target_version": 1,
+                "migrations": [{"version": 1, "sql": "CREATE TABLE notas (id INTEGER PRIMARY KEY, payload TEXT);"}]
+            }),
+            CancellationToken::new(),
+            dialogs.clone(),
+        )
+        .await
+        .unwrap();
+        let other_q = dispatch(
+            paths.clone(),
+            "org.test.app".into(),
+            "trabajo".into(),
+            rw_scopes(),
+            "query",
+            json!({"db": "principal", "sql": "SELECT COUNT(*) FROM notas"}),
+            CancellationToken::new(),
+            dialogs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(other_q["rows"][0][0], 0);
+
+        // run_readonly_queries succeeds on SELECT and blocks DELETE ... RETURNING
+        let mut qs = BTreeMap::new();
+        qs.insert(
+            "resumen".to_string(),
+            DirectReadOnlyQuery {
+                sql: "SELECT json_extract(payload, '$.monto') AS monto FROM notas".into(),
+                args: vec![],
+            },
+        );
+        let ro_ok = run_readonly_queries(
+            &paths,
+            "org.test.app",
+            "default",
+            "principal",
+            &qs,
+            CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(ro_ok["resumen"]["rows"][0][0], 120);
+
+        let mut evil = BTreeMap::new();
+        evil.insert(
+            "drop".to_string(),
+            DirectReadOnlyQuery {
+                sql: "DELETE FROM notas RETURNING id".into(),
+                args: vec![],
+            },
+        );
+        let ro_err = run_readonly_queries(
+            &paths,
+            "org.test.app",
+            "default",
+            "principal",
+            &evil,
+            CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(ro_err.code, crate::error::E_PERMISSION_DENIED);
     }
 }

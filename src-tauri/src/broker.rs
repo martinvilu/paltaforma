@@ -1,4 +1,4 @@
-use crate::config::{AppPaths, PermissionsStore, DEFAULT_PROFILE_ID};
+use crate::config::{AppPaths, PermissionsStore, SqliteMode, DEFAULT_PROFILE_ID};
 use crate::error::{CapabilityRequest, CapabilityResponse, HostError, HostResult};
 use crate::plugins::files::FileHandleStore;
 use crate::plugins::host::UiEventSink;
@@ -7,13 +7,16 @@ use crate::plugins::{files, host, net, sqlite, typst_pdf, DialogProvider};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_IPC_JSON_BYTES: usize = 2 * 1024 * 1024; // 2 MB
+pub const MAX_BINARY_HEADER_BYTES: usize = 64 * 1024; // 64 KB
+pub const MAX_BINARY_BODY_BYTES: usize = 2 * 1024 * 1024 + MAX_BINARY_HEADER_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeCapability {
@@ -45,6 +48,8 @@ pub struct ActiveInstance {
     pub ephemeral_prefix: String,
     pub module_id: String,
     pub profile_id: String,
+    pub profile_label: String,
+    pub safe_mode: bool,
     pub version: String,
     pub entry: String,
     pub dependencies: Vec<String>,
@@ -56,9 +61,20 @@ pub struct LaunchInfo {
     pub ephemeral_prefix: String,
     pub module_id: String,
     pub profile_id: String,
+    pub profile_label: String,
+    pub safe_mode: bool,
     pub version: String,
     pub entry: String,
     pub dependencies: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BinaryCallHeader {
+    instance_token: String,
+    capability: String,
+    method: String,
+    #[serde(default)]
+    params: Value,
 }
 
 struct InFlightRequest {
@@ -83,6 +99,16 @@ fn random_token(byte_len: usize) -> String {
     URL_SAFE_NO_PAD.encode(buf)
 }
 
+fn pack_binary_frame(header: &Value, payload: &[u8]) -> HostResult<Vec<u8>> {
+    let hdr_bytes = serde_json::to_vec(header)
+        .map_err(|_| HostError::backend("No se pudo serializar cabecera binaria."))?;
+    let mut out = Vec::with_capacity(4 + hdr_bytes.len() + payload.len());
+    out.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&hdr_bytes);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
 impl CapabilityBroker {
     pub fn new(
         paths: AppPaths,
@@ -101,32 +127,52 @@ impl CapabilityBroker {
         }
     }
 
-    /// Launches an installed module instance, issuing a CSPRNG 256-bit `instance_token`
-    /// and a 128-bit `ephemeral_prefix` for `paltaforma-rt` module code isolation.
-    pub fn launch_instance(&self, module_id: &str) -> HostResult<LaunchInfo> {
+    /// Launches an installed module instance for `(module_id, profile_id)`, issuing a CSPRNG
+    /// 256-bit `instance_token` and a 128-bit `ephemeral_prefix` for `paltaforma-rt` isolation.
+    /// Supports concurrent instances across different profiles of the same module (Phase 2).
+    pub fn launch_instance(
+        &self,
+        module_id: &str,
+        profile_id: Option<&str>,
+        safe_mode: bool,
+    ) -> HostResult<LaunchInfo> {
         let store = PermissionsStore::load(&self.paths.permissions_path())?;
         let record = store.modules.get(module_id).ok_or_else(|| {
             HostError::not_found(format!("La aplicación '{module_id}' no está instalada."))
         })?;
 
-        // Enforce single instance per (module_id, "default")
-        if let Some(existing) = self
+        let pid = profile_id.unwrap_or(DEFAULT_PROFILE_ID);
+        let profile = record.profiles.get(pid).ok_or_else(|| {
+            HostError::not_found(format!(
+                "El perfil '{pid}' no existe en la aplicación '{module_id}'."
+            ))
+        })?;
+
+        // Reuse existing active instance for `(module_id, profile_id)` if safe_mode matches;
+        // otherwise unload it so the new safe_mode takes effect cleanly.
+        let existing_match = self
             .instances
             .lock()
             .unwrap()
             .values()
-            .find(|i| i.module_id == module_id && i.profile_id == DEFAULT_PROFILE_ID)
-            .cloned()
-        {
-            return Ok(LaunchInfo {
-                instance_token: existing.instance_token,
-                ephemeral_prefix: existing.ephemeral_prefix,
-                module_id: existing.module_id,
-                profile_id: existing.profile_id,
-                version: existing.version,
-                entry: existing.entry,
-                dependencies: existing.dependencies,
-            });
+            .find(|i| i.module_id == module_id && i.profile_id == pid)
+            .cloned();
+
+        if let Some(existing) = existing_match {
+            if existing.safe_mode == safe_mode {
+                return Ok(LaunchInfo {
+                    instance_token: existing.instance_token,
+                    ephemeral_prefix: existing.ephemeral_prefix,
+                    module_id: existing.module_id,
+                    profile_id: existing.profile_id,
+                    profile_label: profile.label.clone(),
+                    safe_mode: existing.safe_mode,
+                    version: existing.version,
+                    entry: existing.entry,
+                    dependencies: existing.dependencies,
+                });
+            }
+            self.unload_instance(&existing.instance_token);
         }
 
         let instance_token = format!("tok_{}", random_token(32)); // 256-bit CSPRNG
@@ -136,7 +182,9 @@ impl CapabilityBroker {
             instance_token: instance_token.clone(),
             ephemeral_prefix: ephemeral_prefix.clone(),
             module_id: record.module_id.clone(),
-            profile_id: DEFAULT_PROFILE_ID.to_string(),
+            profile_id: pid.to_string(),
+            profile_label: profile.label.clone(),
+            safe_mode,
             version: record.version.clone(),
             entry: record.entry.clone(),
             dependencies: record.dependencies.clone(),
@@ -156,6 +204,8 @@ impl CapabilityBroker {
             ephemeral_prefix,
             module_id: inst.module_id,
             profile_id: inst.profile_id,
+            profile_label: inst.profile_label,
+            safe_mode: inst.safe_mode,
             version: inst.version,
             entry: inst.entry,
             dependencies: inst.dependencies,
@@ -187,9 +237,29 @@ impl CapabilityBroker {
         }
     }
 
+    pub fn unload_profile(&self, module_id: &str, profile_id: &str) {
+        let tokens: Vec<String> = self
+            .instances
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|i| i.module_id == module_id && i.profile_id == profile_id)
+            .map(|i| i.instance_token.clone())
+            .collect();
+        for tok in tokens {
+            self.unload_instance(&tok);
+        }
+    }
+
     pub fn revoke_module_handles(&self, module_id: &str) {
-        self.file_handles
-            .revoke_instance(module_id, DEFAULT_PROFILE_ID);
+        let profile_ids: Vec<String> = PermissionsStore::load(&self.paths.permissions_path())
+            .ok()
+            .and_then(|s| s.modules.get(module_id).cloned())
+            .map(|r| r.profiles.keys().cloned().collect())
+            .unwrap_or_else(|| vec![DEFAULT_PROFILE_ID.to_string()]);
+        for pid in profile_ids {
+            self.file_handles.revoke_instance(module_id, &pid);
+        }
     }
 
     pub fn cancel_request(&self, request_id: &str) -> bool {
@@ -199,6 +269,137 @@ impl CapabilityBroker {
         } else {
             false
         }
+    }
+
+    /// Registers files dropped onto the shell window for an active module instance,
+    /// reusing the exact same verification pipeline as `native.files::pick_open` (SPEC.md §6.2).
+    pub fn handle_file_drop(
+        &self,
+        instance_token: &str,
+        file_paths: Vec<PathBuf>,
+    ) -> HostResult<Vec<Value>> {
+        let inst = self
+            .instances
+            .lock()
+            .unwrap()
+            .get(instance_token)
+            .cloned()
+            .ok_or_else(|| {
+                HostError::invalid_params("instance_token desconocido o instancia cerrada.")
+            })?;
+        let store = PermissionsStore::load(&self.paths.permissions_path())?;
+        let record = store.modules.get(&inst.module_id).ok_or_else(|| {
+            HostError::permission_denied("La aplicación fue desinstalada o sus permisos revocados.")
+        })?;
+        let scope = record.granted_scopes.files.as_ref().ok_or_else(|| {
+            HostError::permission_denied("La aplicación no tiene permiso para abrir archivos.")
+        })?;
+
+        let mut registered = Vec::with_capacity(file_paths.len());
+        for path in file_paths {
+            let item = self.file_handles.register_dropped_file(
+                &inst.module_id,
+                &inst.profile_id,
+                path,
+                scope,
+            )?;
+            registered.push(item);
+        }
+        Ok(registered)
+    }
+
+    /// Native binary IPC channel (`[uint32 LE header_len][JSON][raw bytes]`) avoiding base64 overhead
+    /// for high-throughput `native.files` binary transfers (SPEC.md §3.4).
+    pub async fn handle_binary_call(&self, body: Vec<u8>) -> HostResult<Vec<u8>> {
+        if body.len() < 4 || body.len() > MAX_BINARY_BODY_BYTES {
+            return Err(HostError::quota_exceeded(
+                "Trama binaria IPC inválida o fuera de límites.",
+            ));
+        }
+        let header_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+        if header_len == 0 || header_len > MAX_BINARY_HEADER_BYTES || 4 + header_len > body.len() {
+            return Err(HostError::invalid_params(
+                "Longitud de cabecera binaria IPC inválida.",
+            ));
+        }
+        let header: BinaryCallHeader = serde_json::from_slice(&body[4..4 + header_len])
+            .map_err(|_| HostError::invalid_params("Cabecera JSON binaria IPC inválida."))?;
+        let payload = body[4 + header_len..].to_vec();
+
+        let inst = self
+            .instances
+            .lock()
+            .unwrap()
+            .get(&header.instance_token)
+            .cloned()
+            .ok_or_else(|| {
+                HostError::invalid_params("instance_token desconocido o instancia cerrada.")
+            })?;
+
+        let store = PermissionsStore::load(&self.paths.permissions_path())?;
+        let record = store.modules.get(&inst.module_id).ok_or_else(|| {
+            HostError::permission_denied("La aplicación fue desinstalada o sus permisos revocados.")
+        })?;
+        if record.granted_scopes.files.is_none() {
+            return Err(HostError::permission_denied(
+                "El módulo no tiene permisos [permissions.files].",
+            ));
+        }
+
+        if header.capability != "native.files" {
+            return Err(HostError::not_found(
+                "El canal binario solo soporta native.files (read_bytes / write_bytes).",
+            ));
+        }
+
+        let handles = self.file_handles.clone();
+        let module_id = inst.module_id;
+        let profile_id = inst.profile_id;
+
+        tokio::task::spawn_blocking(move || match header.method.as_str() {
+            "read_bytes" => {
+                let fh = header.params["file_handle"]
+                    .as_str()
+                    .ok_or_else(|| HostError::invalid_params("Falta file_handle."))?;
+                let offset = header.params["offset"].as_u64().unwrap_or(0);
+                let length = header.params["length"]
+                    .as_u64()
+                    .map(|v| v as usize)
+                    .unwrap_or(files::MAX_READ_BYTES_CHUNK);
+                let (bytes, next_offset, eof) =
+                    handles.read_bytes_raw(&module_id, &profile_id, fh, offset, length)?;
+                pack_binary_frame(
+                    &json!({
+                        "ok": true,
+                        "bytes_read": bytes.len(),
+                        "next_offset": next_offset,
+                        "eof": eof,
+                    }),
+                    &bytes,
+                )
+            }
+            "write_bytes" => {
+                let wh = header.params["write_handle"]
+                    .as_str()
+                    .ok_or_else(|| HostError::invalid_params("Falta write_handle."))?;
+                let offset = header.params["offset"].as_u64();
+                let total =
+                    handles.write_to_handle(&module_id, &profile_id, wh, offset, &payload)?;
+                pack_binary_frame(
+                    &json!({
+                        "ok": true,
+                        "written_bytes": payload.len(),
+                        "total_bytes": total,
+                    }),
+                    &[],
+                )
+            }
+            other => Err(HostError::not_found(format!(
+                "Método binario no soportado: '{other}'."
+            ))),
+        })
+        .await
+        .map_err(|_| HostError::backend("Error en hilo de canal binario."))?
     }
 
     pub async fn handle_call(&self, req: CapabilityRequest) -> CapabilityResponse {
@@ -235,7 +436,14 @@ impl CapabilityBroker {
         let record = store.modules.get(&inst.module_id).ok_or_else(|| {
             HostError::permission_denied("La aplicación fue desinstalada o sus permisos revocados.")
         })?;
-        let scopes = record.granted_scopes.clone();
+        let mut scopes = record.granted_scopes.clone();
+
+        // Safe mode forces read-only SQLite across all aliases (SPEC.md §9.2)
+        if inst.safe_mode {
+            for s in scopes.sqlite.values_mut() {
+                s.mode = SqliteMode::ReadOnly;
+            }
+        }
 
         let cap = NativeCapability::parse(&req.capability)?;
 
@@ -264,7 +472,11 @@ impl CapabilityBroker {
             }
             NativeCapability::Typst => {
                 typst_pdf::dispatch(
+                    self.paths.clone(),
+                    inst.module_id,
+                    inst.profile_id,
                     scopes.typst,
+                    scopes.sqlite,
                     &req.method,
                     req.params,
                     cancel,
@@ -274,9 +486,13 @@ impl CapabilityBroker {
             }
             NativeCapability::Net => {
                 net::dispatch(
+                    self.paths.clone(),
                     inst.module_id,
+                    inst.profile_id,
                     scopes.net,
+                    inst.safe_mode,
                     self.net_limiter.clone(),
+                    self.dialogs.clone(),
                     &req.method,
                     req.params,
                     cancel,
@@ -285,6 +501,7 @@ impl CapabilityBroker {
             }
             NativeCapability::Files => {
                 files::dispatch(
+                    self.paths.clone(),
                     inst.module_id,
                     inst.profile_id,
                     scopes.files,
@@ -316,11 +533,12 @@ impl CapabilityBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{GrantedScopes, InstalledModuleRecord, SqliteMode, SqliteScope};
+    use crate::config::{
+        create_profile, default_profiles_map, FilesScope, GrantedScopes, InstalledModuleRecord,
+        SqliteMode, SqliteScope,
+    };
     use crate::plugins::host::NoopUiSink;
-    use serde_json::json;
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
     use tempfile::tempdir;
 
     struct NoopDialogs;
@@ -339,7 +557,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enforces_instance_token_and_immediate_permission_revocation() {
+    async fn enforces_instance_token_concurrent_profiles_safe_mode_and_binary_ipc() {
         let dir = tempdir().unwrap();
         let paths = AppPaths::new(dir.path().to_path_buf());
         paths.ensure_base_dirs().unwrap();
@@ -365,14 +583,25 @@ mod tests {
                 entry: "main.py".into(),
                 icon: None,
                 dependencies: vec![],
+                supports_profiles: true,
+                profiles: default_profiles_map(),
                 installed_at: "2026-12-23T00:00:00Z".into(),
                 granted_scopes: GrantedScopes {
                     sqlite,
+                    files: Some(FilesScope {
+                        read_extensions: vec![".txt".into()],
+                        write_extensions: vec![".txt".into()],
+                        max_file_size_mb: 5,
+                        private_storage_mb: 5,
+                    }),
                     ..Default::default()
                 },
             },
         );
         store.save(&paths.permissions_path()).unwrap();
+
+        // Create second profile
+        create_profile(&paths, "org.test.app", "trabajo", "Estudio").unwrap();
 
         let broker =
             CapabilityBroker::new(paths.clone(), Arc::new(NoopDialogs), Arc::new(NoopUiSink));
@@ -390,34 +619,84 @@ mod tests {
         assert!(!forged.ok);
         assert_eq!(forged.error.unwrap().code, crate::error::E_INVALID_PARAMS);
 
-        // Valid launch succeeds
-        let launch = broker.launch_instance("org.test.app").unwrap();
-        let ok = broker
+        // Concurrent launch of default + trabajo profiles
+        let launch_default = broker.launch_instance("org.test.app", None, false).unwrap();
+        let launch_work = broker
+            .launch_instance("org.test.app", Some("trabajo"), false)
+            .unwrap();
+        assert_ne!(launch_default.instance_token, launch_work.instance_token);
+
+        let ok_work = broker
             .handle_call(CapabilityRequest {
                 request_id: "r2".into(),
-                instance_token: launch.instance_token.clone(),
+                instance_token: launch_work.instance_token.clone(),
                 capability: "native.host".into(),
                 method: "app_profile_name".into(),
                 params: json!({}),
             })
             .await;
-        assert!(ok.ok);
-        assert_eq!(ok.data.unwrap()["label"], "Principal");
+        assert!(ok_work.ok);
+        assert_eq!(ok_work.data.unwrap()["label"], "Estudio");
 
-        // Revoke SQLite permission on disk -> immediate denial on next call
-        store
+        // Drag & Drop registration + native binary IPC read_bytes roundtrip
+        let sample_file = dir.path().join("dropped.txt");
+        std::fs::write(&sample_file, b"hola binario").unwrap();
+        let dropped = broker
+            .handle_file_drop(&launch_default.instance_token, vec![sample_file])
+            .unwrap();
+        let fh = dropped[0]["file_handle"].as_str().unwrap();
+
+        let req_frame = pack_binary_frame(
+            &json!({
+                "instance_token": launch_default.instance_token,
+                "capability": "native.files",
+                "method": "read_bytes",
+                "params": { "file_handle": fh, "offset": 0, "length": 100 }
+            }),
+            &[],
+        )
+        .unwrap();
+        let resp_frame = broker.handle_binary_call(req_frame).await.unwrap();
+        let hdr_len = u32::from_le_bytes(resp_frame[0..4].try_into().unwrap()) as usize;
+        let resp_hdr: Value = serde_json::from_slice(&resp_frame[4..4 + hdr_len]).unwrap();
+        let raw_bytes = &resp_frame[4 + hdr_len..];
+        assert_eq!(resp_hdr["ok"], true);
+        assert_eq!(raw_bytes, b"hola binario");
+
+        // Safe mode blocks sqlite.execute
+        let launch_safe = broker
+            .launch_instance("org.test.app", Some("trabajo"), true)
+            .unwrap();
+        let blocked_write = broker
+            .handle_call(CapabilityRequest {
+                request_id: "r_safe".into(),
+                instance_token: launch_safe.instance_token.clone(),
+                capability: "native.sqlite".into(),
+                method: "execute".into(),
+                params: json!({"db": "principal", "sql": "CREATE TABLE x (id INT)"}),
+            })
+            .await;
+        assert!(!blocked_write.ok);
+        assert_eq!(
+            blocked_write.error.unwrap().code,
+            crate::error::E_PERMISSION_DENIED
+        );
+
+        // Revoke SQLite permission on disk -> immediate denial
+        let mut store2 = PermissionsStore::load(&paths.permissions_path()).unwrap();
+        store2
             .modules
             .get_mut("org.test.app")
             .unwrap()
             .granted_scopes
             .sqlite
             .clear();
-        store.save(&paths.permissions_path()).unwrap();
+        store2.save(&paths.permissions_path()).unwrap();
 
         let denied = broker
             .handle_call(CapabilityRequest {
                 request_id: "r3".into(),
-                instance_token: launch.instance_token.clone(),
+                instance_token: launch_default.instance_token.clone(),
                 capability: "native.sqlite".into(),
                 method: "query".into(),
                 params: json!({"db": "principal", "sql": "SELECT 1"}),
@@ -429,8 +708,9 @@ mod tests {
             crate::error::E_PERMISSION_DENIED
         );
 
-        // Unload invalidates token and prefix
-        broker.unload_instance(&launch.instance_token);
-        assert!(broker.resolve_prefix(&launch.ephemeral_prefix).is_none());
+        broker.unload_instance(&launch_default.instance_token);
+        assert!(broker
+            .resolve_prefix(&launch_default.ephemeral_prefix)
+            .is_none());
     }
 }
