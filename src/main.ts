@@ -113,7 +113,7 @@ interface GlobalSettings {
   font_family?: "sans" | "mono" | "readable";
   // Fase 7 QoL (#304, #336, #340)
   accent_theme?: "palta" | "azul" | "grafito" | "terracota";
-  trusted_mirrors?: Array<{ label: string; pyodide_url: string; registry_url?: string | null; pubkey?: string | null }>;
+  trusted_mirrors?: string[];
   airgapped_registry_readonly?: boolean;
   // Fase 8 QoL (#351, #352, #354, #358, #387, #389, #392, #394)
   number_format_locale?: RegionalNumberLocale;
@@ -2131,7 +2131,7 @@ async function openApp(
             );
             if (!nextLabel || !nextLabel.trim()) return;
             try {
-              await invoke("rename_profile", {
+              await invoke("rename_app_profile", {
                 moduleId,
                 profileId: "default",
                 newLabel: nextLabel.trim(),
@@ -5267,7 +5267,7 @@ async function refreshDataModal() {
   if (cacheBox) {
     cacheBox.replaceChildren();
     const cacheItems = await invoke<
-      Array<{ host: string; file_count: number; total_bytes: number }>
+      Array<{ host: string; entries: number; total_bytes: number }>
     >("get_net_cache_summary_cmd", { moduleId: modId, profileId: pid }).catch(() => []);
     if (cacheItems.length === 0) {
       const p = document.createElement("p");
@@ -5278,7 +5278,7 @@ async function refreshDataModal() {
       for (const ci of cacheItems) {
         const row = document.createElement("div");
         row.className = "profile-row";
-        row.textContent = `${ci.host} · ${ci.file_count} archivo(s) · ${formatBytes(ci.total_bytes)}`;
+        row.textContent = `${ci.host} · ${ci.entries} archivo(s) · ${formatBytes(ci.total_bytes)}`;
         cacheBox.appendChild(row);
       }
     }
@@ -6111,7 +6111,7 @@ document.getElementById("btn-run-net-diag")?.addEventListener("click", async () 
       offline_mode: boolean;
       https_proxy_configured: boolean;
       https_proxy_reachable?: boolean | null;
-      https_proxy_error?: string | null;
+      https_proxy_warning?: string | null;
       native_root_certs_enabled?: boolean;
       dns_ok: boolean;
       dns_latency_ms?: number | null;
@@ -6123,7 +6123,7 @@ document.getElementById("btn-run-net-diag")?.addEventListener("click", async () 
     const proxyTxt = !diag.https_proxy_configured
       ? "No configurado"
       : diag.https_proxy_reachable === false
-        ? `⚠ NO RESPONDE (${diag.https_proxy_error ?? "falla de proxy"})`
+        ? `⚠ NO RESPONDE (${diag.https_proxy_warning ?? "falla de proxy"})`
         : "Activo ✓";
     const caTxt = diag.native_root_certs_enabled ? " · CA del SO: ✓" : "";
     out.textContent = `Offline: ${diag.offline_mode ? "Sí" : "No"} · DNS: ${diag.dns_ok ? `OK ✓${dnsLat}` : "Inaccesible"}${tlsLat} · HTTPS_PROXY: ${proxyTxt}${caTxt}`;
@@ -9815,7 +9815,18 @@ document.getElementById("btn-import-mirrors")?.addEventListener("click", () => {
   if (!raw) return;
   try {
     const parsed = JSON.parse(raw);
-    const nextMirrors = Array.isArray(parsed.trusted_mirrors) ? parsed.trusted_mirrors : [];
+    const rawMirrors = Array.isArray(parsed.trusted_mirrors) ? parsed.trusted_mirrors : [];
+    // Normalize legacy object entries to URL strings matching Rust `GlobalSettings.trusted_mirrors: Vec<String>`
+    const nextMirrors: string[] = rawMirrors
+      .map((item: unknown) => {
+        if (typeof item === "string") return item.trim();
+        if (item && typeof item === "object" && "pyodide_url" in item) {
+          const url = (item as { pyodide_url?: unknown }).pyodide_url;
+          return typeof url === "string" ? url.trim() : "";
+        }
+        return "";
+      })
+      .filter((s: string) => s.length > 0);
     const nextUrl =
       typeof parsed.bootstrap_mirror_url === "string" && parsed.bootstrap_mirror_url.trim()
         ? parsed.bootstrap_mirror_url.trim()
@@ -10962,12 +10973,13 @@ document.getElementById("btn-master-restore")?.addEventListener("click", async (
   }
   const pass = (document.getElementById("master-migration-pass") as HTMLInputElement | null)?.value || null;
   try {
-    const res = await invoke<{ restored_files: number; encrypted: boolean } | null>(
+    const res = await invoke<{ restored_files: number; host_version?: string } | null>(
       "restore_master_migration_dialog",
       { passphrase: pass }
     );
     if (!res) return;
-    showToast("success", `Migración restaurada (${res.restored_files} archivo/s). Recargando módulos…`);
+    const verInfo = res.host_version ? ` · versión origen ${res.host_version}` : "";
+    showToast("success", `Migración restaurada (${res.restored_files} archivo/s${verInfo}). Recargando módulos…`);
     hostSettings = await invoke<GlobalSettings>("get_global_settings");
     applyHostAppearance(hostSettings);
     await refreshModules();
@@ -10980,25 +10992,27 @@ document.getElementById("btn-master-restore")?.addEventListener("click", async (
 async function runMonthlySqliteSweep(silentIfOk: boolean) {
   try {
     const rep = await invoke<{
-      checked_count: number;
-      corrupt_count: number;
-      corrupt_dbs: Array<{ module_id: string; profile_id: string; db: string; message: string }>;
+      checked_at: string;
+      checked_dbs: number;
+      all_ok: boolean;
+      issues: Array<{ module_id: string; profile_id: string; db: string; result: unknown }>;
     }>("run_monthly_sqlite_integrity_sweep_cmd");
-    hostSettings.last_monthly_integrity_check = new Date().toISOString();
+    hostSettings.last_monthly_integrity_check = rep.checked_at || new Date().toISOString();
+    const issueCount = Array.isArray(rep.issues) ? rep.issues.length : 0;
     const st = document.getElementById("monthly-sqlite-status");
     if (st) {
       st.textContent =
-        rep.corrupt_count === 0
-          ? `Última verificación mensual: ${rep.checked_count} base(s) sanas ✓ (${new Date().toLocaleDateString("es-AR")})`
-          : `⚠ Se detectaron ${rep.corrupt_count} base(s) con errores de integridad.`;
+        rep.all_ok && issueCount === 0
+          ? `Última verificación mensual: ${rep.checked_dbs} base(s) sanas ✓ (${new Date().toLocaleDateString("es-AR")})`
+          : `⚠ Se detectaron ${issueCount} base(s) con errores de integridad.`;
     }
-    if (rep.corrupt_count > 0) {
+    if (!rep.all_ok || issueCount > 0) {
       showToast(
         "error",
-        `Verificación mensual SQLite: ${rep.corrupt_count} base(s) con problemas (${rep.corrupt_dbs[0]?.module_id}/${rep.corrupt_dbs[0]?.db}).`
+        `Verificación mensual SQLite: ${issueCount} base(s) con problemas (${rep.issues[0]?.module_id}/${rep.issues[0]?.db}).`
       );
     } else if (!silentIfOk) {
-      showToast("success", `Verificación mensual SQLite: ${rep.checked_count} base(s) verificadas sin errores ✓`);
+      showToast("success", `Verificación mensual SQLite: ${rep.checked_dbs} base(s) verificadas sin errores ✓`);
     }
   } catch (e: any) {
     if (!silentIfOk) showToast("error", e?.message ?? String(e));
@@ -11191,12 +11205,12 @@ async function refreshPrivateFilesStatsAndTrash(modId: string, pid: string) {
   if (statsBox) {
     statsBox.replaceChildren();
     const stats = await invoke<
-      Array<{ extension: string; file_count: number; total_bytes: number }>
+      Array<{ extension: string; count: number; total_bytes: number }>
     >("get_private_files_type_stats_cmd", { moduleId: modId, profileId: pid }).catch(() => []);
     for (const s of stats.slice(0, 8)) {
       const pill = document.createElement("span");
       pill.className = "badge";
-      pill.textContent = `${s.extension}: ${s.file_count} (${formatBytes(s.total_bytes)})`;
+      pill.textContent = `${s.extension}: ${s.count} (${formatBytes(s.total_bytes)})`;
       statsBox.appendChild(pill);
     }
   }
@@ -11331,21 +11345,28 @@ document.getElementById("btn-run-proxy-assistant")?.addEventListener("click", as
   if (!box) return;
   try {
     const diag = await invoke<{
-      online: boolean;
-      proxy_detected: boolean;
-      proxy_reachable?: boolean;
-      detail: string;
-    }>("diagnose_network_connectivity");
+      offline_mode: boolean;
+      https_proxy_configured: boolean;
+      https_proxy_reachable?: boolean | null;
+      https_proxy_warning?: string | null;
+      dns_ok: boolean;
+      dns_latency_ms?: number | null;
+      https_latency_ms?: number | null;
+      audit_entries: number;
+    }>("get_network_diagnostics");
     box.replaceChildren();
+    const dnsDetail = diag.dns_ok
+      ? `DNS OK${typeof diag.dns_latency_ms === "number" ? ` (${diag.dns_latency_ms} ms)` : ""}${typeof diag.https_latency_ms === "number" ? ` · TCP 443: ${diag.https_latency_ms} ms` : ""}`
+      : "DNS inaccesible";
     const lines = [
-      `Estado general: ${diag.online ? "En línea ✓" : "Sin conexión"}`,
-      `Proxy corporativo detectado: ${diag.proxy_detected ? "Sí" : "No"}`,
-      diag.proxy_detected
-        ? diag.proxy_reachable === false
-          ? "Recomendación: El proxy configurado en el SO no responde. Verificá tu VPN o activá el modo Sin conexión."
+      `Estado general: ${diag.offline_mode ? "Modo sin conexión" : "En línea ✓"}`,
+      `Proxy corporativo detectado: ${diag.https_proxy_configured ? "Sí" : "No"}`,
+      diag.https_proxy_configured
+        ? diag.https_proxy_reachable === false
+          ? `Recomendación: ${diag.https_proxy_warning ?? "El proxy configurado no responde. Verificá tu VPN o activá el modo Sin conexión."}`
           : "Recomendación: Proxy alcanzable. paltaforma usa los certificados raíz del SO (rustls-platform-verifier) automáticamente."
         : "Recomendación: Conexión directa. Si trabajás en red cerrada, configurá un espejo Pyodide o importá un bundle offline.",
-      `Detalle: ${diag.detail}`,
+      `Detalle: ${dnsDetail} · Registros auditados: ${diag.audit_entries}`,
     ];
     for (const ln of lines) {
       const p = document.createElement("div");
@@ -11503,7 +11524,7 @@ function openOnboardingWizard() {
 
 document.getElementById("btn-onboard-pick-backup")?.addEventListener("click", async () => {
   try {
-    const dir = await invoke<string | null>("pick_auto_backup_dir_dialog");
+    const dir = await invoke<string | null>("pick_auto_backup_dir");
     if (dir) {
       onboardingBackupDir = dir;
       const lbl = document.getElementById("onboard-backup-label");
