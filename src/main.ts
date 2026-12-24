@@ -9,7 +9,9 @@ import {
 } from "./proxy";
 import {
   formatBytes,
+  renderCalendarView,
   renderDeclarativeForm,
+  renderKanbanBoard,
   renderSearchableMarkdown,
   renderSortableTable,
   renderVisualizationBlock,
@@ -129,6 +131,14 @@ interface GlobalSettings {
     string,
     { crashes: number; timeouts: number; last_incident_at?: string | null }
   >;
+  // Fase 10 QoL (#451, #452, #455, #456, #473, #486, #492)
+  sidebar_open?: boolean;
+  last_seen_host_version?: string | null;
+  onboarding_completed?: boolean;
+  custom_theme_vars?: Record<string, string>;
+  user_macros?: Array<{ id: string; name: string; steps: string[] }>;
+  registry_subscriptions?: Array<{ label: string; url: string; pubkey: string }>;
+  last_monthly_integrity_check?: string | null;
 }
 
 interface ProfileStorageStats {
@@ -370,6 +380,20 @@ interface PrintProfile {
   header_divider?: boolean;
   footer_divider?: boolean;
   fit_to_page_width?: boolean;
+  // Fase 10 QoL (#476, #478)
+  logo_align?: "left" | "center" | "right";
+  logo_height_mm?: number;
+  named_brandings?: Record<
+    string,
+    {
+      organization: string;
+      subtitle: string;
+      footer: string;
+      accent_color?: string | null;
+      logo_align?: "left" | "center" | "right";
+      logo_height_mm?: number;
+    }
+  >;
 }
 
 interface VerifiedTypstPackageStatus {
@@ -420,6 +444,9 @@ interface InstallInspection {
   removed_permissions?: string[];
   added_net_hosts?: string[];
   removed_net_hosts?: string[];
+  // Fase 10 #488: Minisig verification badge on local .palta install
+  signature_verified?: boolean;
+  signature_signer?: string | null;
 }
 
 interface ActivePrintJob {
@@ -657,6 +684,30 @@ function applyHostAppearance(s: GlobalSettings) {
   root.setAttribute("data-accent", accent);
   const scale = Math.min(125, Math.max(90, Number(s.font_scale) || 100));
   root.style.fontSize = `${scale}%`;
+  // Fase 10 #455: Apply validated custom theme.json CSS variables safely
+  const customKeys = [
+    "--bg",
+    "--surface",
+    "--text",
+    "--muted",
+    "--border",
+    "--primary",
+    "--primary-hover",
+    "--danger",
+    "--warn",
+    "--success",
+  ];
+  const customVars = s.custom_theme_vars ?? {};
+  for (const k of customKeys) {
+    if (customVars[k]) root.style.setProperty(k, customVars[k]);
+    else root.style.removeProperty(k);
+  }
+  // Fase 10 #451: Sync collapsible open-apps sidebar state
+  const sb = document.getElementById("open-apps-sidebar") as HTMLElement | null;
+  const sbBtn = document.getElementById("btn-toggle-sidebar") as HTMLButtonElement | null;
+  const openSb = Boolean(s.sidebar_open);
+  if (sb) sb.hidden = !openSb;
+  if (sbBtn) sbBtn.setAttribute("aria-pressed", openSb ? "true" : "false");
   updateOfflineToggleUi(Boolean(s.offline_mode));
   updateDndToggleUi(Boolean(s.do_not_disturb));
   syncLauncherViewModeUi(s.launcher_view_mode === "list" ? "list" : "grid");
@@ -1556,6 +1607,7 @@ function renderLauncher() {
   renderCategoryChips();
 
   const q = elSearch.value.trim().toLowerCase();
+  renderLauncherGlobalResults(q);
   const favOrder = hostSettings.favorite_modules ?? [];
   const favSet = new Set(favOrder);
   const recentByMod = new Map<string, string>();
@@ -2015,6 +2067,7 @@ async function openApp(
       // non-fatal
     }
     syncLastReportButton();
+    renderOpenAppsSidebar();
 
     const meta = proxy.getInstanceMeta(moduleId, profileId);
     const isIframeMode = meta?.ui_mode === "sandboxed_iframe" && Boolean(meta.iframe_entry);
@@ -2428,8 +2481,10 @@ async function executeAction(
   }, 400);
   try {
     const res = await proxy.runAction(modId, action, payload, activeProfileId);
+    const elapsedMs = Date.now() - startedAt;
+    recordActionPerfTiming(modId, action, elapsedMs, true);
     // Fase 3 #109: Optional native desktop notification when long task (>10 s) finishes while hidden
-    if (Date.now() - startedAt >= 10_000 && document.hidden && typeof Notification !== "undefined") {
+    if (elapsedMs >= 10_000 && document.hidden && typeof Notification !== "undefined") {
       if (Notification.permission === "granted") {
         new Notification("paltaforma", {
           body: `Finalizó '${action}' en ${activeSourceLabel(modId)}.`,
@@ -2438,6 +2493,7 @@ async function executeAction(
     }
     return res;
   } catch (err: any) {
+    recordActionPerfTiming(modId, action, Date.now() - startedAt, false);
     // Fase 2 #92: Recoverable error toast with direct "Reintentar" button
     const msg = err?.message ?? String(err);
     const isRecoverable =
@@ -2733,6 +2789,67 @@ async function renderView(view: any, tablePage: number = 1) {
     );
     restoreScroll();
   }
+
+  // Fase 10 #461: Declarative Kanban board view
+  if (view.type === "kanban") {
+    const kData = view.data_action
+      ? await executeAction(modId, view.data_action, {})
+      : view.data ?? {};
+    const columns = Array.isArray(kData?.columns) ? kData.columns : view.columns ?? [];
+    const cards = Array.isArray(kData?.cards) ? kData.cards : view.cards ?? [];
+    elAppContent.appendChild(
+      renderKanbanBoard(
+        document,
+        {
+          title: view.title ? String(view.title) : undefined,
+          columns,
+          cards,
+        },
+        async (cardId: string, toColumn: string) => {
+          if (!view.move_action) return;
+          const res = await executeAction(modId, String(view.move_action), {
+            id: cardId,
+            card_id: cardId,
+            column: toColumn,
+          });
+          await handleActionResponse(res);
+          await renderView(view, tablePage);
+        }
+      )
+    );
+    restoreScroll();
+  }
+
+  // Fase 10 #462: Declarative monthly Calendar view
+  if (view.type === "calendar") {
+    const cData = view.data_action
+      ? await executeAction(modId, view.data_action, {})
+      : view.data ?? {};
+    const events = Array.isArray(cData?.events) ? cData.events : view.events ?? [];
+    const rawYm = String(cData?.month ?? view.initial_month ?? "");
+    const ymMatch = /^(\d{4})-(\d{1,2})$/.exec(rawYm);
+    const year = typeof cData?.year === "number" ? cData.year : ymMatch ? Number(ymMatch[1]) : undefined;
+    const month =
+      typeof cData?.month === "number" ? cData.month : ymMatch ? Number(ymMatch[2]) : undefined;
+    elAppContent.appendChild(
+      renderCalendarView(
+        document,
+        {
+          title: view.title ? String(view.title) : undefined,
+          year,
+          month,
+          events,
+        },
+        view.select_action
+          ? async (evItem) => {
+              const res = await executeAction(modId, String(view.select_action), { event: evItem });
+              await handleActionResponse(res);
+            }
+          : undefined
+      )
+    );
+    restoreScroll();
+  }
 }
 
 async function exportMarkdownToPdf(title: string, markdown: string) {
@@ -2915,6 +3032,15 @@ async function openPrintPreviewModal(job: ActivePrintJob | null) {
   if (fDivEl) fDivEl.checked = pp.footer_divider !== false;
   const brandAccentEl = document.getElementById("brand-accent-color") as HTMLInputElement | null;
   if (brandAccentEl) brandAccentEl.value = pp.accent_color || "#2d6a4f";
+  // Fase 10 #476 & #478: Logo layout studio & saved named brandings per profile
+  const logoAlignEl = document.getElementById("brand-logo-align") as HTMLSelectElement | null;
+  if (logoAlignEl) logoAlignEl.value = pp.logo_align || "left";
+  const logoHeightEl = document.getElementById("brand-logo-height") as HTMLInputElement | null;
+  const logoHeightOut = document.getElementById("brand-logo-height-out") as HTMLOutputElement | null;
+  const hMm = Number(pp.logo_height_mm) || 14;
+  if (logoHeightEl) logoHeightEl.value = String(hMm);
+  if (logoHeightOut) logoHeightOut.textContent = String(hMm);
+  renderNamedBrandingsSelect(pp);
   (document.getElementById("preview-paper") as HTMLSelectElement).value = pp.paper || "a4";
   // Fase 1 #28: Restore last PDF standard & preset remembered for this profile
   (document.getElementById("preview-standard") as HTMLSelectElement).value = pp.pdf_standard || "1.7";
@@ -3069,6 +3195,19 @@ function getActiveDirectPrintStyleOptions() {
       false,
     fit_to_page_width: Boolean(
       (document.getElementById("preview-fit-width") as HTMLInputElement | null)?.checked
+    ),
+    logo_align:
+      ((document.getElementById("brand-logo-align") as HTMLSelectElement | null)?.value as
+        | "left"
+        | "center"
+        | "right") || "left",
+    logo_height_mm: Math.max(
+      6,
+      Math.min(
+        32,
+        Number((document.getElementById("brand-logo-height") as HTMLInputElement | null)?.value) ||
+          14
+      )
     ),
   };
 }
@@ -4136,6 +4275,9 @@ document.getElementById("btn-save-branding")?.addEventListener("click", async ()
     header_divider: directStyle.header_divider,
     footer_divider: directStyle.footer_divider,
     fit_to_page_width: directStyle.fit_to_page_width,
+    logo_align: directStyle.logo_align,
+    logo_height_mm: directStyle.logo_height_mm,
+    named_brandings: activePrintProfile?.named_brandings ?? {},
   };
   try {
     await invoke("save_print_profile", {
@@ -4341,6 +4483,19 @@ document.getElementById("btn-history-clear")?.addEventListener("click", () => {
 });
 
 function openInstallConsentModal(zipPath: string, insp: InstallInspection) {
+  // Fase 10 #488: Verified minisign badge vs unsigned local package warning
+  const sigBadge = document.getElementById("install-sig-badge") as HTMLElement | null;
+  const unsignedWarn = document.getElementById("install-unsigned-warning") as HTMLElement | null;
+  if (sigBadge) {
+    if (insp.signature_verified) {
+      sigBadge.textContent = `✓ Paquete firmado y verificado criptográficamente (${insp.signature_signer || "minisign"})`;
+      sigBadge.hidden = false;
+      if (unsignedWarn) unsignedWarn.hidden = true;
+    } else {
+      sigBadge.hidden = true;
+      if (unsignedWarn) unsignedWarn.hidden = false;
+    }
+  }
   const sumEl = document.getElementById("install-summary") as HTMLElement;
   sumEl.replaceChildren();
   const p = document.createElement("p");
@@ -4781,17 +4936,22 @@ function renderPrivateFilesList() {
     const btnDel = document.createElement("button");
     btnDel.type = "button";
     btnDel.className = "btn btn-sm btn-danger";
-    btnDel.textContent = "Borrar";
+    btnDel.textContent = "A papelera";
+    btnDel.title = "Mover a la papelera temporal interna (recuperable durante 7 días)";
     btnDel.addEventListener("click", async () => {
-      if (!window.confirm(`¿Borrar definitivamente '${pf.key}' de este perfil?`)) return;
-      await invoke("delete_private_file", {
-        moduleId: modId,
-        profileId: pid,
-        key: pf.key,
-      });
-      selectedPrivateFileKeys.delete(pf.key);
-      showToast("info", `Archivo '${pf.key}' eliminado.`);
-      await refreshDataModal();
+      if (!window.confirm(`¿Mover '${pf.key}' a la papelera temporal (7 días)?`)) return;
+      try {
+        await invoke("move_private_file_to_trash_cmd", {
+          moduleId: modId,
+          profileId: pid,
+          key: pf.key,
+        });
+        selectedPrivateFileKeys.delete(pf.key);
+        showToast("info", `Archivo '${pf.key}' movido a la papelera (recuperable por 7 días).`);
+        await refreshDataModal();
+      } catch (e: any) {
+        showToast("error", e?.message ?? String(e));
+      }
     });
 
     acts.append(btnExp, btnDel);
@@ -5097,6 +5257,7 @@ async function refreshDataModal() {
   lastPrivateFilesSnapshot = privFiles;
   selectedPrivateFileKeys.clear();
   renderPrivateFilesList();
+  void refreshPrivateFilesStatsAndTrash(modId, pid);
 
   // Fase 4 (SPEC.md §12.6): Mediated Read-Only Exchange Links
   await renderExchangeLinksSection();
@@ -6139,6 +6300,53 @@ async function openSettingsModal(
           }
         });
         acts.appendChild(btnOpenDir);
+        // Fase 10 #481: Opt-in watched folder scanner for newly arrived files
+        const btnWatchScan = document.createElement("button");
+        btnWatchScan.type = "button";
+        btnWatchScan.className = "btn btn-sm";
+        btnWatchScan.textContent = "Buscar nuevos";
+        btnWatchScan.title = "Detectar nuevos archivos (CSV, PDF, etc.) en esta carpeta autorizada";
+        btnWatchScan.addEventListener("click", async () => {
+          const watchKey = `paltaforma:watch:${modId}:${activeProfileId}:${f.folder_id}`;
+          let known: string[] = [];
+          try {
+            known = JSON.parse(localStorage.getItem(watchKey) || "[]");
+          } catch {
+            known = [];
+          }
+          try {
+            const found = await invoke<Array<{ name: string; size_bytes: number }>>(
+              "scan_watched_folder_new_files_cmd",
+              {
+                moduleId: modId,
+                profileId: activeProfileId,
+                folderId: f.folder_id,
+                knownNames: known,
+              }
+            );
+            if (found.length === 0) {
+              showToast("info", `Sin archivos nuevos en '${f.display_name}'.`);
+            } else {
+              const allKnown = Array.from(new Set([...known, ...found.map((x) => x.name)]));
+              try {
+                localStorage.setItem(watchKey, JSON.stringify(allKnown.slice(-500)));
+              } catch {
+                // ignore quota
+              }
+              const preview = found
+                .slice(0, 4)
+                .map((x) => `${x.name} (${formatBytes(x.size_bytes)})`)
+                .join(", ");
+              showToast(
+                "success",
+                `${found.length} archivo(s) nuevo(s) en '${f.display_name}': ${preview}`
+              );
+            }
+          } catch (e: any) {
+            showToast("error", e?.message ?? String(e));
+          }
+        });
+        acts.appendChild(btnWatchScan);
       }
       // Fase 3 #135: Rename visible label of persistent folder
       const btnRenDir = document.createElement("button");
@@ -7167,6 +7375,17 @@ const commandPalette = bindCommandPalette(
         run: () => elBtnHome.click(),
       }
     );
+    // Fase 10 #456: User-defined chained macros launchable from Ctrl+K
+    for (const macro of hostSettings.user_macros ?? []) {
+      cmds.push({
+        id: `macro:${macro.id}`,
+        label: `Macro: ${macro.name}`,
+        category: "Macro",
+        subtitle: `Pasos: ${macro.steps.join(" → ")}`,
+        keywords: ["macro", "workflow", ...macro.steps],
+        run: () => runUserMacro(macro),
+      });
+    }
     return cmds;
   },
   paletteUsageTracker
@@ -7614,6 +7833,7 @@ function openHostPrefsModal() {
   void refreshSchemeHandlerStatusUi();
   renderAllAppsPermissionsAudit();
   renderStabilityTelemetryPanel();
+  renderFase10PrefsPanels();
   dlgHostPrefs.showModal();
 }
 
@@ -8735,6 +8955,30 @@ async function initShell() {
   }
 
   const bs = await invoke<BootstrapStatus>("bootstrap_status");
+  // Fase 10 #491: Show USB/Portable mode badge if running next to paltaforma.portable
+  const isPortable = await invoke<boolean>("is_portable_mode_cmd").catch(() => false);
+  const portableBadge = document.getElementById("portable-mode-badge");
+  if (portableBadge) portableBadge.hidden = !isPortable;
+  // Fase 10 #458: Tray Quick Capture event -> open favorite app's capture/first view
+  await listen("paltaforma://tray-quick-capture", async () => {
+    const favId = hostSettings.favorite_modules?.[0] ?? modules[0]?.module_id;
+    if (!favId) {
+      showToast("info", "Instalá o marcá una aplicación como favorita para usar Captura rápida.");
+      return;
+    }
+    await openApp(favId, "default", false);
+    const formIdx = activeSchema.views.findIndex((v) => v.type === "form");
+    if (formIdx >= 0) await selectTabByIndex(formIdx);
+  });
+  renderOpenAppsSidebar();
+  // Fase 10 #473: Background monthly SQLite integrity sweep (>= 30 days since last check)
+  void maybeRunBackgroundMonthlySqliteSweep();
+  // Fase 10 #492 & #452: First-run onboarding wizard or What's New dialog after host upgrade
+  if (!hostSettings.onboarding_completed && modules.length === 0) {
+    openOnboardingWizard();
+  } else {
+    void maybeShowWhatsNewDialog();
+  }
   if (!bs.ready) {
     openBootstrapModal(bs);
   } else {
@@ -10358,4 +10602,943 @@ void listen<{ paths?: string[] }>("tauri://drag-drop", (ev) => {
       "paltaforma"
     );
   }
+});
+
+// ── Fase 10 QoL (#451–#495): Ecosystem, Sidebar, Themes, Macros, Migration, Brandings, Trash & Telemetry ──
+
+const CURRENT_HOST_WHATS_NEW_VERSION = "0.1.0-f10";
+
+// #495: Lightweight action response time history (last 50 events)
+interface ActionPerfSample {
+  at: string;
+  module_id: string;
+  action: string;
+  duration_ms: number;
+  ok: boolean;
+}
+const actionPerfHistory: ActionPerfSample[] = [];
+
+function recordActionPerfTiming(
+  moduleId: string,
+  action: string,
+  durationMs: number,
+  ok: boolean
+) {
+  actionPerfHistory.unshift({
+    at: new Date().toLocaleTimeString("es-AR", { hour12: false }),
+    module_id: moduleId,
+    action,
+    duration_ms: Math.max(0, Math.round(durationMs)),
+    ok,
+  });
+  if (actionPerfHistory.length > 50) actionPerfHistory.length = 50;
+}
+
+// #451: Collapsible open-apps sidebar (1-click switcher)
+function renderOpenAppsSidebar() {
+  const list = document.getElementById("open-apps-sidebar-list");
+  if (!list) return;
+  list.replaceChildren();
+  const active = proxy.getActiveInstances();
+  if (active.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.style.fontSize = "0.82rem";
+    li.textContent = "Sin apps abiertas todavía.";
+    list.appendChild(li);
+    return;
+  }
+  for (const inst of active) {
+    const mod = modules.find((m) => m.module_id === inst.moduleId);
+    const li = document.createElement("li");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-sm sidebar-app-btn";
+    if (inst.moduleId === activeModuleId && inst.profileId === activeProfileId) {
+      btn.classList.add("is-active");
+    }
+    const profLabel = mod?.profiles?.[inst.profileId]?.label ?? inst.profileId;
+    btn.textContent = `${mod?.name ?? inst.moduleId} · ${profLabel}`;
+    btn.title = `Cambiar a ${mod?.name ?? inst.moduleId} (${profLabel})`;
+    btn.addEventListener("click", () => {
+      void openApp(inst.moduleId, inst.profileId, false);
+    });
+    li.appendChild(btn);
+    list.appendChild(li);
+  }
+}
+
+async function setSidebarOpen(next: boolean) {
+  const sb = document.getElementById("open-apps-sidebar");
+  const btn = document.getElementById("btn-toggle-sidebar");
+  if (sb) sb.hidden = !next;
+  if (btn) btn.setAttribute("aria-pressed", next ? "true" : "false");
+  renderOpenAppsSidebar();
+  try {
+    hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+      settings: { ...hostSettings, sidebar_open: next },
+    });
+  } catch {
+    hostSettings.sidebar_open = next;
+  }
+}
+
+document.getElementById("btn-toggle-sidebar")?.addEventListener("click", () => {
+  void setSidebarOpen(!hostSettings.sidebar_open);
+});
+document.getElementById("btn-close-sidebar")?.addEventListener("click", () => {
+  void setSidebarOpen(false);
+});
+
+// #453: Export personal catalog of installed apps & versions
+document.getElementById("btn-export-personal-catalog")?.addEventListener("click", async () => {
+  try {
+    const ok = await invoke<boolean>("export_personal_catalog_dialog");
+    if (ok) showToast("success", "Catálogo personal de aplicaciones exportado (.json).");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #454: Global mini-search across apps, profiles and known views
+function renderLauncherGlobalResults(query: string) {
+  const box = document.getElementById("launcher-global-results");
+  if (!box) return;
+  box.replaceChildren();
+  const q = query.trim().toLowerCase();
+  if (q.length < 2) {
+    box.hidden = true;
+    return;
+  }
+  const hits: Array<{ label: string; badge: string; onClick: () => void }> = [];
+  for (const mod of modules) {
+    for (const pr of Object.values(mod.profiles ?? {})) {
+      const target = `${mod.name} ${pr.label} ${pr.profile_id}`.toLowerCase();
+      if (target.includes(q)) {
+        hits.push({
+          label: `${mod.name} › Perfil ${pr.label}`,
+          badge: "Perfil",
+          onClick: () => void openApp(mod.module_id, pr.profile_id, false),
+        });
+      }
+    }
+    const pinnedView = hostSettings.pinned_initial_views?.[mod.module_id];
+    if (pinnedView && `${mod.name} ${pinnedView}`.toLowerCase().includes(q)) {
+      hits.push({
+        label: `${mod.name} › Vista ${pinnedView}`,
+        badge: "Vista",
+        onClick: () => void openApp(mod.module_id, "default", false),
+      });
+    }
+  }
+  if (hits.length === 0) {
+    box.hidden = true;
+    return;
+  }
+  const title = document.createElement("strong");
+  title.style.fontSize = "0.82rem";
+  title.textContent = `Saltos directos (apps y perfiles · ${hits.length})`;
+  box.appendChild(title);
+  for (const h of hits.slice(0, 8)) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "global-result-item";
+    const lbl = document.createElement("span");
+    lbl.textContent = h.label;
+    const bdg = document.createElement("span");
+    bdg.className = "badge";
+    bdg.textContent = h.badge;
+    btn.append(lbl, bdg);
+    btn.addEventListener("click", h.onClick);
+    box.appendChild(btn);
+  }
+  box.hidden = false;
+}
+
+// #455: Load & clear custom local theme.json
+document.getElementById("btn-load-custom-theme")?.addEventListener("click", async () => {
+  try {
+    const updated = await invoke<GlobalSettings | null>("pick_and_load_custom_theme_dialog");
+    if (!updated) return;
+    hostSettings = updated;
+    applyHostAppearance(hostSettings);
+    showToast("success", "Tema corporativo local (theme.json) aplicado.");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+document.getElementById("btn-clear-custom-theme")?.addEventListener("click", async () => {
+  try {
+    hostSettings = await invoke<GlobalSettings>("clear_custom_theme_cmd");
+    applyHostAppearance(hostSettings);
+    showToast("info", "Tema corporativo personalizado quitado.");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #456: User-defined local chained macros
+async function runUserMacro(macro: { id: string; name: string; steps: string[] }) {
+  showToast("info", `Ejecutando macro '${macro.name}' (${macro.steps.length} paso/s)…`);
+  for (const rawStep of macro.steps) {
+    const step = rawStep.trim().toLowerCase();
+    if (!step) continue;
+    if (step === "backup" && activeModuleId) {
+      await invoke("run_auto_backup_now", {
+        moduleId: activeModuleId,
+        profileId: activeProfileId,
+      }).catch(() => {});
+    } else if (step === "offline") {
+      document.getElementById("btn-offline-toggle")?.click();
+    } else if (step === "print") {
+      const last = activeModuleId
+        ? lastReportJobByKey.get(`${activeModuleId}::${activeProfileId}`)
+        : undefined;
+      if (last) await openPrintPreviewModal(last);
+      else window.print();
+    } else if (step === "diag" || step === "salud") {
+      openHostPrefsModal();
+    } else if (step.startsWith("app:")) {
+      const targetId = step.slice(4).trim();
+      if (modules.some((m) => m.module_id === targetId)) {
+        await openApp(targetId, "default", false);
+      }
+    } else if (step.startsWith("tab:") && activeModuleId) {
+      const tabId = step.slice(4).trim();
+      const idx = activeSchema.views.findIndex((v) => String(v.id).toLowerCase() === tabId);
+      if (idx >= 0) await selectTabByIndex(idx);
+    }
+  }
+  showToast("success", `Macro '${macro.name}' finalizada ✓`);
+}
+
+function renderMacrosList() {
+  const ul = document.getElementById("macros-list");
+  if (!ul) return;
+  ul.replaceChildren();
+  const macros = hostSettings.user_macros ?? [];
+  if (macros.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "Todavía no creaste macros. Ejemplo de pasos: backup, print o app:mi-app, tab:resumen";
+    ul.appendChild(li);
+    return;
+  }
+  for (const m of macros) {
+    const li = document.createElement("li");
+    li.className = "profile-row";
+    const span = document.createElement("span");
+    span.textContent = `${m.name} (${m.steps.join(" → ")})`;
+    const acts = document.createElement("div");
+    acts.className = "inline-actions";
+    const btnRun = document.createElement("button");
+    btnRun.type = "button";
+    btnRun.className = "btn btn-sm";
+    btnRun.textContent = "Ejecutar";
+    btnRun.addEventListener("click", () => void runUserMacro(m));
+    const btnDel = document.createElement("button");
+    btnDel.type = "button";
+    btnDel.className = "btn btn-sm btn-ghost";
+    btnDel.textContent = "Quitar";
+    btnDel.addEventListener("click", async () => {
+      const nextMacros = (hostSettings.user_macros ?? []).filter((x) => x.id !== m.id);
+      hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+        settings: { ...hostSettings, user_macros: nextMacros },
+      });
+      renderMacrosList();
+    });
+    acts.append(btnRun, btnDel);
+    li.append(span, acts);
+    ul.appendChild(li);
+  }
+}
+
+document.getElementById("btn-add-macro")?.addEventListener("click", async () => {
+  const nameIn = document.getElementById("macro-name-in") as HTMLInputElement | null;
+  const stepsIn = document.getElementById("macro-steps-in") as HTMLInputElement | null;
+  const name = nameIn?.value.trim() ?? "";
+  const steps = (stepsIn?.value ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!name || steps.length === 0) {
+    showToast("warning", "Ingresá un nombre y al menos un paso separado por coma.");
+    return;
+  }
+  const nextMacros = [
+    ...(hostSettings.user_macros ?? []),
+    { id: `m-${Date.now()}`, name, steps },
+  ];
+  hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+    settings: { ...hostSettings, user_macros: nextMacros },
+  });
+  if (nameIn) nameIn.value = "";
+  if (stepsIn) stepsIn.value = "";
+  renderMacrosList();
+  showToast("success", `Macro '${name}' guardada y disponible en Ctrl+K.`);
+});
+
+// #457: Visual paltaforma:// deep-link builder with "Probar ahora"
+function syncDeepLinkBuilderUi() {
+  const appSel = document.getElementById("dl-gen-app") as HTMLSelectElement | null;
+  const profIn = document.getElementById("dl-gen-profile") as HTMLInputElement | null;
+  const tabIn = document.getElementById("dl-gen-tab") as HTMLInputElement | null;
+  const safeChk = document.getElementById("dl-gen-safe") as HTMLInputElement | null;
+  const outIn = document.getElementById("dl-gen-output") as HTMLInputElement | null;
+  if (!appSel || !outIn) return;
+  const modId = appSel.value || modules[0]?.module_id || "mi-app";
+  const qs = new URLSearchParams();
+  const prof = profIn?.value.trim();
+  if (prof) qs.set("profile", prof);
+  const tab = tabIn?.value.trim();
+  if (tab) qs.set("tab", tab);
+  if (safeChk?.checked) qs.set("safe", "1");
+  const query = qs.toString();
+  outIn.value = `paltaforma://open/${encodeURIComponent(modId)}${query ? `?${query}` : ""}`;
+}
+
+for (const id of ["dl-gen-app", "dl-gen-profile", "dl-gen-tab", "dl-gen-safe"]) {
+  document.getElementById(id)?.addEventListener("input", syncDeepLinkBuilderUi);
+  document.getElementById(id)?.addEventListener("change", syncDeepLinkBuilderUi);
+}
+document.getElementById("btn-dl-gen-copy")?.addEventListener("click", async () => {
+  const val = (document.getElementById("dl-gen-output") as HTMLInputElement | null)?.value;
+  if (!val) return;
+  try {
+    await navigator.clipboard.writeText(val);
+    showToast("success", "Enlace paltaforma:// copiado al portapapeles.");
+  } catch {
+    showToast("info", val);
+  }
+});
+document.getElementById("btn-dl-gen-test")?.addEventListener("click", async () => {
+  const appSel = document.getElementById("dl-gen-app") as HTMLSelectElement | null;
+  const profIn = document.getElementById("dl-gen-profile") as HTMLInputElement | null;
+  const tabIn = document.getElementById("dl-gen-tab") as HTMLInputElement | null;
+  const safeChk = document.getElementById("dl-gen-safe") as HTMLInputElement | null;
+  const outIn = document.getElementById("dl-gen-output") as HTMLInputElement | null;
+  const modId = appSel?.value;
+  if (!modId) {
+    showToast("warning", "Seleccioná una aplicación instalada para probar.");
+    return;
+  }
+  dlgHostPrefs.close();
+  await handleDeepLink({
+    module_id: modId,
+    profile_id: profIn?.value.trim() || "default",
+    tab: tabIn?.value.trim() || null,
+    safe_mode: Boolean(safeChk?.checked),
+    action: null,
+    params: {},
+    tainted: false,
+    raw_uri: outIn?.value || `paltaforma://open/${modId}`,
+  });
+});
+
+// #471 & #472: Master PC migration bundle (.paltamaster) export & restore
+document.getElementById("btn-master-export")?.addEventListener("click", async () => {
+  const pass = (document.getElementById("master-migration-pass") as HTMLInputElement | null)?.value || null;
+  try {
+    const res = await invoke<{ file_count: number; encrypted: boolean } | null>(
+      "export_master_migration_dialog",
+      { passphrase: pass }
+    );
+    if (!res) return;
+    showToast(
+      "success",
+      `Paquete maestro exportado (${res.file_count} archivo/s${res.encrypted ? ", cifrado" : ""}).`
+    );
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+document.getElementById("btn-master-restore")?.addEventListener("click", async () => {
+  if (
+    !window.confirm(
+      "¿Restaurar todo paltaforma desde un paquete maestro .paltamaster? Se sobrescribirán apps, perfiles y preferencias."
+    )
+  ) {
+    return;
+  }
+  const pass = (document.getElementById("master-migration-pass") as HTMLInputElement | null)?.value || null;
+  try {
+    const res = await invoke<{ restored_files: number; encrypted: boolean } | null>(
+      "restore_master_migration_dialog",
+      { passphrase: pass }
+    );
+    if (!res) return;
+    showToast("success", `Migración restaurada (${res.restored_files} archivo/s). Recargando módulos…`);
+    hostSettings = await invoke<GlobalSettings>("get_global_settings");
+    applyHostAppearance(hostSettings);
+    await refreshModules();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #473: Monthly SQLite integrity sweep (manual & silent background)
+async function runMonthlySqliteSweep(silentIfOk: boolean) {
+  try {
+    const rep = await invoke<{
+      checked_count: number;
+      corrupt_count: number;
+      corrupt_dbs: Array<{ module_id: string; profile_id: string; db: string; message: string }>;
+    }>("run_monthly_sqlite_integrity_sweep_cmd");
+    hostSettings.last_monthly_integrity_check = new Date().toISOString();
+    const st = document.getElementById("monthly-sqlite-status");
+    if (st) {
+      st.textContent =
+        rep.corrupt_count === 0
+          ? `Última verificación mensual: ${rep.checked_count} base(s) sanas ✓ (${new Date().toLocaleDateString("es-AR")})`
+          : `⚠ Se detectaron ${rep.corrupt_count} base(s) con errores de integridad.`;
+    }
+    if (rep.corrupt_count > 0) {
+      showToast(
+        "error",
+        `Verificación mensual SQLite: ${rep.corrupt_count} base(s) con problemas (${rep.corrupt_dbs[0]?.module_id}/${rep.corrupt_dbs[0]?.db}).`
+      );
+    } else if (!silentIfOk) {
+      showToast("success", `Verificación mensual SQLite: ${rep.checked_count} base(s) verificadas sin errores ✓`);
+    }
+  } catch (e: any) {
+    if (!silentIfOk) showToast("error", e?.message ?? String(e));
+  }
+}
+
+async function maybeRunBackgroundMonthlySqliteSweep() {
+  const last = hostSettings.last_monthly_integrity_check;
+  const elapsedMs = last ? Date.now() - Date.parse(last) : Infinity;
+  if (!Number.isFinite(elapsedMs) || elapsedMs >= 30 * 24 * 60 * 60 * 1000) {
+    await runMonthlySqliteSweep(true);
+  }
+}
+
+document.getElementById("btn-monthly-sqlite-sweep")?.addEventListener("click", () => {
+  void runMonthlySqliteSweep(false);
+});
+
+// #475: Export documented SQLite DDL + row counts (.md)
+document.getElementById("btn-export-sqlite-schema")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const ok = await invoke<boolean>("export_sqlite_schema_doc_dialog", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    });
+    if (ok) showToast("success", "Esquema SQLite documentado (.md) exportado.");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #476 & #478: Logo layout studio live controls & multiple saved brandings per profile
+document.getElementById("brand-logo-height")?.addEventListener("input", (e) => {
+  const val = (e.target as HTMLInputElement).value;
+  const out = document.getElementById("brand-logo-height-out");
+  if (out) out.textContent = val;
+});
+document.getElementById("brand-logo-align")?.addEventListener("change", () => {
+  if (activePrintJob) void refreshPrintPreview();
+});
+document.getElementById("brand-logo-height")?.addEventListener("change", () => {
+  if (activePrintJob) void refreshPrintPreview();
+});
+
+function renderNamedBrandingsSelect(pp: PrintProfile) {
+  const sel = document.getElementById("brand-named-select") as HTMLSelectElement | null;
+  const btnDel = document.getElementById("btn-delete-named-brand") as HTMLButtonElement | null;
+  if (!sel) return;
+  sel.replaceChildren();
+  const defOpt = document.createElement("option");
+  defOpt.value = "";
+  defOpt.textContent = "Actual (predeterminado)";
+  sel.appendChild(defOpt);
+  for (const name of Object.keys(pp.named_brandings ?? {}).sort()) {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  }
+  if (btnDel) btnDel.hidden = true;
+}
+
+document.getElementById("brand-named-select")?.addEventListener("change", (e) => {
+  const name = (e.target as HTMLSelectElement).value;
+  const btnDel = document.getElementById("btn-delete-named-brand") as HTMLButtonElement | null;
+  if (btnDel) btnDel.hidden = !name;
+  if (!name || !activePrintProfile?.named_brandings?.[name]) return;
+  const nb = activePrintProfile.named_brandings[name];
+  (document.getElementById("brand-org") as HTMLInputElement).value = nb.organization ?? "";
+  (document.getElementById("brand-sub") as HTMLInputElement).value = nb.subtitle ?? "";
+  (document.getElementById("brand-footer") as HTMLInputElement).value = nb.footer ?? "";
+  const acc = document.getElementById("brand-accent-color") as HTMLInputElement | null;
+  if (acc && nb.accent_color) acc.value = nb.accent_color;
+  const align = document.getElementById("brand-logo-align") as HTMLSelectElement | null;
+  if (align && nb.logo_align) align.value = nb.logo_align;
+  const h = document.getElementById("brand-logo-height") as HTMLInputElement | null;
+  const hout = document.getElementById("brand-logo-height-out") as HTMLOutputElement | null;
+  if (h && nb.logo_height_mm) {
+    h.value = String(nb.logo_height_mm);
+    if (hout) hout.textContent = String(nb.logo_height_mm);
+  }
+  if (activePrintJob) void refreshPrintPreview();
+});
+
+document.getElementById("btn-save-named-brand")?.addEventListener("click", async () => {
+  if (!activeModuleId || !activePrintProfile) return;
+  const name = window.prompt("Nombre para este membrete (ej.: Formal, Borrador interno, Sucursal 2):");
+  if (!name?.trim()) return;
+  const clean = name.trim();
+  const nb = {
+    organization: (document.getElementById("brand-org") as HTMLInputElement).value.trim(),
+    subtitle: (document.getElementById("brand-sub") as HTMLInputElement).value.trim(),
+    footer: (document.getElementById("brand-footer") as HTMLInputElement).value.trim(),
+    accent_color: (document.getElementById("brand-accent-color") as HTMLInputElement | null)?.value || "#2d6a4f",
+    logo_align:
+      ((document.getElementById("brand-logo-align") as HTMLSelectElement | null)?.value as
+        | "left"
+        | "center"
+        | "right") || "left",
+    logo_height_mm:
+      Number((document.getElementById("brand-logo-height") as HTMLInputElement | null)?.value) || 14,
+  };
+  const nextNamed = { ...(activePrintProfile.named_brandings ?? {}), [clean]: nb };
+  activePrintProfile = { ...activePrintProfile, named_brandings: nextNamed };
+  await invoke("save_print_profile", {
+    moduleId: activeModuleId,
+    profileId: activeProfileId,
+    profile: activePrintProfile,
+  });
+  renderNamedBrandingsSelect(activePrintProfile);
+  (document.getElementById("brand-named-select") as HTMLSelectElement).value = clean;
+  const btnDel = document.getElementById("btn-delete-named-brand") as HTMLButtonElement | null;
+  if (btnDel) btnDel.hidden = false;
+  showToast("success", `Membrete '${clean}' guardado en este perfil.`);
+});
+
+document.getElementById("btn-delete-named-brand")?.addEventListener("click", async () => {
+  if (!activeModuleId || !activePrintProfile) return;
+  const sel = document.getElementById("brand-named-select") as HTMLSelectElement | null;
+  const name = sel?.value;
+  if (!name) return;
+  const nextNamed = { ...(activePrintProfile.named_brandings ?? {}) };
+  delete nextNamed[name];
+  activePrintProfile = { ...activePrintProfile, named_brandings: nextNamed };
+  await invoke("save_print_profile", {
+    moduleId: activeModuleId,
+    profileId: activeProfileId,
+    profile: activePrintProfile,
+  });
+  renderNamedBrandingsSelect(activePrintProfile);
+  showToast("info", `Membrete '${name}' eliminado.`);
+});
+
+// #479: Export currently previewed Typst page as PNG image
+document.getElementById("btn-preview-export-png")?.addEventListener("click", () => {
+  const img = elPreviewPagesContainer.querySelector<HTMLImageElement>(".preview-page-img");
+  if (!img || !img.complete || img.naturalWidth === 0) {
+    showToast("warning", "Primero generá una vista previa para exportar la página como PNG.");
+    return;
+  }
+  const scale = 2;
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, img.naturalWidth * scale);
+  canvas.height = Math.max(1, img.naturalHeight * scale);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  const url = canvas.toDataURL("image/png");
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${(activePrintJob?.suggested_name ?? "pagina").replace(/\.pdf$/i, "")}-p1.png`;
+  a.click();
+  showToast("success", "Página actual exportada como imagen PNG.");
+});
+
+// #480: Visual catalog of built-in @platform/* templates with sample data
+document.getElementById("btn-tpl-catalog-preview")?.addEventListener("click", async () => {
+  const sel = document.getElementById("tpl-catalog-select") as HTMLSelectElement | null;
+  const tplId = sel?.value || "@platform/report:1.0";
+  const previewBox = document.getElementById("tpl-live-preview");
+  const errEl = document.getElementById("tpl-live-error");
+  if (!previewBox) return;
+  try {
+    const res = await invoke<{ pages: PreviewPage[]; page_count: number; compile_ms: number }>(
+      "preview_builtin_template_sample_cmd",
+      { templateId: tplId }
+    );
+    if (errEl) errEl.hidden = true;
+    const badge = document.getElementById("tpl-compile-time-badge");
+    if (badge) {
+      badge.textContent = `${res.compile_ms} ms (${tplId})`;
+      badge.hidden = false;
+    }
+    const host = createSafeSvgPreviewHost(document, previewBox);
+    host.renderPages(res.pages, res.page_count);
+  } catch (e: any) {
+    if (errEl) {
+      errEl.textContent = e?.message ?? String(e);
+      errEl.hidden = false;
+    }
+  }
+});
+
+// #484 & #485: Private files extension stats & 7-day temporary trash
+async function refreshPrivateFilesStatsAndTrash(modId: string, pid: string) {
+  const statsBox = document.getElementById("private-files-type-stats");
+  if (statsBox) {
+    statsBox.replaceChildren();
+    const stats = await invoke<
+      Array<{ extension: string; file_count: number; total_bytes: number }>
+    >("get_private_files_type_stats_cmd", { moduleId: modId, profileId: pid }).catch(() => []);
+    for (const s of stats.slice(0, 8)) {
+      const pill = document.createElement("span");
+      pill.className = "badge";
+      pill.textContent = `${s.extension}: ${s.file_count} (${formatBytes(s.total_bytes)})`;
+      statsBox.appendChild(pill);
+    }
+  }
+  const trashUl = document.getElementById("private-trash-list");
+  if (trashUl) {
+    trashUl.replaceChildren();
+    const trash = await invoke<
+      Array<{ trash_id: string; original_key: string; size_bytes: number; deleted_at: string }>
+    >("list_private_trash_cmd", { moduleId: modId, profileId: pid }).catch(() => []);
+    if (trash.length === 0) {
+      const li = document.createElement("li");
+      li.className = "muted";
+      li.textContent = "La papelera temporal está vacía.";
+      trashUl.appendChild(li);
+    } else {
+      for (const item of trash) {
+        const li = document.createElement("li");
+        li.className = "profile-row";
+        const span = document.createElement("span");
+        span.textContent = `${item.original_key} · ${formatBytes(item.size_bytes)} · borrado ${new Date(item.deleted_at).toLocaleDateString("es-AR")}`;
+        const btnRest = document.createElement("button");
+        btnRest.type = "button";
+        btnRest.className = "btn btn-sm btn-primary";
+        btnRest.textContent = "Restaurar";
+        btnRest.addEventListener("click", async () => {
+          try {
+            const key = await invoke<string>("restore_private_file_from_trash_cmd", {
+              moduleId: modId,
+              profileId: pid,
+              trashId: item.trash_id,
+            });
+            showToast("success", `Archivo '${key}' restaurado desde la papelera.`);
+            await refreshDataModal();
+          } catch (e: any) {
+            showToast("error", e?.message ?? String(e));
+          }
+        });
+        li.append(span, btnRest);
+        trashUl.appendChild(li);
+      }
+    }
+  }
+}
+
+// #486 & #487: Multiple signed registry.json subscriptions & update checker
+function renderRegistrySubscriptionsList() {
+  const ul = document.getElementById("registry-subs-list");
+  if (!ul) return;
+  ul.replaceChildren();
+  const subs = hostSettings.registry_subscriptions ?? [];
+  if (subs.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "Sin catálogos firmados suscriptos todavía.";
+    ul.appendChild(li);
+    return;
+  }
+  subs.forEach((s, idx) => {
+    const li = document.createElement("li");
+    li.className = "profile-row";
+    const span = document.createElement("span");
+    span.textContent = `${s.label} — ${s.url} (clave ${s.pubkey.slice(0, 12)}…)`;
+    const btnRem = document.createElement("button");
+    btnRem.type = "button";
+    btnRem.className = "btn btn-sm btn-ghost";
+    btnRem.textContent = "Quitar";
+    btnRem.addEventListener("click", async () => {
+      const next = (hostSettings.registry_subscriptions ?? []).filter((_, i) => i !== idx);
+      hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+        settings: { ...hostSettings, registry_subscriptions: next },
+      });
+      renderRegistrySubscriptionsList();
+    });
+    li.append(span, btnRem);
+    ul.appendChild(li);
+  });
+}
+
+document.getElementById("btn-add-reg-sub")?.addEventListener("click", async () => {
+  const label = (document.getElementById("sub-label-in") as HTMLInputElement | null)?.value.trim() ?? "";
+  const url = (document.getElementById("sub-url-in") as HTMLInputElement | null)?.value.trim() ?? "";
+  const pubkey = (document.getElementById("sub-pubkey-in") as HTMLInputElement | null)?.value.trim() ?? "";
+  if (!label || !url.startsWith("https://") || !pubkey) {
+    showToast("warning", "Completá nombre, URL https://.../registry.json y clave pública minisign.");
+    return;
+  }
+  const next = [...(hostSettings.registry_subscriptions ?? []), { label, url, pubkey }];
+  hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+    settings: { ...hostSettings, registry_subscriptions: next },
+  });
+  (document.getElementById("sub-label-in") as HTMLInputElement).value = "";
+  (document.getElementById("sub-url-in") as HTMLInputElement).value = "";
+  (document.getElementById("sub-pubkey-in") as HTMLInputElement).value = "";
+  renderRegistrySubscriptionsList();
+  showToast("success", `Catálogo '${label}' agregado.`);
+});
+
+document.getElementById("btn-check-reg-updates")?.addEventListener("click", async () => {
+  const box = document.getElementById("reg-updates-box");
+  if (!box) return;
+  try {
+    const updates = await invoke<
+      Array<{
+        registry_label: string;
+        module_id: string;
+        name: string;
+        installed_version: string;
+        available_version: string;
+        download_url: string;
+      }>
+    >("check_subscribed_registries_updates_cmd");
+    box.replaceChildren();
+    if (updates.length === 0) {
+      box.textContent = "Todas tus aplicaciones están al día según los catálogos firmados configurados ✓";
+    } else {
+      for (const u of updates) {
+        const row = document.createElement("div");
+        row.className = "profile-row";
+        row.textContent = `${u.name} (${u.module_id}): v${u.installed_version} → v${u.available_version} [${u.registry_label}]`;
+        box.appendChild(row);
+      }
+    }
+    box.hidden = false;
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #489: Visual corporate proxy assistant
+document.getElementById("btn-run-proxy-assistant")?.addEventListener("click", async () => {
+  const box = document.getElementById("proxy-assistant-box");
+  if (!box) return;
+  try {
+    const diag = await invoke<{
+      online: boolean;
+      proxy_detected: boolean;
+      proxy_reachable?: boolean;
+      detail: string;
+    }>("diagnose_network_connectivity");
+    box.replaceChildren();
+    const lines = [
+      `Estado general: ${diag.online ? "En línea ✓" : "Sin conexión"}`,
+      `Proxy corporativo detectado: ${diag.proxy_detected ? "Sí" : "No"}`,
+      diag.proxy_detected
+        ? diag.proxy_reachable === false
+          ? "Recomendación: El proxy configurado en el SO no responde. Verificá tu VPN o activá el modo Sin conexión."
+          : "Recomendación: Proxy alcanzable. paltaforma usa los certificados raíz del SO (rustls-platform-verifier) automáticamente."
+        : "Recomendación: Conexión directa. Si trabajás en red cerrada, configurá un espejo Pyodide o importá un bundle offline.",
+      `Detalle: ${diag.detail}`,
+    ];
+    for (const ln of lines) {
+      const p = document.createElement("div");
+      p.textContent = ln;
+      box.appendChild(p);
+    }
+  } catch (e: any) {
+    box.textContent = `No se pudo diagnosticar el proxy: ${e?.message ?? String(e)}`;
+  }
+});
+
+// #490, #493, #494, #495: Render Fase 10 panels inside Host Preferences
+function renderFase10PrefsPanels() {
+  renderMacrosList();
+  renderRegistrySubscriptionsList();
+
+  // #457 populate deep-link app select
+  const dlAppSel = document.getElementById("dl-gen-app") as HTMLSelectElement | null;
+  if (dlAppSel) {
+    dlAppSel.replaceChildren();
+    for (const m of modules) {
+      const opt = document.createElement("option");
+      opt.value = m.module_id;
+      opt.textContent = `${m.name} (${m.module_id})`;
+      dlAppSel.appendChild(opt);
+    }
+    syncDeepLinkBuilderUi();
+  }
+
+  // #473 monthly integrity status
+  const st = document.getElementById("monthly-sqlite-status");
+  if (st) {
+    st.textContent = hostSettings.last_monthly_integrity_check
+      ? `Última verificación mensual: ${new Date(hostSettings.last_monthly_integrity_check).toLocaleString("es-AR")}`
+      : "Aún no se ejecutó una verificación mensual completa.";
+  }
+
+  // #490 Local privacy report (100% offline)
+  const privBox = document.getElementById("local-privacy-report-box");
+  if (privBox) {
+    privBox.replaceChildren();
+    const withNet = modules.filter((m) => Boolean(m.granted_scopes.net)).length;
+    const withSidecar = modules.filter(
+      (m) => (m.granted_scopes.sidecar?.allowed_sidecars?.length ?? 0) > 0
+    ).length;
+    const totalLaunches = Object.values(hostSettings.launch_counts ?? {}).reduce((a, b) => a + b, 0);
+    const items = [
+      `Apps instaladas: ${modules.length} (${modules.length - withNet} 100% sin red, ${withNet} con red acotada, ${withSidecar} con sidecar).`,
+      `Inicios registrados localmente: ${totalLaunches} · Telemetría enviada afuera: 0 bytes.`,
+      `Auto-respaldo: ${hostSettings.auto_backup_dir ? "Configurado ✓" : "Sin carpeta automática"} (retención GFS: ${hostSettings.auto_backup_retention ?? 5} copias).`,
+      `Modo privacidad estricta: ${hostSettings.strict_privacy_confirm ? "Activado" : "Estándar"} · Auditoría red 7d: ${hostSettings.persist_net_audit_7d ? "Activa" : "Solo sesión"}.`,
+    ];
+    for (const txt of items) {
+      const d = document.createElement("div");
+      d.textContent = `• ${txt}`;
+      privBox.appendChild(d);
+    }
+  }
+
+  // #493 Automatic sidecars health check on opening Preferences
+  const scHealthBox = document.getElementById("sidecars-health-list");
+  if (scHealthBox) {
+    scHealthBox.replaceChildren();
+    void invoke<
+      Array<{ name: string; exists: boolean; sha256_ok: boolean; detail: string }>
+    >("check_registered_sidecars_health_cmd")
+      .then((rows) => {
+        if (rows.length === 0) return;
+        for (const r of rows) {
+          const d = document.createElement("div");
+          d.className = r.exists && r.sha256_ok ? "muted" : "warning-box";
+          d.textContent = `${r.exists && r.sha256_ok ? "✓" : "⚠"} Sidecar '${r.name}': ${r.detail}`;
+          scHealthBox.appendChild(d);
+        }
+      })
+      .catch(() => {});
+  }
+
+  // #494 Keyboard Focus Debugger checkbox state
+  const focusDbg = document.getElementById("pref-focus-debugger") as HTMLInputElement | null;
+  if (focusDbg) {
+    focusDbg.checked = document.documentElement.dataset.focusDebug === "true";
+  }
+
+  // #495 Action response time history (last 50 events)
+  const perfBox = document.getElementById("action-perf-history-box");
+  if (perfBox) {
+    perfBox.replaceChildren();
+    if (actionPerfHistory.length === 0) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "Todavía no se ejecutaron acciones en esta sesión.";
+      perfBox.appendChild(p);
+    } else {
+      const avg = Math.round(
+        actionPerfHistory.reduce((acc, x) => acc + x.duration_ms, 0) / actionPerfHistory.length
+      );
+      const summary = document.createElement("strong");
+      summary.textContent = `Últimos ${actionPerfHistory.length} evento(s) · Promedio: ${avg} ms`;
+      perfBox.appendChild(summary);
+      for (const ev of actionPerfHistory.slice(0, 15)) {
+        const row = document.createElement("div");
+        row.className = "muted";
+        row.style.fontSize = "0.82rem";
+        row.textContent = `[${ev.at}] ${ev.module_id}.${ev.action} — ${ev.duration_ms} ms ${ev.ok ? "✓" : "✗"}`;
+        perfBox.appendChild(row);
+      }
+    }
+  }
+}
+
+// #494: Live toggle for Keyboard Focus Debugger
+document.getElementById("pref-focus-debugger")?.addEventListener("change", (e) => {
+  const enabled = (e.target as HTMLInputElement).checked;
+  document.documentElement.dataset.focusDebug = enabled ? "true" : "false";
+});
+
+// #452: What's New dialog after host upgrade
+async function maybeShowWhatsNewDialog() {
+  if (hostSettings.last_seen_host_version === CURRENT_HOST_WHATS_NEW_VERSION) return;
+  const dlg = document.getElementById("whats-new-dialog") as HTMLDialogElement | null;
+  const verEl = document.getElementById("whats-new-version");
+  const listEl = document.getElementById("whats-new-list");
+  if (!dlg || !listEl) return;
+  const isFirstInstall = !hostSettings.last_seen_host_version;
+  hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+    settings: { ...hostSettings, last_seen_host_version: CURRENT_HOST_WHATS_NEW_VERSION },
+  }).catch(() => hostSettings);
+  if (isFirstInstall) return;
+  if (verEl) verEl.textContent = `Actualizaste a paltaforma ${CURRENT_HOST_WHATS_NEW_VERSION}`;
+  listEl.replaceChildren();
+  const notes = [
+    "Barra lateral colapsable para cambiar entre apps abiertas en 1 clic.",
+    "Vistas declarativas Kanban, Calendario mensual, Firma táctil y Presentación de diapositivas Markdown.",
+    "Migración completa de equipo (.paltamaster), papelera temporal de 7 días y verificación mensual SQLite.",
+    "Suscripciones a múltiples catálogos firmados con minisign y modo portátil USB.",
+  ];
+  for (const n of notes) {
+    const li = document.createElement("li");
+    li.textContent = n;
+    listEl.appendChild(li);
+  }
+  dlg.showModal();
+}
+
+// #492: First-run 3-step onboarding wizard
+let onboardingBackupDir: string | null = null;
+function openOnboardingWizard() {
+  const dlg = document.getElementById("onboarding-dialog") as HTMLDialogElement | null;
+  if (!dlg || dlg.open) return;
+  (document.getElementById("onboard-theme") as HTMLSelectElement).value = hostSettings.theme;
+  (document.getElementById("onboard-density") as HTMLSelectElement).value = hostSettings.density;
+  dlg.showModal();
+}
+
+document.getElementById("btn-onboard-pick-backup")?.addEventListener("click", async () => {
+  try {
+    const dir = await invoke<string | null>("pick_auto_backup_dir_dialog");
+    if (dir) {
+      onboardingBackupDir = dir;
+      const lbl = document.getElementById("onboard-backup-label");
+      if (lbl) lbl.textContent = "Carpeta configurada ✓";
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+document.getElementById("btn-onboard-skip")?.addEventListener("click", async () => {
+  const dlg = document.getElementById("onboarding-dialog") as HTMLDialogElement | null;
+  dlg?.close();
+  hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+    settings: {
+      ...hostSettings,
+      onboarding_completed: true,
+      last_seen_host_version: CURRENT_HOST_WHATS_NEW_VERSION,
+    },
+  }).catch(() => hostSettings);
+});
+document.getElementById("btn-onboard-finish")?.addEventListener("click", async () => {
+  const dlg = document.getElementById("onboarding-dialog") as HTMLDialogElement | null;
+  const theme = (document.getElementById("onboard-theme") as HTMLSelectElement).value as GlobalSettings["theme"];
+  const density = (document.getElementById("onboard-density") as HTMLSelectElement).value as GlobalSettings["density"];
+  hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+    settings: {
+      ...hostSettings,
+      theme,
+      density,
+      auto_backup_dir: onboardingBackupDir ?? hostSettings.auto_backup_dir,
+      onboarding_completed: true,
+      last_seen_host_version: CURRENT_HOST_WHATS_NEW_VERSION,
+    },
+  }).catch(() => hostSettings);
+  applyHostAppearance(hostSettings);
+  dlg?.close();
+  showToast("success", "¡Listo! Tu entorno paltaforma quedó configurado.");
 });

@@ -11,9 +11,19 @@
     <div id="app" class="shell">
       <header class="topbar">
         <div class="topbar-left">
+          <button
+            id="btn-toggle-sidebar"
+            type="button"
+            class="btn btn-sm btn-ghost"
+            aria-pressed="false"
+            title="Mostrar u ocultar barra lateral de apps abiertas"
+          >
+            ☰
+          </button>
           <img id="brand-icon" src="/icon.png" alt="" class="brand-icon" width="24" height="24" />
           <button id="btn-home" type="button" class="btn btn-sm btn-ghost" data-i18n="topbar.apps" title="Ir a Apps (clic derecho: favoritas y recientes)">Apps</button>
           <span id="active-app-title" class="app-title">paltaforma</span>
+          <span id="portable-mode-badge" class="badge" title="Ejecutando en modo portátil (datos en carpeta local)" hidden>USB · Portátil</span>
           <span id="app-breadcrumb" class="app-breadcrumb muted" hidden></span>
           <button id="btn-dev-reload" type="button" class="btn btn-sm badge-dev" title="Recargar carpeta local (Ctrl+R)" hidden>
             DEV · Recargar
@@ -107,6 +117,14 @@
       </div>
 
       <main id="workspace" class="workspace" tabindex="-1">
+        <aside id="open-apps-sidebar" class="open-apps-sidebar" aria-label="Aplicaciones abiertas" hidden>
+          <div class="sidebar-head">
+            <strong>Abiertas</strong>
+            <button id="btn-close-sidebar" type="button" class="btn btn-sm btn-ghost" aria-label="Cerrar barra lateral">×</button>
+          </div>
+          <ul id="open-apps-sidebar-list" class="sidebar-apps-list"></ul>
+        </aside>
+        <div class="workspace-main">
         <section id="launcher-view" aria-label="Menú lanzador">
           <div id="offline-launcher-banner" class="banner banner-warn" hidden>
             <span>⊘ Modo sin conexión global activo: las apps solo usarán datos locales y caché.</span>
@@ -134,11 +152,20 @@
                 id="launcher-search"
                 type="search"
                 class="search-input"
-                placeholder="Buscá por nombre, categoría o palabra clave..."
-                aria-label="Buscar aplicaciones"
+                placeholder="Buscá por nombre, vista o perfil..."
+                aria-label="Buscar aplicaciones, vistas y perfiles"
               />
+              <button
+                id="btn-export-personal-catalog"
+                type="button"
+                class="btn btn-sm btn-ghost"
+                title="Exportar tu lista de aplicaciones instaladas y versiones (.json)"
+              >
+                Exportar catálogo
+              </button>
             </div>
           </div>
+          <div id="launcher-global-results" class="launcher-global-results" hidden aria-label="Resultados globales de apps, vistas y perfiles"></div>
           <div id="recent-section" class="recent-section" hidden>
             <h2 class="section-subtitle">Abiertas recientemente</h2>
             <div id="recent-list" class="recent-list"></div>
@@ -187,6 +214,7 @@
             <div id="app-content-secondary" class="app-content app-content-secondary" hidden></div>
           </div>
         </section>
+        </div>
       </main>
 
       <footer id="status-bar" class="status-bar" role="contentinfo" aria-label="Barra de estado">
@@ -282,7 +310,8 @@
     <!-- Local package install consent modal -->
     <dialog id="install-dialog" aria-labelledby="install-title">
       <h1 id="install-title">Instalar aplicación local</h1>
-      <p class="warning-box">
+      <p id="install-sig-badge" class="badge-verified-box" hidden></p>
+      <p id="install-unsigned-warning" class="warning-box">
         Aviso de seguridad: este paquete .palta local no tiene firma criptográfica. Instalalo solo si confiás en su origen.
       </p>
       <div id="install-summary"></div>
@@ -429,6 +458,7 @@
           </select>
         </label>
         <button id="btn-preview-print" type="button" class="btn btn-sm">Imprimir</button>
+        <button id="btn-preview-export-png" type="button" class="btn btn-sm" title="Exportar página actual como imagen PNG">Guardar PNG</button>
         <button id="btn-preview-export" type="button" class="btn btn-primary btn-sm">Guardar PDF</button>
       </div>
 
@@ -503,6 +533,16 @@
           </div>
 
           <hr />
+          <div class="inline-actions" style="flex-wrap: wrap; align-items: flex-end">
+            <label class="form-field" style="flex: 1; min-width: 170px">
+              <span>Membretes guardados del perfil</span>
+              <select id="brand-named-select">
+                <option value="">Actual (predeterminado)</option>
+              </select>
+            </label>
+            <button id="btn-save-named-brand" type="button" class="btn btn-sm">Guardar membrete como…</button>
+            <button id="btn-delete-named-brand" type="button" class="btn btn-sm btn-ghost" hidden>Borrar guardado</button>
+          </div>
           <label class="form-field">
             <span>Organización / Titular</span>
             <input id="brand-org" type="text" placeholder="Ej.: Estudio Pérez & Asoc." />
@@ -526,6 +566,20 @@
               <button id="btn-remove-logo" type="button" class="btn btn-sm btn-ghost" hidden>
                 Quitar logo
               </button>
+            </div>
+            <div class="inline-actions" style="flex-wrap: wrap; margin-top: 0.35rem">
+              <label class="inline-option">
+                <span>Alineación logo</span>
+                <select id="brand-logo-align">
+                  <option value="left">Izquierda</option>
+                  <option value="center">Centrado</option>
+                  <option value="right">Derecha</option>
+                </select>
+              </label>
+              <label class="inline-option">
+                <span>Altura logo (<output id="brand-logo-height-out">14</output> mm)</span>
+                <input id="brand-logo-height" type="range" min="6" max="32" step="1" value="14" style="width: 96px" />
+              </label>
             </div>
           </div>
           <div class="form-field">
@@ -760,6 +814,9 @@
             <button id="btn-cleanup-orphan-dbs" type="button" class="btn btn-sm" title="Eliminar carpetas/archivos .db huérfanos de perfiles ya borrados">
               Limpiar huérfanos (.db)
             </button>
+            <button id="btn-export-sqlite-schema" type="button" class="btn btn-sm" title="Exportar CREATE TABLE + conteos de filas como Markdown para auditorías">
+              Exportar esquema DDL (.md)
+            </button>
           </div>
           <div id="wal-health-banner" class="warning-box inline-actions" style="justify-content: space-between" hidden>
             <span id="wal-health-text"></span>
@@ -952,7 +1009,12 @@
               </select>
             </div>
           </div>
+          <div id="private-files-type-stats" class="inline-actions" style="flex-wrap: wrap"></div>
           <ul id="private-files-list" class="profiles-list"></ul>
+          <details class="branding-details">
+            <summary>Papelera temporal de archivos privados (retención 7 días)</summary>
+            <ul id="private-trash-list" class="profiles-list" style="margin-top: 0.45rem"></ul>
+          </details>
 
           <hr />
           <section id="exchange-links-section" class="stack">
@@ -1092,6 +1154,21 @@
                 Importar paquete (.zip)
               </button>
             </div>
+          </div>
+          <div class="inline-actions" style="flex-wrap: wrap">
+            <select id="tpl-catalog-select" aria-label="Catálogo visual de plantillas integradas">
+              <option value="@platform/report:1.0">@platform/report:1.0 (Informe + portada/TOC)</option>
+              <option value="@platform/table-summary:1.0">@platform/table-summary:1.0 (Tabla resumen)</option>
+              <option value="@platform/receipt:1.0">@platform/receipt:1.0 (Recibo / Comprobante)</option>
+              <option value="@platform/certificate:1.0">@platform/certificate:1.0 (Certificado)</option>
+              <option value="@platform/invoice-ar:1.0">@platform/invoice-ar:1.0 (Presupuesto / Remito AR)</option>
+              <option value="@platform/label-grid:1.0">@platform/label-grid:1.0 (Grilla etiquetas)</option>
+              <option value="@platform/catalog:1.0">@platform/catalog:1.0 (Catálogo de precios)</option>
+              <option value="@platform/letter-official:1.0">@platform/letter-official:1.0 (Nota formal)</option>
+            </select>
+            <button id="btn-tpl-catalog-preview" type="button" class="btn btn-sm">
+              Ver muestra @platform/*
+            </button>
           </div>
           <ul id="templates-list" class="profiles-list"></ul>
           <div class="inline-actions" style="flex-wrap: wrap">
@@ -1360,6 +1437,14 @@
               <option value="terracota">Terracota cálido</option>
             </select>
           </label>
+          <div class="inline-actions" style="flex-wrap: wrap">
+            <button id="btn-load-custom-theme" type="button" class="btn btn-sm">
+              Cargar tema corporativo (theme.json)
+            </button>
+            <button id="btn-clear-custom-theme" type="button" class="btn btn-sm btn-ghost">
+              Quitar tema custom
+            </button>
+          </div>
           <label class="form-field">
             <span>Densidad de interfaz</span>
             <select id="pref-density">
@@ -1391,6 +1476,10 @@
           <label class="inline-option">
             <input id="pref-high-contrast" type="checkbox" />
             <span>Modo alto contraste (WCAG AAA)</span>
+          </label>
+          <label class="inline-option">
+            <input id="pref-focus-debugger" type="checkbox" />
+            <span>Depurador visual de foco de teclado (resalta recorrido Tab para auditoría a11y)</span>
           </label>
           <label class="inline-option">
             <input id="pref-vim-nav" type="checkbox" />
@@ -1525,6 +1614,60 @@
             <button id="btn-export-mirrors" type="button" class="btn btn-sm">Exportar espejos JSON</button>
             <button id="btn-import-mirrors" type="button" class="btn btn-sm">Importar espejos JSON</button>
           </div>
+
+          <details class="branding-details">
+            <summary>Migración completa de equipo (.paltamaster) y verificación mensual SQLite</summary>
+            <div class="stack" style="margin-top: 0.45rem">
+              <label class="form-field">
+                <span>Contraseña opcional de cifrado para paquete maestro (.paltamaster)</span>
+                <input id="master-migration-pass" type="password" autocomplete="off" placeholder="Recomendado si cambiás de PC" />
+              </label>
+              <div class="inline-actions" style="flex-wrap: wrap">
+                <button id="btn-master-export" type="button" class="btn btn-sm btn-primary">
+                  Empaquetar todo paltaforma (.paltamaster)
+                </button>
+                <button id="btn-master-restore" type="button" class="btn btn-sm">
+                  Restaurar desde .paltamaster
+                </button>
+                <button id="btn-monthly-sqlite-sweep" type="button" class="btn btn-sm">
+                  Verificación mensual SQLite
+                </button>
+              </div>
+              <p id="monthly-sqlite-status" class="muted" style="margin: 0; font-size: 0.82rem"></p>
+            </div>
+          </details>
+
+          <details class="branding-details">
+            <summary>Macros locales encadenadas (lanzables desde Ctrl+K)</summary>
+            <div class="stack" style="margin-top: 0.45rem">
+              <ul id="macros-list" class="profiles-list"></ul>
+              <div class="inline-actions" style="flex-wrap: wrap">
+                <input id="macro-name-in" type="text" placeholder="Nombre (ej.: Cierre diario)" style="flex: 1; min-width: 130px" />
+                <input id="macro-steps-in" type="text" placeholder="Pasos separados por coma: backup, offline, print, diag" style="flex: 2; min-width: 190px" />
+                <button id="btn-add-macro" type="button" class="btn btn-sm">Agregar macro</button>
+              </div>
+            </div>
+          </details>
+
+          <details class="branding-details">
+            <summary>Generador visual de enlaces paltaforma://</summary>
+            <div class="stack" style="margin-top: 0.45rem">
+              <div class="inline-actions" style="flex-wrap: wrap">
+                <select id="dl-gen-app" aria-label="App para enlace" style="flex: 1; min-width: 120px"></select>
+                <input id="dl-gen-profile" type="text" placeholder="Perfil (ej.: default)" style="width: 115px" />
+                <input id="dl-gen-tab" type="text" placeholder="Vista/Tab (opcional)" style="width: 125px" />
+                <label class="inline-option">
+                  <input id="dl-gen-safe" type="checkbox" />
+                  <span>Modo seguro</span>
+                </label>
+              </div>
+              <div class="inline-actions">
+                <input id="dl-gen-output" type="text" readonly style="flex: 1" />
+                <button id="btn-dl-gen-copy" type="button" class="btn btn-sm">Copiar</button>
+                <button id="btn-dl-gen-test" type="button" class="btn btn-sm btn-primary">Probar ahora</button>
+              </div>
+            </div>
+          </details>
         </div>
 
         <div class="stack">
@@ -1552,6 +1695,43 @@
           <details class="branding-details">
             <summary>Telemetría local de estabilidad (crashes y timeouts)</summary>
             <div id="stability-telemetry-list" class="stack" style="margin-top: 0.45rem"></div>
+          </details>
+
+          <details class="branding-details">
+            <summary>Informe de privacidad local (resumen de uso, permisos y respaldos)</summary>
+            <div id="local-privacy-report-box" class="stack" style="margin-top: 0.45rem"></div>
+          </details>
+
+          <details class="branding-details">
+            <summary>Monitor histórico de tiempos de respuesta (últimos 50 eventos)</summary>
+            <div id="action-perf-history-box" class="stack" style="margin-top: 0.45rem"></div>
+          </details>
+
+          <details class="branding-details">
+            <summary>Suscripciones a catálogos firmados (registry.json + minisign)</summary>
+            <div class="stack" style="margin-top: 0.45rem">
+              <ul id="registry-subs-list" class="profiles-list"></ul>
+              <div class="inline-actions" style="flex-wrap: wrap">
+                <input id="sub-label-in" type="text" placeholder="Nombre (ej.: Catálogo Interno)" style="flex: 1; min-width: 120px" />
+                <input id="sub-url-in" type="url" placeholder="https://.../registry.json" style="flex: 2; min-width: 170px" />
+                <input id="sub-pubkey-in" type="text" placeholder="Clave pública minisign (Base64)" style="flex: 2; min-width: 170px" />
+                <button id="btn-add-reg-sub" type="button" class="btn btn-sm">Suscribir</button>
+                <button id="btn-check-reg-updates" type="button" class="btn btn-sm btn-primary">Buscar actualizaciones</button>
+              </div>
+              <div id="reg-updates-box" class="inspect-box" hidden></div>
+            </div>
+          </details>
+
+          <details class="branding-details">
+            <summary>Asistente visual para entornos con proxy corporativo</summary>
+            <div class="stack" style="margin-top: 0.45rem">
+              <div class="inline-actions">
+                <button id="btn-run-proxy-assistant" type="button" class="btn btn-sm">Diagnosticar proxy y certificados</button>
+              </div>
+              <div id="proxy-assistant-box" class="inspect-box muted">
+                Ejecutá el asistente para detectar HTTPS_PROXY, conectividad TLS y recomendaciones sin editar variables a ciegas.
+              </div>
+            </div>
           </details>
 
           <div class="inline-actions" style="justify-content: space-between">
@@ -1631,6 +1811,7 @@
           <p id="dev-dir-status" class="muted"></p>
 
           <h2>Registro de sidecars (sidecars.json)</h2>
+          <div id="sidecars-health-list" class="stack"></div>
           <ul id="sidecars-list" class="profiles-list"></ul>
           <div class="inline-actions">
             <input id="sidecar-name-in" type="text" placeholder="Nombre sidecar" style="width: 130px" />
@@ -1814,6 +1995,51 @@
       <form method="dialog" class="dialog-actions">
         <button value="close" class="btn" autofocus>Cerrar</button>
       </form>
+    </dialog>
+
+    <!-- What's New modal (Fase 10 #452) -->
+    <dialog id="whats-new-dialog" aria-labelledby="whats-new-title">
+      <h1 id="whats-new-title">Novedades de paltaforma</h1>
+      <p id="whats-new-version" class="muted"></p>
+      <ul id="whats-new-list" class="stack" style="padding-left: 1.2rem"></ul>
+      <form method="dialog" class="dialog-actions">
+        <button value="close" class="btn btn-primary" autofocus>¡Genial, empecemos!</button>
+      </form>
+    </dialog>
+
+    <!-- First-run Onboarding wizard (Fase 10 #492) -->
+    <dialog id="onboarding-dialog" aria-labelledby="onboarding-title">
+      <h1 id="onboarding-title">¡Bienvenido a paltaforma!</h1>
+      <p class="muted">Dejemos tu entorno listo en 3 pasos rápidos. Podés cambiar todo después en Preferencias.</p>
+      <div class="stack">
+        <label class="form-field">
+          <span>1. Elegí tu tema visual preferido</span>
+          <select id="onboard-theme">
+            <option value="system">Seguir al sistema</option>
+            <option value="light">Claro</option>
+            <option value="dark">Oscuro</option>
+            <option value="sepia">Sepia / Cálido</option>
+          </select>
+        </label>
+        <label class="form-field">
+          <span>2. Elegí la densidad de interfaz</span>
+          <select id="onboard-density">
+            <option value="comfortable">Cómoda (recomendada)</option>
+            <option value="compact">Compacta</option>
+          </select>
+        </label>
+        <div class="form-field">
+          <span>3. Carpeta de auto-respaldos (opcional)</span>
+          <div class="inline-actions">
+            <button id="btn-onboard-pick-backup" type="button" class="btn btn-sm">Elegir carpeta…</button>
+            <span id="onboard-backup-label" class="muted">Sin elegir (podés configurarla luego)</span>
+          </div>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button id="btn-onboard-skip" type="button" class="btn">Omitir por ahora</button>
+        <button id="btn-onboard-finish" type="button" class="btn btn-primary">Guardar y empezar</button>
+      </div>
     </dialog>
 
     <script type="module" src="/src/main.ts"></script>

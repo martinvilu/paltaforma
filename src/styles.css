@@ -3675,3 +3675,308 @@ mark.table-search-mark {
     animation: none !important;
   }
 }
+
+/* ===== Fase 10 QoL (#451–#495) ===== */
+.workspace {
+  display: flex;
+  gap: 0.75rem;
+  align-items: stretch;
+}
+
+.workspace-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.open-apps-sidebar {
+  width: 210px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border);
+  padding-right: 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.open-apps-sidebar[hidden] {
+  display: none;
+}
+
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.85rem;
+}
+
+.sidebar-apps-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.sidebar-app-btn {
+  width: 100%;
+  text-align: left;
+  justify-content: flex-start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-app-btn.is-active {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 14%, var(--surface));
+  font-weight: 600;
+}
+
+.launcher-global-results {
+  margin: 0.5rem 0 0.85rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.global-result-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.32rem 0.5rem;
+  border-radius: 6px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  width: 100%;
+}
+
+.global-result-item:hover,
+.global-result-item:focus-visible {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 10%, var(--surface));
+}
+
+.badge-verified-box {
+  padding: 0.6rem 0.8rem;
+  border-radius: var(--radius);
+  border: 1px solid #2d6a4f;
+  background: color-mix(in srgb, #2d6a4f 12%, var(--surface));
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* #461 Kanban board */
+.kanban-board {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 0.85rem;
+  align-items: start;
+}
+
+.kanban-column {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-height: 160px;
+}
+
+.kanban-col-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.kanban-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.kanban-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.55rem 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.kanban-card[draggable="true"] {
+  cursor: grab;
+}
+
+.kanban-card-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.25rem;
+  margin-top: 0.2rem;
+}
+
+/* #462 Calendar view */
+.calendar-view {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.calendar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.calendar-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.calendar-dow {
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-align: center;
+  color: var(--muted);
+  padding: 0.25rem;
+}
+
+.calendar-cell {
+  min-height: 76px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.3rem;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+}
+
+.calendar-cell.is-empty {
+  background: transparent;
+  border-style: dashed;
+  opacity: 0.45;
+}
+
+.calendar-day-num {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.calendar-event-pill {
+  font-size: 0.75rem;
+  text-align: left;
+  padding: 0.16rem 0.32rem;
+  border-radius: 4px;
+  border: 1px solid var(--primary);
+  background: color-mix(in srgb, var(--primary) 14%, var(--surface));
+  color: var(--text);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* #463 Signature Pad */
+.signature-pad-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.signature-pad-canvas {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: #ffffff;
+  touch-action: none;
+  cursor: crosshair;
+  max-width: 100%;
+}
+
+/* #465 Row diff drawer */
+.row-compare-diff {
+  margin-top: 0.65rem;
+  padding: 0.75rem;
+  border: 1px solid var(--primary);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.row-compare-diff td.is-diff {
+  background: color-mix(in srgb, #d97706 18%, transparent);
+  font-weight: 600;
+}
+
+/* #466 Markdown slides overlay */
+.md-slides-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  background: var(--bg);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  padding: 1.5rem 2rem;
+  gap: 1rem;
+}
+
+.md-slides-stage {
+  flex: 1;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  max-width: 920px;
+  margin: 0 auto;
+  width: 100%;
+  font-size: 1.2rem;
+}
+
+.md-slides-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid var(--border);
+  padding-top: 0.75rem;
+}
+
+/* #468 Markdown paragraph focus mode */
+.md-editor-wrap.is-focus-mode .md-preview-pane > * {
+  opacity: 0.35;
+  transition: opacity 0.15s ease;
+}
+
+.md-editor-wrap.is-focus-mode .md-preview-pane > .is-active-para,
+.md-editor-wrap.is-focus-mode .md-preview-pane > :hover {
+  opacity: 1;
+}
+
+/* #470 Dashboard card reorder/hide controls */
+.dashboard-card-controls {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.25rem;
+  margin-bottom: 0.25rem;
+}
+
+/* #494 Keyboard Focus Debugger */
+:root[data-focus-debug="true"] *:focus {
+  outline: 3px dashed #e11d48 !important;
+  outline-offset: 2px !important;
+  box-shadow: 0 0 0 4px rgba(225, 29, 72, 0.25) !important;
+}
