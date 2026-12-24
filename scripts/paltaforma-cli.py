@@ -883,11 +883,66 @@ def cmd_registry(args: argparse.Namespace) -> int:
     return 0
 
 
-def render_module_docs(manifest: dict) -> str:
+def render_module_docs(manifest: dict, lang: str = "es-AR") -> str:
+    """Genera la ficha técnica en Markdown (Fase 8 #396: bilingüe es-AR / en)."""
     mod = manifest.get("module") or {}
     runtime = manifest.get("runtime") or {}
     ui = manifest.get("ui") or {}
     perms = manifest.get("permissions") or {}
+    is_en = str(lang or "es-AR").lower().startswith("en")
+
+    if is_en:
+        lines = [
+            f"# Technical Sheet: {mod.get('name', 'Application')}",
+            "",
+            f"- **Module ID:** `{mod.get('id', '')}`",
+            f"- **Version:** `{mod.get('version', '')}` (Min Host: `{mod.get('min_host_version', '')}`)",
+            f"- **Category:** {mod.get('category', 'General')}",
+            f"- **Summary:** {mod.get('summary', '')}",
+            f"- **UI Mode:** `{ui.get('mode', 'declarative')}`",
+            f"- **Multiple Profiles:** {'Yes' if mod.get('supports_profiles', True) else 'No'}",
+            f"- **Python API:** `{runtime.get('python_api', '3.12')}`",
+            f"- **Python Dependencies:** {', '.join(runtime.get('dependencies', [])) or 'None (stdlib + host_sdk only)'}",
+            "",
+            "## Declared Permissions",
+            "",
+        ]
+        if not perms:
+            lines.append("- No special native permissions (memory and UI only).")
+        else:
+            for alias, cfg in (perms.get("sqlite") or {}).items():
+                lines.append(
+                    f"- **SQLite (`{alias}`):** mode `{cfg.get('mode', 'read_write')}`, max quota `{cfg.get('max_size_mb', 50)} MB`."
+                )
+            if "typst" in perms and perms["typst"].get("enabled", True):
+                tp = perms["typst"]
+                tpls = ", ".join(tp.get("allowed_templates", [])) or "none"
+                stds = ", ".join(tp.get("allowed_standards", ["1.7"]))
+                lines.append(f"- **Typst/PDF Reports:** templates `{tpls}` · standards `{stds}`.")
+            if "net" in perms:
+                np = perms["net"]
+                hosts = ", ".join(np.get("allowed_hosts", [])) or "none"
+                methods = ", ".join(np.get("allowed_methods", ["GET"]))
+                lines.append(f"- **HTTPS Network:** hosts `{hosts}` · methods `{methods}` · cache `{np.get('allow_cache', False)}`.")
+                if np.get("allowed_local_hosts"):
+                    lines.append(f"  - **Local/LAN Network:** {', '.join(np['allowed_local_hosts'])}.")
+            if "files" in perms:
+                fp = perms["files"]
+                lines.append(
+                    f"- **Files:** read `{', '.join(fp.get('read_extensions', [])) or 'none'}` · write `{', '.join(fp.get('write_extensions', [])) or 'none'}` · max `{fp.get('max_file_size_mb', 25)} MB`."
+                )
+            if "folders" in perms:
+                flp = perms["folders"]
+                lines.append(
+                    f"- **Persistent Folders:** up to `{flp.get('max_folders', 1)}` folder(s) · read-only `{flp.get('read_only', True)}`."
+                )
+            if "sidecar" in perms:
+                sp = perms["sidecar"]
+                lines.append(
+                    f"- **Sidecars:** {', '.join(sp.get('allowed_sidecars', []))} (`{sp.get('trust_level', 'sandboxed')}`)."
+                )
+        lines.append("")
+        return "\n".join(lines)
 
     lines = [
         f"# Ficha Técnica: {mod.get('name', 'Aplicación')}",
@@ -1958,13 +2013,73 @@ def cmd_docs(args: argparse.Namespace) -> int:
             schema = None
         md = render_user_guide_docs(manifest, schema)
     else:
-        md = render_module_docs(manifest)
+        md = render_module_docs(manifest, lang=getattr(args, "lang", "es-AR"))
     if args.out:
         out_path = Path(args.out).resolve()
         out_path.write_text(md, encoding="utf-8")
         print(f"Documentación generada en: {out_path}")
     else:
         print(md)
+    return 0
+
+
+def cmd_init_workspace(args: argparse.Namespace) -> int:
+    """Fase 8 #399: Inicializa un repositorio multi-módulo para paltaforma."""
+    target = Path(args.dir).resolve()
+    (target / "apps").mkdir(parents=True, exist_ok=True)
+    (target / "scripts").mkdir(parents=True, exist_ok=True)
+    (target / "sdk").mkdir(parents=True, exist_ok=True)
+    (target / "dist").mkdir(parents=True, exist_ok=True)
+    (target / ".vscode").mkdir(parents=True, exist_ok=True)
+
+    # Copy schema and simulator stubs if available in REPO_ROOT/sdk
+    for fname in ("module-manifest.schema.json", "host_simulator.py", "host.pyi"):
+        src_file = REPO_ROOT / "sdk" / fname
+        if src_file.is_file():
+            shutil.copy2(src_file, target / "sdk" / fname)
+
+    vscode_settings = {
+        "evenBetterToml.schema.associations": {
+            ".*module\\.toml$": "./sdk/module-manifest.schema.json"
+        },
+        "python.analysis.extraPaths": ["./sdk"],
+    }
+    (target / ".vscode" / "settings.json").write_text(
+        json.dumps(vscode_settings, indent=2) + "\n", encoding="utf-8"
+    )
+
+    pack_all_py = '''#!/usr/bin/env python3
+"""Empaqueta todas las aplicaciones dentro de apps/ hacia dist/*.palta."""
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+CLI = ROOT / "scripts" / "paltaforma-cli.py"
+APPS_DIR = ROOT / "apps"
+DIST_DIR = ROOT / "dist"
+DIST_DIR.mkdir(exist_ok=True)
+
+for mod in sorted(APPS_DIR.iterdir()):
+    if (mod / "module.toml").is_file():
+        out = DIST_DIR / f"{mod.name}.palta"
+        print(f"Empaquetando {mod.name} -> {out}")
+        cmd = [sys.executable, str(CLI), "pack", str(mod), "--out", str(out)]
+        subprocess.run(cmd, check=True)
+'''
+    (target / "scripts" / "pack-all.py").write_text(pack_all_py, encoding="utf-8")
+
+    readme_md = f"""# Espacio de trabajo multi-módulo (`paltaforma`)
+
+Estructura inicializada con `paltaforma init-workspace`:
+
+- `apps/`: colocá cada Paltapp en su propia subcarpeta con `module.toml` y `main.py`.
+- `sdk/`: simulador `host_simulator.py`, tipos `host.pyi` y esquema `module-manifest.schema.json`.
+- `scripts/pack-all.py`: empaqueta todos los módulos de `apps/` hacia `dist/*.palta`.
+- `.vscode/settings.json`: autocompletado para Python (`sdk/`) y validación en vivo de `module.toml`.
+"""
+    (target / "README.md").write_text(readme_md, encoding="utf-8")
+    print(f"Workspace multi-módulo inicializado ✓ {target}")
     return 0
 
 
@@ -2037,11 +2152,24 @@ def main(argv: list[str] | None = None) -> int:
     p_docs.add_argument("dir", help="Carpeta del módulo.")
     p_docs.add_argument("--out", help="Ruta del archivo .md de salida (opcional).")
     p_docs.add_argument(
+        "--lang",
+        choices=("es-AR", "en"),
+        default="es-AR",
+        help="Idioma de la ficha técnica (es-AR por defecto, o en).",
+    )
+    p_docs.add_argument(
         "--user-guide",
         action="store_true",
         help="Generar guía para usuario final en español rioplatense con vistas, respaldos y capturas sugeridas.",
     )
     p_docs.set_defaults(func=cmd_docs)
+
+    p_init_ws = sub.add_parser(
+        "init-workspace",
+        help="Inicializar un repositorio multi-módulo (apps/, sdk/, scripts/, .vscode/).",
+    )
+    p_init_ws.add_argument("dir", help="Carpeta destino del workspace multi-módulo.")
+    p_init_ws.set_defaults(func=cmd_init_workspace)
 
     p_doc = sub.add_parser("doctor", help="Verificar versiones de Python, Node, Rust, runtime-lock.json y permisos.")
     p_doc.add_argument("--json", action="store_true", help="Mostrar salida en formato JSON.")

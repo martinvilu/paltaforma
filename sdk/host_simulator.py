@@ -7,13 +7,20 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import sqlite3
 import sys
+import time
 import types
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Any, Callable
+
+# Fase 8 #397 & #398: Real Rust broker limits reproduced in simulator
+MAX_IPC_JSON_BYTES = 2 * 1024 * 1024
+MAX_SQLITE_QUERY_ROWS = 1000
+DEFAULT_SQL_TIMEOUT_MS = 5000
 
 
 class HostError(Exception):
@@ -33,13 +40,38 @@ class SimulatedSqliteAlias:
     async def query(self, sql: str, args: list[Any] | None = None, max_rows: int | None = None) -> dict[str, Any]:
         if self._sim:
             self._sim._maybe_raise("sqlite")
-        cur = self._conn.execute(sql, list(args or []))
-        cols = [d[0] for d in (cur.description or [])]
-        rows = [list(r) for r in cur.fetchall()]
-        limit = min(max_rows or 1000, 1000)
+        # Fase 8 #398: Enforce real Rust broker row cap (1,000) & SQL timeout linter
+        if max_rows is not None and max_rows > MAX_SQLITE_QUERY_ROWS:
+            if self._sim and self._sim.strict_limits:
+                raise HostError(
+                    "E_INVALID_PARAMS",
+                    f"max_rows ({max_rows}) supera el tope real del broker ({MAX_SQLITE_QUERY_ROWS} filas).",
+                )
+        t0 = time.monotonic()
+        timeout_s = ((self._sim.sql_timeout_ms if self._sim else DEFAULT_SQL_TIMEOUT_MS) or DEFAULT_SQL_TIMEOUT_MS) / 1000.0
+        if timeout_s > 0:
+            deadline = t0 + timeout_s
+            self._conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 1000)
+        try:
+            cur = self._conn.execute(sql, list(args or []))
+            cols = [d[0] for d in (cur.description or [])]
+            rows = [list(r) for r in cur.fetchall()]
+        except sqlite3.OperationalError as exc:
+            if "interrupted" in str(exc).lower():
+                raise HostError(
+                    "E_TIMEOUT",
+                    f"La consulta SQL superó el tiempo límite ({int(timeout_s * 1000)} ms).",
+                    recoverable=True,
+                ) from exc
+            raise
+        finally:
+            self._conn.set_progress_handler(None, 0)
+
+        limit = min(max_rows or MAX_SQLITE_QUERY_ROWS, MAX_SQLITE_QUERY_ROWS)
         truncated = len(rows) > limit
         res = {"columns": cols, "rows": rows[:limit], "truncated": truncated}
         if self._sim:
+            self._sim.lint_json_payload(res, context="sqlite.query")
             self._sim._record_call(
                 "sqlite",
                 "query",
@@ -111,6 +143,10 @@ class SimulatedHost:
         # Fase 6 #299: IPC call recorder & replay buffer
         self._recording: bool = False
         self.recorded_calls: list[dict[str, Any]] = []
+        # Fase 8 #397 & #398: Strict IPC payload (2 MB) & SQL limits linters
+        self.strict_limits: bool = True
+        self.max_payload_bytes: int = MAX_IPC_JSON_BYTES
+        self.sql_timeout_ms: int = DEFAULT_SQL_TIMEOUT_MS
 
         self.reports = _SimReports(self)
         self.net = _SimNet(self)
@@ -166,6 +202,18 @@ class SimulatedHost:
             self._injected_errors.clear()
         else:
             self._injected_errors.pop(capability, None)
+
+    def lint_json_payload(self, payload: Any, context: str = "ipc") -> int:
+        """Fase 8 #397: Verifica que una respuesta o payload JSON no exceda el tope real de 2 MB del IPC."""
+        encoded = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        size = len(encoded)
+        if self.strict_limits and size > self.max_payload_bytes:
+            raise HostError(
+                "E_QUOTA_EXCEEDED",
+                f"El payload JSON de '{context}' ocupa {size:,} B y supera el límite real de IPC ({self.max_payload_bytes:,} B / 2 MB).",
+                recoverable=False,
+            )
+        return size
 
     def _maybe_raise(self, capability: str) -> None:
         queue = self._injected_errors.get(capability)
@@ -327,6 +375,7 @@ class _SimNet:
         self._sim._maybe_raise("net")
         if self._sim.net_handler:
             res = self._sim.net_handler(method, url, kwargs)
+            self._sim.lint_json_payload(res, context=f"net.{method}")
             self._sim._record_call("net", "request", {"method": method, "url": url, "kwargs": kwargs}, res)
             return res
         raise HostError("E_OFFLINE", "No hay net_handler configurado en SimulatedHost.", True)
