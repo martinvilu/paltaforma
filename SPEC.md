@@ -2,7 +2,7 @@
 
 **Versión del documento:** 3.1 (revisión del RFC; binario host en `0.3.0` con Fases 1, 2 y 3 implementadas + Fase 4 `native.exchange` Estrategia B especificada)
 
-**Estado:** Fases 1, 2 y 3 implementadas (host `v0.3.0`, 40 tests Rust + 35 tests frontend + 3 tests Python); Fase 4 (§12, Hito B.1 implementado)
+**Estado:** Fases 1, 2 y 3 implementadas (host `v0.3.0`, 41 tests Rust + 36 tests frontend + 3 tests Python); Fase 4 (§12, Hitos B.1 y B.2 implementados)
 
 **Nombre oficial / binario:** `paltaforma`
 
@@ -889,7 +889,7 @@ Las capacidades siguientes quedan fuera de Fase 1 y tendrán su propio RFC antes
 ### Fase 4: Interoperabilidad Mediada entre Aplicaciones (Especificada en §12)
 
 - [x] **Hito B.1:** Contrato `[exchange.feeds.*]` / `[permissions.exchange]`, `ExchangeBroker`, persistencia atómica `config/exchange_links.json` y *fast-path* `sqlite_view` de solo lectura en Rust (`manifest.rs`, `plugins/exchange.rs`, `broker.rs`).
-- [ ] **Hito B.2:** Diálogo *Powerbox* (`request_link`) con alertas de cruce de perfiles y *Local → Red*, sección «Vínculos entre aplicaciones» en «Mis datos», comando en `Ctrl+K` y espacio de nombres `host.exchange` en `host_sdk`.
+- [x] **Hito B.2:** Diálogo *Powerbox* (`request_link`) con alertas de cruce de perfiles y *Local → Red*, sección «Vínculos entre aplicaciones» en «Mis datos», comando en `Ctrl+K` y espacio de nombres `host.exchange` en `host_sdk`.
 - [ ] **Hito B.3:** Auditoría de intercambios (`logs/exchange_audit.jsonl`), pausa automática tras restaurar `.appbackup` / clonar perfil, limpieza al desinstalar, y soporte en `host_simulator.py` y `paltaforma-cli.py check`.
 - [ ] **Hito B.4:** Integración piloto `examples/gestor-gastos` (`palta.transaction/v1`) → `examples/estudio-facturacion` y evaluación opcional de feeds computados `mode = "python"` con anti-reentrancia (`E_EXCHANGE_REENTRANT`).
 - [ ] *Extensiones futuras (fuera de Estrategia B):* Envíos puntuales mediados con buzón durable (*Mediated Intents / Share Sheet*) y selector interactivo de registro único (*Mediated Picker*).
