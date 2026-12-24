@@ -17,7 +17,7 @@ import {
 } from "./declarative";
 import { createMessageHistory, renderHistoryList } from "./history";
 import { createSafeSvgPreviewHost, type PreviewPage, type PreviewZoom } from "./print-preview";
-import { bindCommandPalette, type PaletteCommand } from "./command-palette";
+import { bindCommandPalette, createPaletteUsageTracker, type PaletteCommand } from "./command-palette";
 import { mountSandboxedIframe } from "./sandbox-iframe";
 import { evaluatePasswordStrength } from "./password-strength";
 import type { CsvPreviewData } from "./controls/inputs";
@@ -27,6 +27,8 @@ interface ProfileRecord {
   label: string;
   created_at: string;
   color?: string | null;
+  emoji?: string | null;
+  notes?: string | null;
   last_backup_at?: string | null;
 }
 
@@ -60,6 +62,10 @@ interface GlobalSettings {
   offline_mode: boolean;
   prewarm_worker: boolean;
   bootstrap_mirror_url?: string | null;
+  launcher_view_mode?: "grid" | "list";
+  open_last_app_on_start?: boolean;
+  high_contrast?: boolean;
+  pinned_initial_views?: Record<string, string>;
 }
 
 interface ProfileStorageStats {
@@ -72,6 +78,26 @@ interface ProfileStorageStats {
   db_tables: number;
   db_rows: number;
   sqlite_quota_mb: number;
+  schema_versions?: Record<string, number>;
+}
+
+interface ProfileStorageComparison {
+  profile_id: string;
+  label: string;
+  emoji?: string | null;
+  db_bytes: number;
+  files_bytes: number;
+  total_bytes: number;
+  db_rows: number;
+}
+
+interface HostNetStats {
+  host: string;
+  requests: number;
+  cache_hits: number;
+  cache_hit_rate_pct: number;
+  total_bytes: number;
+  errors: number;
 }
 
 interface BackupInspection {
@@ -93,6 +119,7 @@ interface BackupInspection {
 interface DbBackupEntry {
   file_name: string;
   db_alias: string;
+  reason?: string;
   size_bytes: number;
   modified_at: string;
 }
@@ -174,6 +201,7 @@ interface InstalledModule {
 interface ParsedDeepLink {
   module_id: string;
   profile_id: string;
+  tab?: string | null;
   action?: string | null;
   params: Record<string, string>;
   raw_uri: string;
@@ -222,6 +250,7 @@ interface NetAuditEntry {
   host: string;
   status: number | null;
   from_cache: boolean;
+  cache_age_secs?: number | null;
   bytes: number;
   error_code: string | null;
 }
@@ -264,11 +293,19 @@ const elCategoryChips = document.getElementById("category-chips") as HTMLElement
 const elSearch = document.getElementById("launcher-search") as HTMLInputElement;
 const elBrandIcon = document.getElementById("brand-icon") as HTMLImageElement;
 const elActiveTitle = document.getElementById("active-app-title") as HTMLElement;
+const elAppBreadcrumb = document.getElementById("app-breadcrumb") as HTMLElement;
 const elProfileColorDot = document.getElementById("profile-color-dot") as HTMLElement;
+const elProfileEmojiBadge = document.getElementById("profile-emoji-badge") as HTMLElement;
 const elProfileSelect = document.getElementById("profile-select") as HTMLSelectElement;
 const elBtnProfiles = document.getElementById("btn-profiles") as HTMLButtonElement;
+const elBtnDevReload = document.getElementById("btn-dev-reload") as HTMLButtonElement;
 const elPrivacyBadge = document.getElementById("privacy-badge") as HTMLElement;
 const elSafeModeBadge = document.getElementById("safe-mode-badge") as HTMLElement;
+const elOfflineLauncherBanner = document.getElementById("offline-launcher-banner") as HTMLElement;
+const elCrashBanner = document.getElementById("crash-recovery-banner") as HTMLElement;
+const dlgPrivPreview = document.getElementById("private-file-preview-dialog") as HTMLDialogElement;
+const elDevSchemaOutput = document.getElementById("dev-schema-output") as HTMLElement;
+const elDevSchemaSummary = document.getElementById("dev-schema-summary") as HTMLElement;
 const elBtnHome = document.getElementById("btn-home") as HTMLButtonElement;
 const elBtnOfflineToggle = document.getElementById("btn-offline-toggle") as HTMLButtonElement;
 const elBtnPalette = document.getElementById("btn-palette") as HTMLButtonElement;
@@ -350,8 +387,23 @@ let hostSettings: GlobalSettings = {
   offline_mode: false,
   prewarm_worker: false,
   bootstrap_mirror_url: null,
+  launcher_view_mode: "grid",
+  open_last_app_on_start: false,
+  high_contrast: false,
+  pinned_initial_views: {},
 };
 let selectedCategory = "ALL";
+let launcherStatusFilter: "all" | "active" | "favorites" = "all";
+let focusedLauncherCardIdx = -1;
+let previousOpenedSession: { moduleId: string; profileId: string } | null = null;
+let lastDbBackupsSnapshot: DbBackupEntry[] = [];
+const selectedPrivateFileKeys = new Set<string>();
+const tablePagePrefetchCache = new Map<string, any>();
+let devWatchInterval: ReturnType<typeof setInterval> | null = null;
+const devLastMtimeByModule = new Map<string, number>();
+let crashedSessionHint: { module_id?: string; profile_id?: string } | null = null;
+let pendingExitAutobackup: { module_id: string; profile_id: string } | null = null;
+let previewTwoUpMode = false;
 const moduleIconUrls = new Map<string, string>();
 const lastTabByInstance = new Map<string, string>();
 const devDirByModule = new Map<string, string>();
@@ -432,19 +484,31 @@ function applyHostAppearance(s: GlobalSettings) {
     root.removeAttribute("data-theme");
   }
   root.setAttribute("data-density", s.density === "compact" ? "compact" : "comfortable");
+  // Fase 3 #143: Explicit WCAG AAA High-Contrast mode
+  root.setAttribute("data-contrast", s.high_contrast ? "high" : "normal");
   const scale = Math.min(125, Math.max(90, Number(s.font_scale) || 100));
   root.style.fontSize = `${scale}%`;
   updateOfflineToggleUi(Boolean(s.offline_mode));
+  syncLauncherViewModeUi(s.launcher_view_mode === "list" ? "list" : "grid");
   proxy.updateConfig({
     idleSuspendMs: Math.max(1, s.idle_suspend_minutes || 15) * 60 * 1000,
     maxWarmWorkers: Math.max(1, s.max_warm_workers || 3),
   });
 }
 
+function syncLauncherViewModeUi(mode: "grid" | "list") {
+  elLauncherGrid.classList.toggle("is-list", mode === "list");
+  document.getElementById("btn-view-grid")?.setAttribute("aria-pressed", mode === "grid" ? "true" : "false");
+  document.getElementById("btn-view-list")?.setAttribute("aria-pressed", mode === "list" ? "true" : "false");
+}
+
 function updateOfflineToggleUi(offline: boolean) {
   elBtnOfflineToggle.setAttribute("aria-pressed", offline ? "true" : "false");
-  elBtnOfflineToggle.textContent = offline ? "Sin conexión" : "En línea";
+  // Fase 3 #144: Always pair color state with unambiguous text symbol
+  elBtnOfflineToggle.textContent = offline ? "⊘ Sin conexión" : "● En línea";
   elBtnOfflineToggle.classList.toggle("btn-offline-active", offline);
+  // Fase 2 #89: Visible offline banner inside launcher view
+  if (elOfflineLauncherBanner) elOfflineLauncherBanner.hidden = !offline;
   refreshStatusIdleText();
 }
 
@@ -664,6 +728,11 @@ const proxy = createWorkerProxyManager({
       invoke<void>("set_instance_tainted", { instanceToken, tainted }),
     handleFileDrop: (instanceToken, filePaths) =>
       invoke<unknown[]>("handle_file_drop", { instanceToken, filePaths }),
+    handleFileDropDetailed: (instanceToken, filePaths) =>
+      invoke<{ accepted: unknown[]; rejected: Array<{ name: string; reason: string }> }>(
+        "handle_file_drop_detailed",
+        { instanceToken, filePaths }
+      ),
   },
   createWorker: () =>
     new Worker(new URL("./worker/pyodide-worker.ts", import.meta.url), {
@@ -710,18 +779,22 @@ const proxy = createWorkerProxyManager({
       "Protocolo: HTTPS (puerto 443, anti-SSRF activo). Si aprobás este dominio, podrás revocarlo en cualquier momento desde Ajustes → Dominios aprobados.";
     dlgNetApprove.returnValue = "";
     dlgNetApprove.showModal();
-    const approved = await new Promise<boolean>((resolve) => {
-      dlgNetApprove.addEventListener(
-        "close",
-        () => resolve(dlgNetApprove.returnValue === "approve"),
-        { once: true }
-      );
+    const choice = await new Promise<string>((resolve) => {
+      dlgNetApprove.addEventListener("close", () => resolve(dlgNetApprove.returnValue), {
+        once: true,
+      });
     });
-    if (!approved) return false;
+    if (choice !== "approve" && choice !== "session") return false;
     try {
-      await invoke("approve_net_host", { moduleId, host });
-      await refreshModules();
-      showToast("success", `Dominio '${host}' aprobado para ${modName}.`);
+      if (choice === "session") {
+        // Fase 2 #87: Temporary session-only approval (never written to permissions.json)
+        await invoke("approve_net_host_session", { moduleId, host });
+        showToast("info", `Dominio '${host}' aprobado solo por esta sesión.`);
+      } else {
+        await invoke("approve_net_host", { moduleId, host });
+        await refreshModules();
+        showToast("success", `Dominio '${host}' aprobado para ${modName}.`);
+      }
       return true;
     } catch (e: any) {
       showToast("error", e?.message ?? String(e));
@@ -730,6 +803,10 @@ const proxy = createWorkerProxyManager({
   },
   onPythonConsole: (moduleId, _profileId, stream, text) => {
     appendPythonConsoleLine(moduleId, stream, text);
+  },
+  // Fase 2 #99: Log run_action duration in ms into Python Dev Console
+  onActionTiming: (moduleId, _profileId, action, elapsedMs) => {
+    appendPythonConsoleLine(moduleId, "stdout", `[${elapsedMs} ms] run_action("${action}")`);
   },
 });
 
@@ -770,8 +847,28 @@ function renderProfileSelector() {
   } else {
     elProfileColorDot.hidden = true;
   }
+  // Fase 2 #72: Optional profile emoji/tag badge
+  if (curProf?.emoji) {
+    elProfileEmojiBadge.textContent = curProf.emoji;
+    elProfileEmojiBadge.hidden = false;
+  } else {
+    elProfileEmojiBadge.hidden = true;
+  }
   elProfileSelect.hidden = false;
   elBtnProfiles.hidden = false;
+}
+
+function updateAppBreadcrumb(viewTitle?: string) {
+  if (!activeModuleId) {
+    elAppBreadcrumb.hidden = true;
+    return;
+  }
+  const mod = getActiveModuleRecord();
+  const profLabel = mod?.profiles?.[activeProfileId]?.label ?? activeProfileId;
+  const parts = [profLabel];
+  if (viewTitle) parts.push(viewTitle);
+  elAppBreadcrumb.textContent = `› ${parts.join(" › ")}`;
+  elAppBreadcrumb.hidden = false;
 }
 
 function checkBackupReminder(mod: InstalledModule, profileId: string) {
@@ -976,6 +1073,14 @@ function renderLauncher() {
 
   const filtered = modules
     .filter((m) => {
+      // Fase 3 #101: Status filter (Todas / Activas / Favoritas)
+      if (launcherStatusFilter === "favorites" && !favSet.has(m.module_id)) return false;
+      if (
+        launcherStatusFilter === "active" &&
+        !activeInstances.some((i) => i.moduleId === m.module_id)
+      ) {
+        return false;
+      }
       if (selectedCategory !== "ALL" && (m.category?.trim() ?? "") !== selectedCategory) {
         return false;
       }
@@ -1118,6 +1223,24 @@ function renderLauncher() {
     summary.className = "muted";
     summary.textContent = mod.summary;
 
+    // Fase 3 #102: Clickable keyword chips on each launcher card
+    const kwWrap = document.createElement("div");
+    kwWrap.className = "card-keywords";
+    for (const kw of (mod.keywords ?? []).slice(0, 4)) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "keyword-chip";
+      chip.textContent = `#${kw}`;
+      chip.title = `Filtrar por '${kw}'`;
+      chip.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        elSearch.value = kw;
+        renderLauncher();
+        elSearch.focus();
+      });
+      kwWrap.appendChild(chip);
+    }
+
     // Fase 1 #4: Version & relative last-opened footer
     const foot = document.createElement("div");
     foot.className = "card-footer-meta";
@@ -1133,9 +1256,48 @@ function renderLauncher() {
     btnOpen.textContent = "Abrir";
     btnOpen.addEventListener("click", () => openApp(mod.module_id, "default", false));
 
-    card.append(head, badgesRow, summary, foot, btnOpen);
+    card.dataset.moduleId = mod.module_id;
+    card.tabIndex = 0;
+    card.append(head, badgesRow, summary);
+    if (kwWrap.childElementCount > 0) card.appendChild(kwWrap);
+    card.append(foot, btnOpen);
     elLauncherGrid.appendChild(card);
   }
+  focusedLauncherCardIdx = -1;
+}
+
+// Fase 2 #96: Watch active local Dev directory for file modifications
+function syncDevWatcher() {
+  if (devWatchInterval) {
+    clearInterval(devWatchInterval);
+    devWatchInterval = null;
+  }
+  if (!activeModuleId || !devDirByModule.has(activeModuleId)) {
+    elBtnDevReload.hidden = true;
+    return;
+  }
+  elBtnDevReload.hidden = false;
+  const modId = activeModuleId;
+  const dirPath = devDirByModule.get(modId)!;
+  devWatchInterval = setInterval(async () => {
+    if (activeModuleId !== modId) return;
+    try {
+      const mtime = await invoke<number>("check_dev_dir_mtime", { dirPath });
+      const prev = devLastMtimeByModule.get(modId) ?? 0;
+      if (prev > 0 && mtime > prev) {
+        devLastMtimeByModule.set(modId, mtime);
+        elBtnDevReload.textContent = "DEV · Modificado (Recargar)";
+        showToast("info", "Cambios detectados en la carpeta dev.", activeSourceLabel(modId), {
+          label: "Recargar ahora",
+          onClick: () => void reloadActiveLocalDevDir(),
+        });
+      } else if (prev === 0 && mtime > 0) {
+        devLastMtimeByModule.set(modId, mtime);
+      }
+    } catch {
+      // ignore watch poll errors
+    }
+  }, 3000);
 }
 
 async function openApp(
@@ -1160,9 +1322,14 @@ async function openApp(
   );
 
   try {
+    // Fase 2 #55: Track previous opened app/profile for Ctrl+Tab quick toggle
+    if (activeModuleId && (activeModuleId !== moduleId || activeProfileId !== profileId)) {
+      previousOpenedSession = { moduleId: activeModuleId, profileId: activeProfileId };
+    }
     await proxy.openModule(moduleId, profileId, safeMode);
     activeModuleId = moduleId;
     activeProfileId = profileId;
+    tablePagePrefetchCache.clear();
 
     // #2 Record recent (app, profile) session
     try {
@@ -1190,6 +1357,8 @@ async function openApp(
     elBrandIcon.src = moduleIconUrls.get(moduleId) ?? "/icon.png";
     elActiveTitle.textContent = mod.name;
     renderProfileSelector();
+    updateAppBreadcrumb();
+    syncDevWatcher();
     checkBackupReminder(mod, profileId);
     refreshStatusIdleText();
 
@@ -1237,8 +1406,9 @@ async function openApp(
       activeSchema = await proxy.getUiSchema(moduleId, profileId);
       renderAppTabs();
       if (activeSchema.views.length > 0) {
-        // QoL #84: Restore last active tab when returning or resuming a suspended Worker
-        const savedTabId = lastTabByInstance.get(`${moduleId}::${profileId}`);
+        // QoL #84 + Fase 3 #103: Pinned initial view or last active tab
+        const pinnedViewId = hostSettings.pinned_initial_views?.[moduleId];
+        const savedTabId = lastTabByInstance.get(`${moduleId}::${profileId}`) ?? pinnedViewId;
         const savedIdx = savedTabId
           ? activeSchema.views.findIndex((v) => String(v.id) === savedTabId)
           : -1;
@@ -1269,15 +1439,38 @@ function syncTabDraftIndicators() {
 
 function renderAppTabs() {
   elAppTabs.replaceChildren();
+  const pinnedId = activeModuleId ? hostSettings.pinned_initial_views?.[activeModuleId] : undefined;
   activeSchema.views.forEach((view, idx) => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn tab-btn";
-    btn.textContent = String(view.title ?? view.id);
-    if (idx < 9) btn.title = `Atajo: Alt+${idx + 1}`;
+    const isPinned = pinnedId === String(view.id);
+    btn.textContent = isPinned ? `📌 ${String(view.title ?? view.id)}` : String(view.title ?? view.id);
+    const shortcutTip = idx < 9 ? `Atajo: Alt+${idx + 1} · ` : "";
+    btn.title = `${shortcutTip}Clic derecho para fijar como vista inicial`;
     btn.setAttribute("aria-selected", idx === 0 ? "true" : "false");
     btn.addEventListener("click", async () => {
       await selectTabByIndex(idx);
+    });
+    // Fase 3 #103: Right-click any tab to pin/unpin it as the preferred initial view
+    btn.addEventListener("contextmenu", async (ev) => {
+      ev.preventDefault();
+      if (!activeModuleId) return;
+      const nextMap = { ...(hostSettings.pinned_initial_views ?? {}) };
+      if (nextMap[activeModuleId] === String(view.id)) {
+        delete nextMap[activeModuleId];
+        showToast("info", `Se quitó '${view.title ?? view.id}' como vista inicial fija.`);
+      } else {
+        nextMap[activeModuleId] = String(view.id);
+        showToast("success", `'${view.title ?? view.id}' fijada como vista inicial de esta app.`);
+      }
+      hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+        settings: { ...hostSettings, pinned_initial_views: nextMap },
+      });
+      renderAppTabs();
+      Array.from(elAppTabs.children).forEach((el, i) => {
+        el.setAttribute("aria-selected", activeSchema.views[i]?.id === currentViewId ? "true" : "false");
+      });
     });
     elAppTabs.appendChild(btn);
   });
@@ -1290,11 +1483,18 @@ async function selectTabByIndex(idx: number) {
   Array.from(elAppTabs.children).forEach((el, i) => {
     el.setAttribute("aria-selected", i === idx ? "true" : "false");
   });
+  updateAppBreadcrumb(String(view.title ?? view.id));
   await renderView(view);
 }
 
-// Fase 1 #43: Show indeterminate status progress bar automatically if an action takes > 400 ms
-async function executeAction(modId: string, action: string, payload: unknown): Promise<any> {
+// Fase 1 #43, Fase 2 #92 (retry on recoverable error) & Fase 3 #109 (desktop notification > 10 s when hidden)
+async function executeAction(
+  modId: string,
+  action: string,
+  payload: unknown,
+  onRetryResult?: (res: any) => Promise<void>
+): Promise<any> {
+  const startedAt = Date.now();
   let shownDelayed = false;
   const delayTimer = setTimeout(() => {
     if (!isStatusBusy) {
@@ -1308,7 +1508,34 @@ async function executeAction(modId: string, action: string, payload: unknown): P
     }
   }, 400);
   try {
-    return await proxy.runAction(modId, action, payload, activeProfileId);
+    const res = await proxy.runAction(modId, action, payload, activeProfileId);
+    // Fase 3 #109: Optional native desktop notification when long task (>10 s) finishes while hidden
+    if (Date.now() - startedAt >= 10_000 && document.hidden && typeof Notification !== "undefined") {
+      if (Notification.permission === "granted") {
+        new Notification("paltaforma", {
+          body: `Finalizó '${action}' en ${activeSourceLabel(modId)}.`,
+        });
+      }
+    }
+    return res;
+  } catch (err: any) {
+    // Fase 2 #92: Recoverable error toast with direct "Reintentar" button
+    const msg = err?.message ?? String(err);
+    const isRecoverable =
+      err?.recoverable === true ||
+      /timeout|tiempo límite|offline|conexión|reintent|cancelad/i.test(msg);
+    if (isRecoverable) {
+      showToast("error", msg, activeSourceLabel(modId), {
+        label: "Reintentar",
+        onClick: () => {
+          void executeAction(modId, action, payload, onRetryResult).then((r) => {
+            if (onRetryResult) return onRetryResult(r);
+            return handleActionResponse(r);
+          });
+        },
+      });
+    }
+    throw err;
   } finally {
     clearTimeout(delayTimer);
     if (shownDelayed) {
@@ -1426,7 +1653,13 @@ async function renderView(view: any, tablePage: number = 1) {
 
   if (view.type === "data_table") {
     try {
-      const res = await executeAction(modId, view.data_action, { page: tablePage });
+      // Fase 3 #142: Use prefetched page if already cached, then silently prefetch next page
+      const cacheKey = `${modId}:${activeProfileId}:${view.id}:p${tablePage}`;
+      const res = tablePagePrefetchCache.has(cacheKey)
+        ? tablePagePrefetchCache.get(cacheKey)
+        : await executeAction(modId, view.data_action, { page: tablePage });
+      tablePagePrefetchCache.delete(cacheKey);
+
       if (res?.type === "table") {
         const tbl = renderSortableTable(
           document,
@@ -1436,6 +1669,7 @@ async function renderView(view: any, tablePage: number = 1) {
           {
             storageKey: `${modId}:${view.id}`,
             rowActions: res.row_actions ?? view.row_actions,
+            bulkActions: res.bulk_actions ?? view.bulk_actions,
             onRowAction: async (actName, rowPayload) => {
               try {
                 const actRes = await executeAction(modId, actName, rowPayload);
@@ -1444,9 +1678,27 @@ async function renderView(view: any, tablePage: number = 1) {
                 showToast("error", err?.message ?? String(err));
               }
             },
+            onBulkAction: async (actName, bulkPayload) => {
+              try {
+                const actRes = await executeAction(modId, actName, bulkPayload);
+                await handleActionResponse(actRes);
+              } catch (err: any) {
+                showToast("error", err?.message ?? String(err));
+              }
+            },
           }
         );
         elAppContent.appendChild(tbl);
+
+        if (res.has_more) {
+          const nextKey = `${modId}:${activeProfileId}:${view.id}:p${tablePage + 1}`;
+          void proxy
+            .runAction(modId, view.data_action, { page: tablePage + 1 }, activeProfileId)
+            .then((nextRes) => {
+              if (nextRes?.type === "table") tablePagePrefetchCache.set(nextKey, nextRes);
+            })
+            .catch(() => {});
+        }
 
         if (tablePage > 1 || res.has_more) {
           const pager = document.createElement("div");
@@ -1664,6 +1916,8 @@ async function refreshPrintPreview() {
   const pdfStandard = (document.getElementById("preview-standard") as HTMLSelectElement).value;
   const watermark = (document.getElementById("preview-watermark") as HTMLSelectElement).value || null;
   const includeBranding = (document.getElementById("preview-branding") as HTMLInputElement).checked;
+  const margins =
+    (document.getElementById("preview-margins") as HTMLSelectElement | null)?.value || "normal";
   const start = activePrintJob.startPage;
   const end = start + 9;
 
@@ -1687,6 +1941,7 @@ async function refreshPrintPreview() {
           pdf_standard: pdfStandard,
           include_branding: includeBranding,
           watermark,
+          margins,
         },
       },
       activeProfileId
@@ -1804,14 +2059,54 @@ function renderProfilesModal() {
     dot.className = "profile-dot";
     dot.style.backgroundColor = p.color || "#2d6a4f";
     const lblText = document.createElement("span");
+    const prefixEmoji = p.emoji ? `${p.emoji} ` : "";
     lblText.textContent =
       p.profile_id === activeProfileId
-        ? `${p.label} (${p.profile_id}) — Activo`
-        : `${p.label} (${p.profile_id})`;
+        ? `${prefixEmoji}${p.label} (${p.profile_id}) — Activo`
+        : `${prefixEmoji}${p.label} (${p.profile_id})`;
     info.append(dot, lblText);
+    if (p.notes) {
+      const noteEl = document.createElement("span");
+      noteEl.className = "muted";
+      noteEl.style.fontSize = "0.78rem";
+      noteEl.textContent = `· ${p.notes}`;
+      info.appendChild(noteEl);
+    }
 
     const actions = document.createElement("div");
     actions.className = "inline-actions";
+
+    // Fase 2 #72 & Fase 3 #124: Edit profile emoji/short tag and free-form notes
+    const btnMeta = document.createElement("button");
+    btnMeta.type = "button";
+    btnMeta.className = "btn btn-sm btn-ghost";
+    btnMeta.textContent = "Etiqueta / Nota";
+    btnMeta.addEventListener("click", async () => {
+      const nextEmoji = window.prompt(
+        "Emoji o etiqueta corta para el perfil (ej.: 🏢, EST):",
+        p.emoji ?? ""
+      );
+      if (nextEmoji === null) return;
+      const nextNotes = window.prompt(
+        "Nota o descripción breve del perfil (opcional):",
+        p.notes ?? ""
+      );
+      if (nextNotes === null) return;
+      try {
+        await invoke("update_app_profile_meta", {
+          moduleId: mod.module_id,
+          profileId: p.profile_id,
+          emoji: nextEmoji.trim() || null,
+          notes: nextNotes.trim() || null,
+        });
+        await refreshModules();
+        renderProfilesModal();
+        showToast("success", `Metadatos guardados para '${p.label}'.`);
+      } catch (e: any) {
+        showToast("error", e?.message ?? String(e));
+      }
+    });
+    actions.appendChild(btnMeta);
 
     // QoL #43: Profile color picker
     const colorInput = document.createElement("input");
@@ -1939,6 +2234,13 @@ elBtnHome.addEventListener("click", async () => {
   elBtnTemplates.hidden = true;
   elProfileSelect.hidden = true;
   elProfileColorDot.hidden = true;
+  elProfileEmojiBadge.hidden = true;
+  elAppBreadcrumb.hidden = true;
+  elBtnDevReload.hidden = true;
+  if (devWatchInterval) {
+    clearInterval(devWatchInterval);
+    devWatchInterval = null;
+  }
   elBtnProfiles.hidden = true;
   elPrivacyBadge.hidden = true;
   elSafeModeBadge.hidden = true;
@@ -2111,12 +2413,63 @@ document.getElementById("preview-preset-select")?.addEventListener("change", (e)
   const idxStr = (e.target as HTMLSelectElement).value;
   const presets = activePrintProfile?.presets ?? [];
   const pr = idxStr !== "" ? presets[Number(idxStr)] : null;
+  const delBtn = document.getElementById("btn-delete-preset") as HTMLButtonElement | null;
+  if (delBtn) delBtn.hidden = !pr;
   if (!pr) return;
   (document.getElementById("preview-paper") as HTMLSelectElement).value = pr.paper;
   (document.getElementById("preview-standard") as HTMLSelectElement).value = pr.pdf_standard;
   (document.getElementById("preview-branding") as HTMLInputElement).checked = pr.include_branding;
   (document.getElementById("preview-watermark") as HTMLSelectElement).value = pr.watermark ?? "";
   if (activePrintJob) void refreshPrintPreview();
+});
+
+// Fase 2 #76: Quick Portrait / Landscape toggle
+document.getElementById("btn-toggle-orientation")?.addEventListener("click", () => {
+  const paperSel = document.getElementById("preview-paper") as HTMLSelectElement;
+  const cur = paperSel.value;
+  if (cur === "a4") paperSel.value = "a4-landscape";
+  else if (cur === "a4-landscape") paperSel.value = "a4";
+  else if (cur === "us-letter") paperSel.value = "us-letter-landscape";
+  else if (cur === "us-letter-landscape") paperSel.value = "us-letter";
+  else paperSel.value = "a4-landscape";
+  if (activePrintJob) void refreshPrintPreview();
+});
+
+// Fase 3 #128: Toggle two-up side-by-side preview mode
+document.getElementById("btn-preview-twoup")?.addEventListener("click", (e) => {
+  previewTwoUpMode = !previewTwoUpMode;
+  const btn = e.currentTarget as HTMLButtonElement;
+  btn.setAttribute("aria-pressed", previewTwoUpMode ? "true" : "false");
+  previewRenderer.setLayoutMode(previewTwoUpMode ? "two-up" : "single");
+});
+
+// Fase 3 #129: Refresh preview when margins preset changes
+document.getElementById("preview-margins")?.addEventListener("change", () => {
+  if (activePrintJob) void refreshPrintPreview();
+});
+
+// Fase 2 #80: Delete saved print preset directly from UI
+document.getElementById("btn-delete-preset")?.addEventListener("click", async () => {
+  if (!activeModuleId || !activePrintProfile) return;
+  const sel = document.getElementById("preview-preset-select") as HTMLSelectElement;
+  const idx = sel.value !== "" ? Number(sel.value) : -1;
+  const presets = [...(activePrintProfile.presets ?? [])];
+  if (idx < 0 || idx >= presets.length) return;
+  const [removed] = presets.splice(idx, 1);
+  activePrintProfile = {
+    ...activePrintProfile,
+    presets,
+    last_preset: activePrintProfile.last_preset === removed.name ? null : activePrintProfile.last_preset,
+  };
+  await invoke("save_print_profile", {
+    moduleId: activeModuleId,
+    profileId: activeProfileId,
+    profile: activePrintProfile,
+  });
+  renderPrintPresetsSelect(presets);
+  const delBtn = document.getElementById("btn-delete-preset") as HTMLButtonElement | null;
+  if (delBtn) delBtn.hidden = true;
+  showToast("info", `Preset '${removed.name}' eliminado.`);
 });
 
 document.getElementById("btn-save-preset")?.addEventListener("click", async () => {
@@ -2147,6 +2500,8 @@ document.getElementById("btn-preview-print")?.addEventListener("click", async ()
   const pdfStandard = (document.getElementById("preview-standard") as HTMLSelectElement).value;
   const watermark = (document.getElementById("preview-watermark") as HTMLSelectElement).value || null;
   const includeBranding = (document.getElementById("preview-branding") as HTMLInputElement).checked;
+  const margins =
+    (document.getElementById("preview-margins") as HTMLSelectElement | null)?.value || "normal";
   try {
     const res = await invoke<{ mode: string }>("print_typst_pdf", {
       moduleId: activeModuleId,
@@ -2159,6 +2514,7 @@ document.getElementById("btn-preview-print")?.addEventListener("click", async ()
         pdf_standard: pdfStandard,
         include_branding: includeBranding,
         watermark,
+        margins,
       },
     });
     showToast(
@@ -2178,6 +2534,11 @@ document.getElementById("btn-preview-export")?.addEventListener("click", async (
   const pdfStandard = (document.getElementById("preview-standard") as HTMLSelectElement).value;
   const watermark = (document.getElementById("preview-watermark") as HTMLSelectElement).value || null;
   const includeBranding = (document.getElementById("preview-branding") as HTMLInputElement).checked;
+  const margins =
+    (document.getElementById("preview-margins") as HTMLSelectElement | null)?.value || "normal";
+  const pageSelection =
+    (document.getElementById("preview-page-range") as HTMLInputElement | null)?.value.trim() ||
+    null;
 
   const resp = await proxy.invokeHostCapability(
     activeModuleId,
@@ -2193,6 +2554,8 @@ document.getElementById("btn-preview-export")?.addEventListener("click", async (
         pdf_standard: pdfStandard,
         include_branding: includeBranding,
         watermark,
+        margins,
+        page_selection: pageSelection,
       },
     },
     activeProfileId
@@ -2279,6 +2642,82 @@ document.getElementById("btn-save-branding")?.addEventListener("click", async ()
 
 elSearch.addEventListener("input", () => renderLauncher());
 
+// Fase 2 #51: Launcher grid / list view mode toggle
+document.getElementById("btn-view-grid")?.addEventListener("click", async () => {
+  hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+    settings: { ...hostSettings, launcher_view_mode: "grid" },
+  });
+  syncLauncherViewModeUi("grid");
+});
+document.getElementById("btn-view-list")?.addEventListener("click", async () => {
+  hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+    settings: { ...hostSettings, launcher_view_mode: "list" },
+  });
+  syncLauncherViewModeUi("list");
+});
+
+// Fase 3 #101: Launcher status filter (Todas / Activas / Favoritas)
+document.querySelectorAll<HTMLButtonElement>("#launcher-status-filter button").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const mode = (btn.dataset.status as "all" | "active" | "favorites") || "all";
+    launcherStatusFilter = mode;
+    document
+      .querySelectorAll<HTMLButtonElement>("#launcher-status-filter button")
+      .forEach((b) => b.setAttribute("aria-pressed", b === btn ? "true" : "false"));
+    renderLauncher();
+  });
+});
+
+// Fase 2 #54: Direct DEV reload button in topbar
+elBtnDevReload?.addEventListener("click", () => {
+  void reloadActiveLocalDevDir();
+});
+
+// Fase 2 #89: Go online button inside launcher offline banner
+document.getElementById("btn-launcher-go-online")?.addEventListener("click", () => {
+  elBtnOfflineToggle.click();
+});
+
+// Fase 2 #93: Crash recovery banner actions
+document.getElementById("btn-crash-open-safe")?.addEventListener("click", async () => {
+  elCrashBanner.hidden = true;
+  if (crashedSessionHint?.module_id) {
+    await openApp(crashedSessionHint.module_id, crashedSessionHint.profile_id ?? "default", true);
+    showToast("warning", "Última aplicación abierta en modo seguro para recuperación.");
+  }
+});
+document.getElementById("btn-crash-dismiss")?.addEventListener("click", () => {
+  elCrashBanner.hidden = true;
+});
+
+function renderDevSchemaInspector() {
+  if (!activeModuleId) {
+    elDevSchemaSummary.textContent = "Abrí una aplicación declarativa para inspeccionar su get_ui_schema().";
+    elDevSchemaOutput.textContent = "{}";
+    return;
+  }
+  const views = Array.isArray(activeSchema?.views) ? activeSchema.views : [];
+  const issues: string[] = [];
+  for (const v of views) {
+    if (!v?.id) issues.push("Una vista no declara 'id'.");
+    if (!v?.type) issues.push(`La vista '${v?.id ?? "?"}' no declara 'type'.`);
+  }
+  elDevSchemaSummary.textContent =
+    issues.length > 0
+      ? `${views.length} vista(s) · ⚠ ${issues.join(" ")}`
+      : `${views.length} vista(s) válida(s) en ${activeSourceLabel()} (${activeProfileId}).`;
+  elDevSchemaOutput.textContent = JSON.stringify(activeSchema, null, 2);
+}
+
+document.getElementById("btn-dev-schema-copy")?.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(elDevSchemaOutput.textContent ?? "{}");
+    showToast("success", "Esquema UI JSON copiado.");
+  } catch {
+    showToast("warning", "No se pudo copiar el esquema.");
+  }
+});
+
 const activateSettingsTab = bindDialogTabs(
   [
     document.getElementById("tab-settings-config") as HTMLButtonElement,
@@ -2299,24 +2738,29 @@ const activateLogTab = bindDialogTabs(
   [
     document.getElementById("tab-log-messages") as HTMLButtonElement,
     document.getElementById("tab-log-console") as HTMLButtonElement,
+    document.getElementById("tab-log-schema") as HTMLButtonElement,
   ],
   [
     document.getElementById("panel-log-messages") as HTMLElement,
     document.getElementById("panel-log-console") as HTMLElement,
+    document.getElementById("panel-log-schema") as HTMLElement,
   ],
   (idx) => {
     if (idx === 0) {
       renderHistoryList(document, elHistoryContainer, messageHistory.list());
-    } else {
+    } else if (idx === 1) {
       renderDevConsoleOutput();
+    } else {
+      renderDevSchemaInspector();
     }
   }
 );
 
-function openMessagesConsoleModal(initialTab: "messages" | "console" = "messages") {
+function openMessagesConsoleModal(initialTab: "messages" | "console" | "schema" = "messages") {
   renderHistoryList(document, elHistoryContainer, messageHistory.list());
   renderDevConsoleOutput();
-  activateLogTab(initialTab === "console" ? 1 : 0);
+  renderDevSchemaInspector();
+  activateLogTab(initialTab === "console" ? 1 : initialTab === "schema" ? 2 : 0);
   if (!dlgHistory.open) dlgHistory.showModal();
 }
 
@@ -2378,6 +2822,15 @@ function openInstallConsentModal(zipPath: string, insp: InstallInspection) {
   const p = document.createElement("p");
   p.textContent = `${insp.name} (${insp.module_id}) v${insp.version} — ${insp.summary}`;
   sumEl.appendChild(p);
+  // Fase 3 #105: Show explicit version diff & permission-change notice on upgrade
+  if (insp.is_upgrade && insp.previous_version) {
+    const diffP = document.createElement("p");
+    diffP.className = "badge";
+    diffP.textContent = insp.requires_reconsent
+      ? `Actualización: v${insp.previous_version} → v${insp.version} · ⚠ Solicita permisos ampliados`
+      : `Actualización: v${insp.previous_version} → v${insp.version} · Sin nuevos permisos`;
+    sumEl.appendChild(diffP);
+  }
 
   const listEl = document.getElementById("install-permissions") as HTMLElement;
   listEl.replaceChildren();
@@ -2446,7 +2899,33 @@ document.getElementById("btn-toggle-pass")?.addEventListener("click", (e) => {
   btn.setAttribute("aria-pressed", showing ? "false" : "true");
 });
 
-// Fase 1 #31 & #32: Filterable & sortable private files list
+// Fase 1 #31/#32 + Fase 2 #81 (preview), #82 (batch delete), #84 (copy key)
+function syncPrivateBatchDeleteBtn() {
+  const btn = document.getElementById("btn-delete-selected-priv") as HTMLButtonElement | null;
+  if (!btn) return;
+  btn.textContent = `Borrar seleccionados (${selectedPrivateFileKeys.size})`;
+  btn.hidden = selectedPrivateFileKeys.size === 0;
+}
+
+document.getElementById("btn-delete-selected-priv")?.addEventListener("click", async () => {
+  if (!activeModuleId || selectedPrivateFileKeys.size === 0) return;
+  const keys = [...selectedPrivateFileKeys];
+  if (!window.confirm(`¿Eliminar definitivamente ${keys.length} archivo(s) privado(s)?`)) return;
+  try {
+    const count = await invoke<number>("delete_private_files_batch", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+      keys,
+    });
+    selectedPrivateFileKeys.clear();
+    syncPrivateBatchDeleteBtn();
+    showToast("info", `${count} archivo(s) privado(s) eliminado(s).`);
+    await refreshDataModal();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
 function renderPrivateFilesList() {
   if (!activeModuleId) return;
   const modId = activeModuleId;
@@ -2461,6 +2940,7 @@ function renderPrivateFilesList() {
     (document.getElementById("private-files-sort") as HTMLSelectElement | null)?.value ?? "name";
 
   pfList.replaceChildren();
+  syncPrivateBatchDeleteBtn();
   const filtered = lastPrivateFilesSnapshot.filter(
     (pf) => !filterVal || pf.key.toLowerCase().includes(filterVal)
   );
@@ -2484,7 +2964,18 @@ function renderPrivateFilesList() {
   for (const pf of filtered) {
     const li = document.createElement("li");
     li.className = "profile-row";
-    const txt = document.createElement("span");
+    const left = document.createElement("label");
+    left.className = "inline-option";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = selectedPrivateFileKeys.has(pf.key);
+    cb.setAttribute("aria-label", `Seleccionar ${pf.key}`);
+    cb.addEventListener("change", () => {
+      if (cb.checked) selectedPrivateFileKeys.add(pf.key);
+      else selectedPrivateFileKeys.delete(pf.key);
+      syncPrivateBatchDeleteBtn();
+    });
+
     const modDate = pf.modified_at
       ? new Date(pf.modified_at).toLocaleString("es-AR", {
           day: "2-digit",
@@ -2494,11 +2985,53 @@ function renderPrivateFilesList() {
           minute: "2-digit",
         })
       : "";
+    const txt = document.createElement("span");
     txt.textContent = modDate
       ? `${pf.key} · ${formatBytes(pf.size_bytes)} · ${modDate}`
       : `${pf.key} · ${formatBytes(pf.size_bytes)}`;
+    left.append(cb, txt);
+
     const acts = document.createElement("div");
     acts.className = "inline-actions";
+
+    // Fase 2 #81: Quick read-only preview for text/JSON/Markdown files (<= 256 KB)
+    if (pf.size_bytes <= 256 * 1024 && /\.(txt|md|json|csv|toml|log|xml|yaml|yml|typ)$/i.test(pf.key)) {
+      const btnPrev = document.createElement("button");
+      btnPrev.type = "button";
+      btnPrev.className = "btn btn-sm btn-ghost";
+      btnPrev.textContent = "Ver";
+      btnPrev.addEventListener("click", async () => {
+        try {
+          const data = await invoke<{ key: string; text: string; size_bytes: number; truncated: boolean }>(
+            "read_private_file_preview",
+            { moduleId: modId, profileId: pid, key: pf.key }
+          );
+          (document.getElementById("priv-preview-meta") as HTMLElement).textContent =
+            `${data.key} · ${formatBytes(data.size_bytes)}${data.truncated ? " (truncado a 256 KB)" : ""}`;
+          (document.getElementById("priv-preview-content") as HTMLElement).textContent = data.text;
+          dlgPrivPreview.showModal();
+        } catch (e: any) {
+          showToast("error", e?.message ?? String(e));
+        }
+      });
+      acts.appendChild(btnPrev);
+    }
+
+    // Fase 2 #84: Copy relative key
+    const btnKey = document.createElement("button");
+    btnKey.type = "button";
+    btnKey.className = "btn btn-sm btn-ghost";
+    btnKey.textContent = "Copiar clave";
+    btnKey.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(pf.key);
+        showToast("success", `Clave copiada: ${pf.key}`);
+      } catch {
+        showToast("warning", pf.key);
+      }
+    });
+    acts.appendChild(btnKey);
+
     const btnExp = document.createElement("button");
     btnExp.type = "button";
     btnExp.className = "btn btn-sm";
@@ -2521,14 +3054,120 @@ function renderPrivateFilesList() {
     btnDel.addEventListener("click", async () => {
       if (!window.confirm(`¿Borrar el archivo privado '${pf.key}'?`)) return;
       await invoke("delete_private_file", { moduleId: modId, profileId: pid, key: pf.key });
+      selectedPrivateFileKeys.delete(pf.key);
       showToast("info", `Archivo privado '${pf.key}' eliminado.`);
       await refreshDataModal();
     });
     acts.append(btnExp, btnDel);
-    li.append(txt, acts);
+    li.append(left, acts);
     pfList.appendChild(li);
   }
 }
+
+// Fase 3 #121: Searchable DB backups list with reason tag
+function renderDbBackupsList() {
+  if (!activeModuleId) return;
+  const modId = activeModuleId;
+  const pid = activeProfileId;
+  const dbList = document.getElementById("db-backups-list") as HTMLElement;
+  const q = (
+    (document.getElementById("db-backups-filter") as HTMLInputElement | null)?.value ?? ""
+  )
+    .trim()
+    .toLowerCase();
+  dbList.replaceChildren();
+  const filtered = lastDbBackupsSnapshot.filter((b) => {
+    if (!q) return true;
+    return (
+      b.file_name.toLowerCase().includes(q) ||
+      (b.reason ?? "").toLowerCase().includes(q) ||
+      b.modified_at.toLowerCase().includes(q)
+    );
+  });
+  if (filtered.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent =
+      lastDbBackupsSnapshot.length === 0
+        ? "Todavía no hay respaldos automáticos en este perfil."
+        : "Ningún respaldo .db coincide con el filtro.";
+    dbList.appendChild(li);
+    return;
+  }
+  for (const b of filtered) {
+    const li = document.createElement("li");
+    li.className = "profile-row";
+    const txt = document.createElement("span");
+    const reasonTag = b.reason ? ` [${b.reason}]` : "";
+    txt.textContent = `${b.file_name}${reasonTag} · ${formatBytes(b.size_bytes)}`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-sm";
+    btn.textContent = "Restaurar";
+    btn.addEventListener("click", async () => {
+      if (!window.confirm(`¿Restaurar '${b.file_name}' sobre la base '${b.db_alias}'?`)) return;
+      try {
+        await proxy.closeModule(modId, pid);
+        await invoke("restore_profile_db_backup", {
+          moduleId: modId,
+          profileId: pid,
+          fileName: b.file_name,
+        });
+        showToast("success", `Base '${b.db_alias}' restaurada desde ${b.file_name}.`);
+        await openApp(modId, pid, false);
+        await refreshDataModal();
+      } catch (e: any) {
+        showToast("error", e?.message ?? String(e));
+      }
+    });
+    li.append(txt, btn);
+    dbList.appendChild(li);
+  }
+}
+
+document.getElementById("db-backups-filter")?.addEventListener("input", () => {
+  renderDbBackupsList();
+});
+
+// Fase 2 #75: Run PRAGMA quick_check on demand
+document.getElementById("btn-quick-check-db")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const res = await invoke<
+      Array<{ db_alias: string; ok: boolean; user_version: number; messages: string[] }>
+    >("quick_check_profile_dbs_cmd", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    });
+    if (res.length === 0) {
+      showToast("info", "Este perfil todavía no tiene bases SQLite creadas.");
+      return;
+    }
+    const allOk = res.every((r) => r.ok);
+    const summary = res
+      .map((r) => `${r.db_alias} (v${r.user_version}): ${r.ok ? "OK ✓" : r.messages.join("; ")}`)
+      .join(" | ");
+    showToast(allOk ? "success" : "error", `PRAGMA quick_check → ${summary}`);
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// Fase 2 #74: Export profile print config & templates (without SQLite DBs)
+document.getElementById("btn-export-profile-cfg")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const saved = await invoke<boolean>("export_profile_config_template", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    });
+    if (saved) {
+      showToast("success", "Configuración y plantillas del perfil exportadas (sin base de datos).");
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
 
 document.getElementById("private-files-filter")?.addEventListener("input", () => {
   renderPrivateFilesList();
@@ -2601,53 +3240,52 @@ async function refreshDataModal() {
     }
   }
 
+  // Fase 3 #123: Display PRAGMA user_version schema versions
+  const verEl = document.getElementById("db-schema-versions") as HTMLElement | null;
+  if (verEl) {
+    const entries = Object.entries(stats.schema_versions ?? {});
+    if (entries.length > 0) {
+      verEl.textContent = `Versión de esquema SQLite (user_version): ${entries
+        .map(([k, v]) => `${k} = v${v}`)
+        .join(" · ")}`;
+      verEl.hidden = false;
+    } else {
+      verEl.hidden = true;
+    }
+  }
+
+  // Fase 2 #73: Compare disk usage across all profiles of this app
+  const cmpBox = document.getElementById("profiles-storage-compare") as HTMLElement | null;
+  if (cmpBox) {
+    cmpBox.replaceChildren();
+    const comparisons = await invoke<ProfileStorageComparison[]>("compare_profiles_storage", {
+      moduleId: modId,
+    }).catch(() => []);
+    for (const c of comparisons) {
+      const row = document.createElement("div");
+      row.className = "profile-row";
+      const lbl = document.createElement("span");
+      lbl.textContent = `${c.emoji ? `${c.emoji} ` : ""}${c.label} (${c.profile_id})`;
+      const meta = document.createElement("strong");
+      meta.textContent = `${formatBytes(c.total_bytes)} (DB ${formatBytes(c.db_bytes)} · ${c.db_rows} reg.)`;
+      row.append(lbl, meta);
+      cmpBox.appendChild(row);
+    }
+  }
+
   // #48 Auto-backup dir label
   const autoLbl = document.getElementById("auto-backup-dir-label") as HTMLElement;
   autoLbl.textContent = hostSettings.auto_backup_dir
     ? `Carpeta configurada: ${hostSettings.auto_backup_dir} (rotación de últimos 4 respaldos)`
     : "Sin carpeta automática configurada.";
 
-  // #49 Pre-migration DB backups
-  const dbList = document.getElementById("db-backups-list") as HTMLElement;
-  dbList.replaceChildren();
-  if (dbBackups.length === 0) {
-    const li = document.createElement("li");
-    li.className = "muted";
-    li.textContent = "Todavía no hay respaldos automáticos pre-migración en este perfil.";
-    dbList.appendChild(li);
-  } else {
-    for (const b of dbBackups) {
-      const li = document.createElement("li");
-      li.className = "profile-row";
-      const txt = document.createElement("span");
-      txt.textContent = `${b.file_name} · ${formatBytes(b.size_bytes)}`;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn btn-sm";
-      btn.textContent = "Restaurar";
-      btn.addEventListener("click", async () => {
-        if (!window.confirm(`¿Restaurar '${b.file_name}' sobre la base '${b.db_alias}'?`)) return;
-        try {
-          await proxy.closeModule(modId, pid);
-          await invoke("restore_profile_db_backup", {
-            moduleId: modId,
-            profileId: pid,
-            fileName: b.file_name,
-          });
-          showToast("success", `Base '${b.db_alias}' restaurada desde ${b.file_name}.`);
-          await openApp(modId, pid, false);
-          await refreshDataModal();
-        } catch (e: any) {
-          showToast("error", e?.message ?? String(e));
-        }
-      });
-      li.append(txt, btn);
-      dbList.appendChild(li);
-    }
-  }
+  // #49 + Fase 3 #121: Searchable pre-migration / pre-restore DB backups
+  lastDbBackupsSnapshot = dbBackups;
+  renderDbBackupsList();
 
-  // #63 + Fase 1 #31 & #32: Filterable/sortable private files explorer
+  // #63 + Fase 1 #31 & #32 + Fase 2 #81/#82/#84: Private files explorer
   lastPrivateFilesSnapshot = privFiles;
+  selectedPrivateFileKeys.clear();
   renderPrivateFilesList();
 }
 
@@ -2849,14 +3487,61 @@ function renderAuditEntries(filterText: string) {
   for (const item of filtered.slice(0, 60)) {
     const li = document.createElement("li");
     li.className = "audit-item";
+    // Fase 2 #88: Show age of cached response when served from net_cache
+    let cacheSuffix = "";
+    if (item.from_cache) {
+      const mins =
+        typeof item.cache_age_secs === "number" ? Math.max(0, Math.floor(item.cache_age_secs / 60)) : null;
+      cacheSuffix = mins !== null ? ` (caché · hace ${mins} min)` : " (caché)";
+    }
     const st = item.error_code
       ? `ERROR ${item.error_code}`
-      : `HTTP ${item.status ?? "?"}${item.from_cache ? " (caché)" : ""}`;
+      : `HTTP ${item.status ?? "?"}${cacheSuffix}`;
     li.textContent = `[${item.profile_id}] ${item.method} ${item.host} → ${st} (${item.bytes} B)`;
     ul.appendChild(li);
   }
   auditBox.appendChild(ul);
 }
+
+// Fase 3 #136: Export network audit log as CSV or JSON download
+function downloadTextFile(filename: string, mime: string, content: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+document.getElementById("btn-export-audit-csv")?.addEventListener("click", () => {
+  const header = "timestamp,module_id,profile_id,method,host,status,from_cache,cache_age_secs,bytes,error_code";
+  const rows = lastAuditSnapshot.map((i) =>
+    [
+      i.timestamp,
+      i.module_id,
+      i.profile_id,
+      i.method,
+      i.host,
+      i.status ?? "",
+      i.from_cache,
+      i.cache_age_secs ?? "",
+      i.bytes,
+      i.error_code ?? "",
+    ].join(",")
+  );
+  downloadTextFile("auditoria-red.csv", "text/csv;charset=utf-8", `${[header, ...rows].join("\n")}\n`);
+  showToast("success", "Auditoría de red exportada en CSV.");
+});
+
+document.getElementById("btn-export-audit-json")?.addEventListener("click", () => {
+  downloadTextFile(
+    "auditoria-red.json",
+    "application/json;charset=utf-8",
+    JSON.stringify(lastAuditSnapshot, null, 2)
+  );
+  showToast("success", "Auditoría de red exportada en JSON.");
+});
 
 document.getElementById("audit-filter-input")?.addEventListener("input", (e) => {
   renderAuditEntries((e.target as HTMLInputElement).value);
@@ -2890,6 +3575,7 @@ document.getElementById("btn-clear-audit")?.addEventListener("click", async () =
 
 document.getElementById("btn-run-net-diag")?.addEventListener("click", async () => {
   const out = document.getElementById("settings-net-diag-out") as HTMLElement;
+  const lanOut = document.getElementById("settings-lan-diag-out") as HTMLElement | null;
   out.textContent = "Verificando...";
   try {
     const diag = await invoke<{
@@ -2899,6 +3585,21 @@ document.getElementById("btn-run-net-diag")?.addEventListener("click", async () 
       audit_entries: number;
     }>("get_network_diagnostics");
     out.textContent = `Offline: ${diag.offline_mode ? "Sí" : "No"} · DNS: ${diag.dns_ok ? "OK ✓" : "Inaccesible"} · HTTPS_PROXY: ${diag.https_proxy_configured ? "Activo" : "No configurado"}`;
+
+    // Fase 3 #140: Also test reachability of allowed_local_hosts for active app
+    const localHosts = getActiveModuleRecord()?.granted_scopes.net?.allowed_local_hosts ?? [];
+    if (lanOut && localHosts.length > 0) {
+      const checks = await invoke<Array<{ host: string; reachable: boolean; latency_ms: number }>>(
+        "check_local_hosts_reachability_cmd",
+        { hosts: localHosts }
+      );
+      lanOut.textContent = `Hosts LAN: ${checks
+        .map((c) => `${c.host} ${c.reachable ? `✓ (${c.latency_ms} ms)` : "✗ sin respuesta"}`)
+        .join(" · ")}`;
+      lanOut.hidden = false;
+    } else if (lanOut) {
+      lanOut.hidden = true;
+    }
   } catch (e: any) {
     out.textContent = e?.message ?? String(e);
   }
@@ -2943,6 +3644,15 @@ async function openSettingsModal(initialTab: "config" | "data" = "config") {
     btn.textContent = isGranted ? "Revocar" : "Re-otorgar";
     btn.addEventListener("click", async () => {
       if (isGranted) {
+        // Fase 2 #90: Explicit confirmation before revoking native.sqlite on an active app
+        if (
+          cap === "native.sqlite" &&
+          !window.confirm(
+            "Si revocás 'native.sqlite', esta aplicación dejará de poder leer y guardar sus datos locales hasta que vuelvas a otorgarle el permiso. ¿Continuar?"
+          )
+        ) {
+          return;
+        }
         await invoke("revoke_module_permissions", { moduleId: modId, capability: cap });
         showToast("info", `Permiso ${cap} revocado.`);
       } else {
@@ -2990,6 +3700,50 @@ async function openSettingsModal(initialTab: "config" | "data" = "config") {
         warn.title = "Esta carpeta fue movida o eliminada del sistema operativo.";
         txt.appendChild(warn);
       }
+      const acts = document.createElement("div");
+      acts.className = "inline-actions";
+      // Fase 3 #134: Open persistent folder in OS file explorer
+      if (f.exists !== false) {
+        const btnOpenDir = document.createElement("button");
+        btnOpenDir.type = "button";
+        btnOpenDir.className = "btn btn-sm";
+        btnOpenDir.textContent = "Abrir carpeta";
+        btnOpenDir.addEventListener("click", async () => {
+          try {
+            await invoke("open_granted_folder_in_explorer", {
+              moduleId: modId,
+              profileId: activeProfileId,
+              folderId: f.folder_id,
+            });
+          } catch (e: any) {
+            showToast("error", e?.message ?? String(e));
+          }
+        });
+        acts.appendChild(btnOpenDir);
+      }
+      // Fase 3 #135: Rename visible label of persistent folder
+      const btnRenDir = document.createElement("button");
+      btnRenDir.type = "button";
+      btnRenDir.className = "btn btn-sm btn-ghost";
+      btnRenDir.textContent = "Renombrar";
+      btnRenDir.addEventListener("click", async () => {
+        const next = window.prompt("Nueva etiqueta para esta carpeta:", f.display_name);
+        if (!next?.trim()) return;
+        try {
+          await invoke("rename_granted_folder", {
+            moduleId: modId,
+            profileId: activeProfileId,
+            folderId: f.folder_id,
+            newLabel: next.trim(),
+          });
+          showToast("success", "Etiqueta de carpeta actualizada.");
+          await openSettingsModal();
+        } catch (e: any) {
+          showToast("error", e?.message ?? String(e));
+        }
+      });
+      acts.appendChild(btnRenDir);
+
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn btn-sm btn-danger";
@@ -3003,7 +3757,8 @@ async function openSettingsModal(initialTab: "config" | "data" = "config") {
         showToast("info", `Acceso revocado a la carpeta '${f.display_name}'.`);
         await openSettingsModal();
       });
-      li.append(txt, btn);
+      acts.appendChild(btn);
+      li.append(txt, acts);
       foldersList.appendChild(li);
     }
   }
@@ -3126,7 +3881,42 @@ async function openSettingsModal(initialTab: "config" | "data" = "config") {
     authSection.hidden = true;
   }
 
-  // #74 Network activity audit log with filter
+  // #74 + Fase 3 #137 & #138: Host traffic stats & per-host cache invalidation
+  const hostStatsEl = document.getElementById("settings-net-host-stats") as HTMLElement | null;
+  if (hostStatsEl) {
+    hostStatsEl.replaceChildren();
+    const hStats = await invoke<HostNetStats[]>("get_network_host_stats", {
+      moduleId: modId,
+    }).catch(() => []);
+    if (hStats.length === 0) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "Sin estadísticas de tráfico de red todavía.";
+      hostStatsEl.appendChild(p);
+    } else {
+      for (const hs of hStats) {
+        const row = document.createElement("div");
+        row.className = "profile-row";
+        const txt = document.createElement("span");
+        txt.textContent = `${hs.host} · ${hs.requests} req. · caché ${hs.cache_hit_rate_pct}% · ${formatBytes(hs.total_bytes)}${hs.errors > 0 ? ` · ${hs.errors} err.` : ""}`;
+        const btnInv = document.createElement("button");
+        btnInv.type = "button";
+        btnInv.className = "btn btn-sm btn-ghost";
+        btnInv.textContent = "Invalidar caché";
+        btnInv.addEventListener("click", async () => {
+          const removed = await invoke<number>("invalidate_host_net_cache", {
+            moduleId: modId,
+            profileId: activeProfileId,
+            host: hs.host,
+          });
+          showToast("info", `Se invalidaron ${removed} entrada(s) en caché para '${hs.host}'.`);
+        });
+        row.append(txt, btnInv);
+        hostStatsEl.appendChild(row);
+      }
+    }
+  }
+
   lastAuditSnapshot = await invoke<NetAuditEntry[]>("get_network_audit", {
     moduleId: modId,
   });
@@ -3329,7 +4119,9 @@ document.getElementById("btn-verify-registry-file")?.addEventListener("click", a
 
 async function copyActiveDeepLink() {
   if (!activeModuleId) return;
-  const uri = `paltaforma://open/${activeModuleId}/${activeProfileId}`;
+  // Fase 3 #110: Include active tab (?tab=<view_id>) in paltaforma:// deep link
+  const tabPart = currentViewId ? `&tab=${encodeURIComponent(currentViewId)}` : "";
+  const uri = `paltaforma://open/${activeModuleId}?profile=${encodeURIComponent(activeProfileId)}${tabPart}`;
   try {
     await navigator.clipboard.writeText(uri);
     showToast("success", `Enlace copiado: ${uri}`);
@@ -3341,7 +4133,8 @@ document.getElementById("btn-copy-deeplink")?.addEventListener("click", () => {
   void copyActiveDeepLink();
 });
 
-// --- Phase 3: Command Palette (Ctrl+K / Cmd+K), Template Manager, Deep Links & Shortcuts ---
+// --- Phase 3 + Fase 2 & 3 QoL: Command Palette (Ctrl+K / Cmd+K) ---
+const paletteUsageTracker = createPaletteUsageTracker(true);
 
 const commandPalette = bindCommandPalette(
   document,
@@ -3355,6 +4148,7 @@ const commandPalette = bindCommandPalette(
         id: `open:${mod.module_id}`,
         label: `Abrir ${mod.name}`,
         category: "App",
+        subtitle: `${mod.category ?? "General"} · v${mod.version}`,
         keywords: [mod.module_id, mod.category ?? "", ...mod.keywords],
         // Fase 1 #7: Shift+Enter launches app directly in Safe Mode
         secondaryHint: "Shift+Enter: modo seguro",
@@ -3364,27 +4158,55 @@ const commandPalette = bindCommandPalette(
     }
     if (activeModuleId) {
       const mod = getActiveModuleRecord();
+      const profLabel = mod?.profiles?.[activeProfileId]?.label ?? activeProfileId;
       activeSchema.views.forEach((view, idx) => {
         cmds.push({
           id: `view:${view.id}`,
           label: `Ir a vista: ${view.title ?? view.id}`,
           category: "Vista",
+          subtitle: `${mod?.name ?? activeModuleId} · Perfil ${profLabel}`,
           shortcut: idx < 9 ? `Alt+${idx + 1}` : undefined,
           run: () => selectTabByIndex(idx),
         });
       });
+      // Fase 3 #107: Dynamic palette_actions declared by the active module
+      if (Array.isArray((activeSchema as any).palette_actions)) {
+        for (const pa of (activeSchema as any).palette_actions) {
+          if (!pa?.action || !pa?.label) continue;
+          cmds.push({
+            id: `modact:${activeModuleId}:${pa.action}`,
+            label: String(pa.label),
+            category: "Módulo",
+            subtitle: `${mod?.name ?? activeModuleId} · Perfil ${profLabel}`,
+            keywords: Array.isArray(pa.keywords) ? pa.keywords.map(String) : [],
+            run: async () => {
+              const res = await executeAction(activeModuleId!, String(pa.action), pa.payload ?? {});
+              await handleActionResponse(res);
+            },
+          });
+        }
+      }
       if (mod?.profiles) {
         for (const p of Object.values(mod.profiles)) {
           cmds.push({
             id: `prof:${p.profile_id}`,
-            label: `Cambiar al perfil: ${p.label}`,
+            label: `Cambiar al perfil: ${p.emoji ? `${p.emoji} ` : ""}${p.label}`,
             category: "Perfil",
+            subtitle: `${mod.name} · ${p.profile_id}${p.notes ? ` · ${p.notes}` : ""}`,
             secondaryHint: "Shift+Enter: modo seguro",
             run: () => openApp(mod.module_id, p.profile_id, false),
             runSecondary: () => openApp(mod.module_id, p.profile_id, true),
           });
         }
       }
+      cmds.push({
+        id: "diag:schema",
+        label: "Abrir Inspector de esquema UI JSON",
+        category: "Diagnóstico",
+        subtitle: `${mod?.name ?? activeModuleId}`,
+        keywords: ["schema", "json", "inspector", "vistas"],
+        run: () => openMessagesConsoleModal("schema"),
+      });
       if (mod?.granted_scopes.typst?.enabled) {
         cmds.push({
           id: "act:templates",
@@ -3441,7 +4263,81 @@ const commandPalette = bindCommandPalette(
         }
       );
     }
+    // Fase 2 #56 (`?` Preferencias) & #57 (`!` Diagnóstico) quick commands
     cmds.push(
+      {
+        id: "pref:theme-dark",
+        label: "Cambiar a tema oscuro",
+        category: "Preferencias",
+        subtitle: "Apariencia del host",
+        keywords: ["tema", "oscuro", "dark", "apariencia"],
+        run: async () => {
+          hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+            settings: { ...hostSettings, theme: "dark" },
+          });
+          applyHostAppearance(hostSettings);
+        },
+      },
+      {
+        id: "pref:theme-light",
+        label: "Cambiar a tema claro",
+        category: "Preferencias",
+        subtitle: "Apariencia del host",
+        keywords: ["tema", "claro", "light", "apariencia"],
+        run: async () => {
+          hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+            settings: { ...hostSettings, theme: "light" },
+          });
+          applyHostAppearance(hostSettings);
+        },
+      },
+      {
+        id: "pref:contrast",
+        label: hostSettings.high_contrast
+          ? "Desactivar modo alto contraste"
+          : "Activar modo alto contraste (WCAG AAA)",
+        category: "Preferencias",
+        subtitle: "Accesibilidad visual",
+        keywords: ["contraste", "accesibilidad", "wcag"],
+        run: async () => {
+          hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+            settings: { ...hostSettings, high_contrast: !hostSettings.high_contrast },
+          });
+          applyHostAppearance(hostSettings);
+        },
+      },
+      {
+        id: "diag:copy",
+        label: "Copiar informe de diagnóstico sanitizado",
+        category: "Diagnóstico",
+        subtitle: "Soporte y depuración",
+        keywords: ["diagnostico", "soporte", "bug", "copiar"],
+        run: () => copyDiagnosticReport(),
+      },
+      {
+        id: "diag:logs",
+        label: "Abrir carpeta de logs del host",
+        category: "Diagnóstico",
+        subtitle: "Registros locales JSONL",
+        keywords: ["logs", "carpeta", "registros"],
+        run: async () => {
+          await invoke("open_logs_folder");
+        },
+      },
+      {
+        id: "diag:suspend-all",
+        label: "Suspender todos los Workers activos en RAM",
+        category: "Diagnóstico",
+        subtitle: "Liberar memoria",
+        keywords: ["workers", "ram", "suspender", "memoria"],
+        run: async () => {
+          for (const inst of proxy.getActiveInstances()) {
+            await proxy.closeModule(inst.moduleId, inst.profileId);
+          }
+          if (activeModuleId) elBtnHome.click();
+          showToast("info", "Todos los Workers activos fueron suspendidos.");
+        },
+      },
       {
         id: "act:offline",
         label: hostSettings.offline_mode
@@ -3502,7 +4398,8 @@ const commandPalette = bindCommandPalette(
       }
     );
     return cmds;
-  }
+  },
+  paletteUsageTracker
 );
 
 async function loadLocalDevDirectory() {
@@ -3543,6 +4440,37 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
     commandPalette.open();
     return;
   }
+  // Fase 2 #71: Ctrl+Shift+P opens quick profile switcher in palette (`@`)
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "p" && activeModuleId) {
+    e.preventDefault();
+    commandPalette.open("@");
+    return;
+  }
+  // Fase 2 #86: Ctrl+Shift+O toggles global offline mode
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "o") {
+    e.preventDefault();
+    elBtnOfflineToggle.click();
+    return;
+  }
+  // Fase 2 #55: Ctrl+Tab toggles between last 2 active apps
+  if (e.ctrlKey && e.key === "Tab" && previousOpenedSession) {
+    e.preventDefault();
+    const target = previousOpenedSession;
+    void openApp(target.moduleId, target.profileId, false);
+    return;
+  }
+  // Fase 2 #62: Ctrl+F focuses active data_table or Markdown internal search bar
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "f" && activeModuleId) {
+    const innerSearch = elAppContent.querySelector<HTMLInputElement>(
+      ".table-filter, .md-search-bar input[type='search']"
+    );
+    if (innerSearch) {
+      e.preventDefault();
+      innerSearch.focus();
+      innerSearch.select();
+      return;
+    }
+  }
   // #92 Ctrl+R reloads active local development folder without repackaging .palta
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r" && activeModuleId && devDirByModule.has(activeModuleId)) {
     e.preventDefault();
@@ -3572,6 +4500,41 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
     activeEl?.tagName === "SELECT" ||
     activeEl?.isContentEditable;
   const anyDialogOpen = Boolean(document.querySelector("dialog[open]"));
+
+  // Fase 2 #53: Arrow keys navigate launcher cards and Enter opens focused card
+  if (
+    !activeModuleId &&
+    !anyDialogOpen &&
+    !isEditing &&
+    ["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp", "Enter"].includes(e.key)
+  ) {
+    const cards = Array.from(elLauncherGrid.querySelectorAll<HTMLElement>(".card"));
+    if (cards.length > 0) {
+      if (e.key === "Enter" && focusedLauncherCardIdx >= 0 && cards[focusedLauncherCardIdx]) {
+        e.preventDefault();
+        const modId = cards[focusedLauncherCardIdx].dataset.moduleId;
+        if (modId) void openApp(modId, "default", false);
+        return;
+      }
+      if (e.key !== "Enter") {
+        e.preventDefault();
+        const cols = elLauncherGrid.classList.contains("is-list")
+          ? 1
+          : Math.max(1, Math.floor(elLauncherGrid.clientWidth / 280));
+        if (focusedLauncherCardIdx < 0) focusedLauncherCardIdx = 0;
+        else if (e.key === "ArrowRight") focusedLauncherCardIdx = (focusedLauncherCardIdx + 1) % cards.length;
+        else if (e.key === "ArrowLeft")
+          focusedLauncherCardIdx = (focusedLauncherCardIdx - 1 + cards.length) % cards.length;
+        else if (e.key === "ArrowDown")
+          focusedLauncherCardIdx = Math.min(cards.length - 1, focusedLauncherCardIdx + cols);
+        else if (e.key === "ArrowUp")
+          focusedLauncherCardIdx = Math.max(0, focusedLauncherCardIdx - cols);
+        cards.forEach((c, i) => c.classList.toggle("is-kb-focused", i === focusedLauncherCardIdx));
+        cards[focusedLauncherCardIdx]?.focus();
+        return;
+      }
+    }
+  }
 
   // Fase 1 #8: Shortcuts cheat-sheet via ? or Ctrl+/
   if (
@@ -3618,10 +4581,14 @@ window.addEventListener("offline", () => {
 });
 
 async function renderHostPrefsDynamicPanels() {
-  // #82 Active instances monitor with manual "Suspender ahora"
+  // #82 + Fase 2 #91: Active instances monitor + warm Workers summary
   const instList = document.getElementById("active-instances-list") as HTMLElement;
   instList.replaceChildren();
   const detailed = proxy.getDetailedInstances();
+  const summaryBadge = document.getElementById("pref-workers-summary");
+  if (summaryBadge) {
+    summaryBadge.textContent = `Workers tibios: ${detailed.length}/${hostSettings.max_warm_workers ?? 3}`;
+  }
   if (detailed.length === 0) {
     const li = document.createElement("li");
     li.className = "muted";
@@ -3695,8 +4662,14 @@ function openHostPrefsModal() {
   const scaleOut = document.getElementById("pref-font-scale-out") as HTMLOutputElement;
   scaleIn.value = String(hostSettings.font_scale);
   scaleOut.textContent = `${hostSettings.font_scale}%`;
+  (document.getElementById("pref-high-contrast") as HTMLInputElement).checked = Boolean(
+    hostSettings.high_contrast
+  );
   (document.getElementById("pref-minimize-tray") as HTMLInputElement).checked = Boolean(
     hostSettings.minimize_to_tray
+  );
+  (document.getElementById("pref-open-last-app") as HTMLInputElement).checked = Boolean(
+    hostSettings.open_last_app_on_start
   );
   (document.getElementById("pref-idle-minutes") as HTMLInputElement).value = String(
     hostSettings.idle_suspend_minutes ?? 15
@@ -3770,6 +4743,12 @@ document.getElementById("btn-check-updates")?.addEventListener("click", async ()
   }
 });
 
+// Fase 3 #108: Reset command palette history & frequency stats
+document.getElementById("btn-reset-palette-stats")?.addEventListener("click", () => {
+  commandPalette.tracker.reset();
+  showToast("info", "Historial y ranking de la paleta Ctrl+K restablecidos.");
+});
+
 document.getElementById("pref-font-scale")?.addEventListener("input", (e) => {
   const val = (e.target as HTMLInputElement).value;
   const out = document.getElementById("pref-font-scale-out");
@@ -3782,7 +4761,9 @@ document.getElementById("btn-save-host-prefs")?.addEventListener("click", async 
     theme: (document.getElementById("pref-theme") as HTMLSelectElement).value as GlobalSettings["theme"],
     density: (document.getElementById("pref-density") as HTMLSelectElement).value as GlobalSettings["density"],
     font_scale: Number((document.getElementById("pref-font-scale") as HTMLInputElement).value) || 100,
+    high_contrast: (document.getElementById("pref-high-contrast") as HTMLInputElement).checked,
     minimize_to_tray: (document.getElementById("pref-minimize-tray") as HTMLInputElement).checked,
+    open_last_app_on_start: (document.getElementById("pref-open-last-app") as HTMLInputElement).checked,
     idle_suspend_minutes:
       Number((document.getElementById("pref-idle-minutes") as HTMLInputElement).value) || 15,
     max_warm_workers:
@@ -3805,13 +4786,59 @@ document.getElementById("btn-save-host-prefs")?.addEventListener("click", async 
   }
 });
 
+// Fase 2 #78: Quick Typst snippets insertion buttons
+const TYPST_SNIPPETS: Record<string, string> = {
+  table:
+    '\n#table(\n  columns: (1fr, auto, auto),\n  table.header([Concepto], [Cant.], [Importe]),\n  ..data.at("rows", default: ()).flatten().map(c => [#c])\n)\n',
+  total:
+    '\n#align(right)[#text(size: 12pt, weight: "bold")[TOTAL: #data.at("total", default: "$ 0,00")]]\n',
+  date: '\nFecha: #datetime.today().display("[day]/[month]/[year]")\n',
+  logo: '\n#if meta.branding.logo_file != none [#image("/_assets/" + meta.branding.logo_file, height: 12mm)]\n',
+};
+
+document.querySelectorAll<HTMLButtonElement>("[data-tpl-snippet]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const key = btn.dataset.tplSnippet ?? "";
+    const snippet = TYPST_SNIPPETS[key];
+    const ta = document.getElementById("tpl-source-input") as HTMLTextAreaElement | null;
+    if (!snippet || !ta) return;
+    const pos = ta.selectionStart ?? ta.value.length;
+    ta.value = `${ta.value.slice(0, pos)}${snippet}${ta.value.slice(pos)}`;
+    ta.focus();
+    ta.setSelectionRange(pos + snippet.length, pos + snippet.length);
+    void renderLiveTemplateDraftPreview();
+  });
+});
+
+document.getElementById("tpl-sample-data")?.addEventListener("input", () => {
+  if (tplDebounceTimer) clearTimeout(tplDebounceTimer);
+  tplDebounceTimer = setTimeout(() => {
+    void renderLiveTemplateDraftPreview();
+  }, 450);
+});
+
 async function renderLiveTemplateDraftPreview() {
   if (!activeModuleId) return;
-  const src = (document.getElementById("tpl-source-input") as HTMLTextAreaElement).value;
+  const ta = document.getElementById("tpl-source-input") as HTMLTextAreaElement;
+  const src = ta.value;
   if (!src.trim()) {
     tplDraftPreviewRenderer.clear();
     elTplLiveError.hidden = true;
     return;
+  }
+  // Fase 2 #79: Parse editable sample_data JSON for live template testing
+  let sampleData: unknown = null;
+  const sampleRaw = (
+    document.getElementById("tpl-sample-data") as HTMLTextAreaElement | null
+  )?.value.trim();
+  if (sampleRaw) {
+    try {
+      sampleData = JSON.parse(sampleRaw);
+    } catch (jsonErr: any) {
+      elTplLiveError.textContent = `sample_data JSON inválido: ${jsonErr?.message ?? jsonErr}`;
+      elTplLiveError.hidden = false;
+      return;
+    }
   }
   // Fase 1 #30: Non-flicker compiling state on live template draft preview
   elTplLivePreview.classList.add("is-compiling");
@@ -3820,12 +4847,28 @@ async function renderLiveTemplateDraftPreview() {
       moduleId: activeModuleId,
       profileId: activeProfileId,
       source: src,
+      sampleData,
     });
     elTplLiveError.hidden = true;
     tplDraftPreviewRenderer.renderPages(res.pages, res.page_count);
   } catch (e: any) {
-    elTplLiveError.textContent = e?.message ?? String(e);
+    const msg = e?.message ?? String(e);
+    elTplLiveError.textContent = msg;
     elTplLiveError.hidden = false;
+    // Fase 2 #77: Jump cursor to exact error line/column returned by Typst compiler
+    const m = msg.match(/Línea\s+(\d+),\s+col\s+(\d+)/i);
+    if (m) {
+      const targetLine = Math.max(1, Number(m[1]));
+      const targetCol = Math.max(1, Number(m[2]));
+      const lines = src.split("\n");
+      let offset = 0;
+      for (let i = 0; i < Math.min(targetLine - 1, lines.length); i++) {
+        offset += lines[i].length + 1;
+      }
+      offset = Math.min(src.length, offset + targetCol - 1);
+      ta.focus();
+      ta.setSelectionRange(offset, Math.min(src.length, offset + 12));
+    }
   } finally {
     elTplLivePreview.classList.remove("is-compiling");
   }
@@ -4016,6 +5059,11 @@ document.getElementById("btn-clear-taint")?.addEventListener("click", async () =
 
 async function handleDeepLink(dl: ParsedDeepLink) {
   await openApp(dl.module_id, dl.profile_id, false);
+  // Fase 3 #110: Jump directly to ?tab=<view_id> if provided
+  if (dl.tab && activeSchema.views.length > 0) {
+    const tIdx = activeSchema.views.findIndex((v) => String(v.id) === dl.tab);
+    if (tIdx >= 0) await selectTabByIndex(tIdx);
+  }
   if (dl.tainted) {
     await proxy.setInstanceTainted(dl.module_id, true, dl.profile_id);
     elTaintText.textContent = `Sesión abierta desde enlace externo (${dl.raw_uri}): escritura y sidecars bloqueados hasta confirmar.`;
@@ -4155,20 +5203,20 @@ async function initShell() {
       return;
     }
 
-    // Fase 1 #34: If user dropped directly over a targeted file-picker, feed handles straight to it
+    // Fase 1 #34 + Fase 2 #83: Drop onto targeted file-picker or global window with per-file error summary
     if (hoveredDropTarget) {
       const target = hoveredDropTarget;
       target.el.classList.remove("is-drop-target");
       hoveredDropTarget = null;
       try {
-        const rawFiles = (await proxy.registerDroppedFilesOnly(
-          activeModuleId,
-          paths,
-          activeProfileId
-        )) as PickedFilePayload[];
-        if (rawFiles.length > 0) {
-          target.applyFiles(rawFiles);
-          showToast("success", `${rawFiles.length} archivo(s) asignado(s) al campo.`);
+        const res = await proxy.handleFileDropDetailed(activeModuleId, paths, activeProfileId, true);
+        if (res.accepted.length > 0) {
+          target.applyFiles(res.accepted as PickedFilePayload[]);
+          showToast("success", `${res.accepted.length} archivo(s) asignado(s) al campo.`);
+        }
+        if (res.rejected.length > 0) {
+          const detail = res.rejected.map((r) => `${r.name}: ${r.reason}`).join(" | ");
+          showToast("warning", `Se rechazaron ${res.rejected.length} archivo(s) — ${detail}`);
         }
       } catch (err: any) {
         showToast("error", err?.message ?? "No se pudieron cargar los archivos en el campo.");
@@ -4177,8 +5225,17 @@ async function initShell() {
     }
 
     try {
-      const res = await proxy.handleFileDrop(activeModuleId, paths, activeProfileId);
-      await handleActionResponse(res);
+      const res = await proxy.handleFileDropDetailed(activeModuleId, paths, activeProfileId, false);
+      if (res.rejected.length > 0) {
+        const detail = res.rejected.map((r) => `${r.name}: ${r.reason}`).join(" | ");
+        showToast(
+          "warning",
+          `${res.accepted.length} aceptado(s), ${res.rejected.length} rechazado(s): ${detail}`
+        );
+      }
+      if (res.actionResult) {
+        await handleActionResponse(res.actionResult);
+      }
     } catch (err: any) {
       showToast("error", err?.message ?? "No se pudieron abrir los archivos arrastrados.");
     }
@@ -4211,15 +5268,40 @@ async function initShell() {
         : "No había instancias tibias abiertas."
     );
   });
-  // Fase 1 #10: Confirm before exiting when background tasks or bootstrap are in flight
-  await listen("paltaforma://confirm-exit", () => {
+  // Fase 1 #10 & Fase 3 #125: Confirm exit on active tasks or overdue auto-backup
+  await listen<{
+    active_tasks?: number;
+    pending_autobackup?: { module_id: string; profile_id: string } | null;
+  }>("paltaforma://confirm-exit", (ev) => {
     if (dlgConfirmExit.open) return;
+    pendingExitAutobackup = ev.payload?.pending_autobackup ?? null;
+    const tasks = ev.payload?.active_tasks ?? 0;
+    const txt = document.getElementById("confirm-exit-text") as HTMLElement;
+    const btnBakExit = document.getElementById("btn-exit-with-backup") as HTMLButtonElement | null;
+    if (pendingExitAutobackup && tasks === 0) {
+      txt.textContent = `Hace varios días que no se ejecuta el respaldo automático de ${activeSourceLabel(pendingExitAutobackup.module_id)} (${pendingExitAutobackup.profile_id}). ¿Querés respaldar antes de cerrar?`;
+    } else {
+      txt.textContent =
+        "Todavía hay una operación activa (como una descarga o respaldo). ¿Querés esperar a que termine o salir igual?";
+    }
+    if (btnBakExit) btnBakExit.hidden = !pendingExitAutobackup;
+
     dlgConfirmExit.returnValue = "";
     dlgConfirmExit.showModal();
     dlgConfirmExit.addEventListener(
       "close",
-      () => {
-        if (dlgConfirmExit.returnValue === "exit") {
+      async () => {
+        if (dlgConfirmExit.returnValue === "backup-and-exit" && pendingExitAutobackup) {
+          try {
+            await invoke("run_auto_backup_now", {
+              moduleId: pendingExitAutobackup.module_id,
+              profileId: pendingExitAutobackup.profile_id,
+            });
+          } catch {
+            // proceed to exit anyway
+          }
+          void invoke("force_exit_app");
+        } else if (dlgConfirmExit.returnValue === "exit") {
           void invoke("force_exit_app");
         }
       },
@@ -4233,6 +5315,18 @@ async function initShell() {
   hostSettings = await invoke<GlobalSettings>("get_global_settings");
   applyHostAppearance(hostSettings);
   await refreshModules();
+
+  // Fase 2 #93: Check crash sentinel from previous unexpected termination
+  const crashInfo = await invoke<{ module_id?: string; profile_id?: string } | null>(
+    "take_crash_sentinel"
+  ).catch(() => null);
+  if (crashInfo && crashInfo.module_id) {
+    crashedSessionHint = crashInfo;
+    const ctxt = document.getElementById("crash-recovery-text") as HTMLElement;
+    ctxt.textContent = `⚠ paltaforma se cerró de forma inesperada mientras usabas ${activeSourceLabel(crashInfo.module_id)} (${crashInfo.profile_id ?? "default"}).`;
+    elCrashBanner.hidden = false;
+  }
+
   const bs = await invoke<BootstrapStatus>("bootstrap_status");
   if (!bs.ready) {
     openBootstrapModal(bs);
@@ -4243,6 +5337,16 @@ async function initShell() {
     const pendingDl = await invoke<ParsedDeepLink | null>("take_pending_deeplink");
     if (pendingDl) {
       await handleDeepLink(pendingDl);
+    } else if (
+      !crashedSessionHint &&
+      hostSettings.open_last_app_on_start &&
+      hostSettings.recent_sessions.length > 0
+    ) {
+      // Fase 2 #52: Optional auto-resume of last opened (app, profile)
+      const last = hostSettings.recent_sessions[0];
+      if (modules.some((m) => m.module_id === last.module_id)) {
+        await openApp(last.module_id, last.profile_id, false);
+      }
     }
   }
 }

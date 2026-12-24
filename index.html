@@ -7,13 +7,16 @@
     <title>paltaforma</title>
   </head>
   <body>
+    <a href="#workspace" class="skip-link">Saltar al contenido principal</a>
     <div id="app" class="shell">
       <header class="topbar">
         <div class="topbar-left">
           <img id="brand-icon" src="/icon.png" alt="" class="brand-icon" width="24" height="24" />
           <button id="btn-home" type="button" class="btn btn-sm btn-ghost">Apps</button>
           <span id="active-app-title" class="app-title">paltaforma</span>
+          <span id="app-breadcrumb" class="app-breadcrumb muted" hidden></span>
           <span id="profile-color-dot" class="profile-dot" hidden></span>
+          <span id="profile-emoji-badge" class="profile-emoji" hidden></span>
           <select
             id="profile-select"
             class="profile-select"
@@ -21,7 +24,10 @@
             hidden
           ></select>
           <button id="btn-profiles" type="button" class="btn btn-sm btn-ghost" hidden>Perfiles</button>
-          <span id="safe-mode-badge" class="badge badge-warn" hidden>Modo seguro</span>
+          <button id="btn-dev-reload" type="button" class="btn btn-sm badge-dev" title="Recargar carpeta local (Ctrl+R)" hidden>
+            DEV · Recargar
+          </button>
+          <span id="safe-mode-badge" class="badge badge-warn" hidden>⚠ Modo seguro</span>
         </div>
         <div class="topbar-right">
           <button id="btn-palette" type="button" class="btn btn-sm btn-ghost" title="Paleta rápida (Ctrl+K)">
@@ -76,6 +82,20 @@
         </div>
       </div>
 
+      <div id="crash-recovery-banner" class="banner banner-warn" hidden>
+        <span id="crash-recovery-text">
+          ⚠ Detectamos que paltaforma se cerró de forma inesperada en la sesión anterior.
+        </span>
+        <div class="banner-actions">
+          <button id="btn-crash-open-safe" type="button" class="btn btn-sm btn-primary">
+            Abrir última app en modo seguro
+          </button>
+          <button id="btn-crash-dismiss" type="button" class="btn btn-sm btn-ghost">
+            Descartar
+          </button>
+        </div>
+      </div>
+
       <div id="drop-overlay" class="drop-overlay" hidden aria-hidden="true">
         <div class="drop-overlay-card">
           <strong id="drop-overlay-title">Soltá tus archivos acá</strong>
@@ -83,17 +103,32 @@
         </div>
       </div>
 
-      <main id="workspace" class="workspace">
+      <main id="workspace" class="workspace" tabindex="-1">
         <section id="launcher-view" aria-label="Menú lanzador">
+          <div id="offline-launcher-banner" class="banner banner-warn" hidden>
+            <span>⊘ Modo sin conexión global activo: las apps solo usarán datos locales y caché.</span>
+            <button id="btn-launcher-go-online" type="button" class="btn btn-sm">Volver en línea</button>
+          </div>
           <div class="launcher-header">
             <h1>Tus aplicaciones</h1>
-            <input
-              id="launcher-search"
-              type="search"
-              class="search-input"
-              placeholder="Buscá por nombre, categoría o resumen..."
-              aria-label="Buscar aplicaciones"
-            />
+            <div class="launcher-controls">
+              <div id="launcher-status-filter" class="inline-actions" role="group" aria-label="Filtrar por estado">
+                <button type="button" class="chip-btn" data-status="all" aria-pressed="true">Todas</button>
+                <button type="button" class="chip-btn" data-status="active" aria-pressed="false">Activas</button>
+                <button type="button" class="chip-btn" data-status="favorites" aria-pressed="false">★ Favoritas</button>
+              </div>
+              <div class="inline-actions" role="group" aria-label="Modo de vista del lanzador">
+                <button id="btn-view-grid" type="button" class="btn btn-sm" aria-pressed="true" title="Vista cuadrícula">⊞ Cuadrícula</button>
+                <button id="btn-view-list" type="button" class="btn btn-sm" aria-pressed="false" title="Vista lista compacta">☰ Lista</button>
+              </div>
+              <input
+                id="launcher-search"
+                type="search"
+                class="search-input"
+                placeholder="Buscá por nombre, categoría o palabra clave..."
+                aria-label="Buscar aplicaciones"
+              />
+            </div>
           </div>
           <div id="recent-section" class="recent-section" hidden>
             <h2 class="section-subtitle">Abiertas recientemente</h2>
@@ -258,10 +293,25 @@
           </select>
         </label>
         <label class="inline-option">
+          <span>Márgenes</span>
+          <select id="preview-margins">
+            <option value="normal">Normal</option>
+            <option value="narrow">Estrecho</option>
+            <option value="wide">Amplio</option>
+          </select>
+        </label>
+        <label class="inline-option">
+          <span>Páginas PDF</span>
+          <input id="preview-page-range" type="text" placeholder="Ej.: 1-3, 5" style="width: 92px" title="Dejá vacío para exportar todas las páginas" />
+        </label>
+        <label class="inline-option">
           <input id="preview-branding" type="checkbox" checked />
           <span>Membrete</span>
         </label>
+        <button id="btn-toggle-orientation" type="button" class="btn btn-sm" title="Alternar Vertical / Apaisado">↔ Orientación</button>
+        <button id="btn-preview-twoup" type="button" class="btn btn-sm" aria-pressed="false" title="Vista lado a lado (2 páginas)">2 págs.</button>
         <button id="btn-save-preset" type="button" class="btn btn-sm">Guardar preset</button>
+        <button id="btn-delete-preset" type="button" class="btn btn-sm btn-ghost" hidden>Borrar preset</button>
         <button id="btn-preview-refresh" type="button" class="btn btn-sm">Actualizar</button>
         <button id="btn-preview-print" type="button" class="btn btn-sm">Imprimir</button>
         <button id="btn-preview-export" type="button" class="btn btn-primary btn-sm">Guardar PDF</button>
@@ -360,10 +410,15 @@
           <h2>Diagnóstico de conectividad</h2>
           <div class="inline-actions">
             <button id="btn-run-net-diag" type="button" class="btn btn-sm">
-              Verificar conectividad y proxy
+              Verificar conectividad, proxy y LAN
             </button>
             <span id="settings-net-diag-out" class="muted"></span>
           </div>
+          <div id="settings-lan-diag-out" class="muted" hidden></div>
+
+          <hr />
+          <h2>Estadísticas y caché por dominio</h2>
+          <div id="settings-net-host-stats" class="stack"></div>
 
           <hr />
           <div class="inline-actions" style="justify-content: space-between">
@@ -373,10 +428,12 @@
                 id="audit-filter-input"
                 type="search"
                 class="search-input"
-                style="width: 200px"
+                style="width: 180px"
                 placeholder="Filtrar por host, perfil o HTTP..."
               />
-              <button id="btn-copy-audit" type="button" class="btn btn-sm">Copiar log</button>
+              <button id="btn-export-audit-csv" type="button" class="btn btn-sm">CSV</button>
+              <button id="btn-export-audit-json" type="button" class="btn btn-sm">JSON</button>
+              <button id="btn-copy-audit" type="button" class="btn btn-sm">Copiar</button>
               <button id="btn-clear-audit" type="button" class="btn btn-sm btn-ghost">Limpiar</button>
             </div>
           </div>
@@ -422,7 +479,18 @@
             <button id="btn-optimize-db" type="button" class="btn btn-sm">
               Optimizar base de datos (VACUUM)
             </button>
+            <button id="btn-quick-check-db" type="button" class="btn btn-sm">
+              Verificar integridad SQLite
+            </button>
+            <button id="btn-export-profile-cfg" type="button" class="btn btn-sm">
+              Exportar solo config/plantillas
+            </button>
           </div>
+          <div id="db-schema-versions" class="muted" hidden></div>
+          <details class="branding-details">
+            <summary>Comparar espacio usado entre todos los perfiles</summary>
+            <div id="profiles-storage-compare" class="stack" style="margin-top: 0.5rem"></div>
+          </details>
 
           <hr />
           <h2>Copia de seguridad completa (.appbackup)</h2>
@@ -478,18 +546,30 @@
           </div>
 
           <hr />
-          <h2>Historial de respaldos pre-migración (.db)</h2>
+          <div class="inline-actions" style="justify-content: space-between">
+            <h2 style="margin: 0">Historial de respaldos automáticos (.db)</h2>
+            <input
+              id="db-backups-filter"
+              type="search"
+              class="search-input"
+              style="width: 190px"
+              placeholder="Filtrar por fecha o motivo..."
+            />
+          </div>
           <ul id="db-backups-list" class="profiles-list"></ul>
 
           <hr />
           <div class="inline-actions" style="justify-content: space-between">
             <h2 style="margin: 0">Archivos privados del perfil (files/)</h2>
             <div class="inline-actions">
+              <button id="btn-delete-selected-priv" type="button" class="btn btn-sm btn-danger" hidden>
+                Borrar seleccionados (0)
+              </button>
               <input
                 id="private-files-filter"
                 type="search"
                 class="search-input"
-                style="width: 170px"
+                style="width: 160px"
                 placeholder="Filtrar por nombre..."
               />
               <select id="private-files-sort" aria-label="Ordenar archivos privados">
@@ -515,7 +595,7 @@
         id="palette-input"
         type="search"
         class="palette-input"
-        placeholder="Buscá sin tildes · Prefijos: > acciones, @ perfiles, # vistas (↑ ↓ Enter Esc)"
+        placeholder="Buscá sin tildes · Prefijos: > acciones, @ perfiles, # vistas, ? ajustes, ! diagnóstico"
         aria-label="Buscar comando"
       />
       <ul id="palette-list" class="palette-list" role="listbox" aria-label="Comandos"></ul>
@@ -545,15 +625,31 @@
             <span>Nombre de plantilla (a-z, 0-9, -, _)</span>
             <input id="tpl-name-input" type="text" placeholder="Ej.: recibo-personalizado" />
           </label>
+          <div class="inline-actions tpl-snippets-bar">
+            <span class="muted">Insertar snippet:</span>
+            <button type="button" class="btn btn-sm btn-ghost" data-tpl-snippet="table">+ Tabla</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-tpl-snippet="total">+ Total $</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-tpl-snippet="date">+ Fecha hoy</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-tpl-snippet="logo">+ Logo perfil</button>
+          </div>
           <label class="form-field">
             <span>Código Typst (.typ)</span>
             <textarea
               id="tpl-source-input"
               class="code-textarea"
-              rows="10"
+              rows="9"
               placeholder='#let data = json("/_ctx/data.json")&#10;= #data.at("title", default: "Informe")'
             ></textarea>
           </label>
+          <details class="branding-details">
+            <summary>Datos de prueba editables (sample_data JSON)</summary>
+            <textarea
+              id="tpl-sample-data"
+              class="code-textarea"
+              rows="5"
+              style="margin-top: 0.4rem"
+            >{"title":"Vista previa de plantilla","subtitle":"Datos de muestra","columns":["Concepto","Cantidad","Importe"],"rows":[["Servicio A",1,"$ 12.500"],["Servicio B",2,"$ 8.400"]],"total":"$ 20.900"}</textarea>
+          </details>
           <p id="tpl-live-error" class="field-error" role="alert" hidden></p>
           <div id="tpl-live-preview" class="tpl-live-preview"></div>
           <div class="inline-actions">
@@ -588,6 +684,15 @@
           aria-selected="false"
         >
           Consola Python (stdout/stderr)
+        </button>
+        <button
+          id="tab-log-schema"
+          type="button"
+          role="tab"
+          class="dialog-tab"
+          aria-selected="false"
+        >
+          Inspector UI JSON
         </button>
       </div>
 
@@ -625,6 +730,16 @@
         </div>
       </div>
 
+      <div id="panel-log-schema" role="tabpanel" aria-labelledby="tab-log-schema" hidden>
+        <div class="dialog-tabpanel-body stack">
+          <div class="inline-actions" style="justify-content: space-between">
+            <span id="dev-schema-summary" class="muted">Esquema devuelto por get_ui_schema() de la app activa.</span>
+            <button id="btn-dev-schema-copy" type="button" class="btn btn-sm">Copiar esquema JSON</button>
+          </div>
+          <pre id="dev-schema-output" class="dev-console-output"></pre>
+        </div>
+      </div>
+
       <form method="dialog" class="dialog-actions">
         <button id="btn-history-diag" type="button" class="btn">Copiar diagnóstico</button>
         <button id="btn-history-logs" type="button" class="btn">Abrir carpeta de logs</button>
@@ -659,8 +774,16 @@
             <input id="pref-font-scale" type="range" min="90" max="125" step="5" value="100" />
           </label>
           <label class="inline-option">
+            <input id="pref-high-contrast" type="checkbox" />
+            <span>Modo alto contraste (WCAG AAA)</span>
+          </label>
+          <label class="inline-option">
             <input id="pref-minimize-tray" type="checkbox" />
             <span>Minimizar a la bandeja del sistema al cerrar</span>
+          </label>
+          <label class="inline-option">
+            <input id="pref-open-last-app" type="checkbox" />
+            <span>Abrir automáticamente la última app usada al iniciar</span>
           </label>
 
           <h2>Rendimiento y respaldo</h2>
@@ -687,8 +810,18 @@
         </div>
 
         <div class="stack">
-          <h2>Instancias activas en RAM</h2>
+          <div class="inline-actions" style="justify-content: space-between">
+            <h2 style="margin: 0">Instancias activas en RAM</h2>
+            <span id="pref-workers-summary" class="badge">Workers tibios: 0/3</span>
+          </div>
           <ul id="active-instances-list" class="profiles-list"></ul>
+
+          <h2>Paleta rápida (Ctrl+K)</h2>
+          <div class="inline-actions">
+            <button id="btn-reset-palette-stats" type="button" class="btn btn-sm">
+              Restablecer historial y ranking de Ctrl+K
+            </button>
+          </div>
 
           <h2>Herramientas de desarrollo</h2>
           <div class="inline-actions">
@@ -755,7 +888,8 @@
       <p id="net-approve-note" class="muted"></p>
       <form method="dialog" class="dialog-actions">
         <button value="deny" class="btn" autofocus>Rechazar</button>
-        <button value="approve" class="btn btn-primary">Aprobar dominio</button>
+        <button value="session" class="btn">Solo por esta sesión</button>
+        <button value="approve" class="btn btn-primary">Aprobar siempre</button>
       </form>
     </dialog>
 
@@ -766,10 +900,15 @@
         <div class="stack">
           <h2>Shell y navegación</h2>
           <ul class="shortcuts-list">
-            <li><kbd>Ctrl+K</kbd> <span>Abrir paleta rápida (<code>&gt;</code> acciones, <code>@</code> perfiles, <code>#</code> vistas)</span></li>
+            <li><kbd>Ctrl+K</kbd> <span>Abrir paleta rápida (<code>&gt;</code> acciones, <code>@</code> perfiles, <code>#</code> vistas, <code>?</code> ajustes, <code>!</code> diagnóstico)</span></li>
+            <li><kbd>Ctrl+Shift+P</kbd> <span>Cambio rápido de perfil en la app activa</span></li>
+            <li><kbd>Ctrl+Shift+O</kbd> <span>Alternar modo sin conexión global</span></li>
+            <li><kbd>Ctrl+Tab</kbd> <span>Alternar entre las últimas 2 aplicaciones abiertas</span></li>
+            <li><kbd>Ctrl+F</kbd> <span>Enfocar el buscador interno de tabla o Markdown activo</span></li>
             <li><kbd>Shift+Enter</kbd> <span>Acción secundaria en <code>Ctrl+K</code> (ej. abrir en modo seguro)</span></li>
             <li><kbd>Alt+1..9</kbd> <span>Cambiar entre pestañas de la app activa</span></li>
             <li><kbd>Alt+Home</kbd> <span>Volver al lanzador de aplicaciones (o botón Atrás del mouse)</span></li>
+            <li><kbd>↑ ↓ ← →</kbd> <span>Navegar tarjetas del lanzador o filas de tabla (<code>Enter</code> abre detalle)</span></li>
             <li><kbd>?</kbd> / <kbd>Ctrl+/</kbd> <span>Abrir esta hoja de atajos</span></li>
           </ul>
           <h2>Formularios y tablas</h2>
@@ -809,7 +948,20 @@
       </p>
       <form method="dialog" class="dialog-actions">
         <button value="wait" class="btn btn-primary" autofocus>Seguir trabajando</button>
+        <button id="btn-exit-with-backup" value="backup-and-exit" class="btn" hidden>
+          Respaldar y salir
+        </button>
         <button value="exit" class="btn btn-danger">Salir de todas formas</button>
+      </form>
+    </dialog>
+
+    <!-- Private File Quick Read-Only Preview modal (Fase 2 #81) -->
+    <dialog id="private-file-preview-dialog" class="dialog-wide" aria-labelledby="priv-preview-title">
+      <h1 id="priv-preview-title">Vista previa de archivo privado</h1>
+      <p id="priv-preview-meta" class="muted"></p>
+      <pre id="priv-preview-content" class="dev-console-output"></pre>
+      <form method="dialog" class="dialog-actions">
+        <button value="close" class="btn btn-primary" autofocus>Cerrar</button>
       </form>
     </dialog>
 
