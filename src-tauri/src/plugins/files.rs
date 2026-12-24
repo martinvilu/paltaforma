@@ -1123,6 +1123,224 @@ pub fn scan_broken_private_files_for_profile(
     broken
 }
 
+/// Fase 10 #481: Opt-in watcher helper scanning an authorized persistent folder for newly added files.
+pub fn scan_watched_folder_new_files(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    folder_id: &str,
+    known_names: &[String],
+) -> HostResult<Vec<Value>> {
+    let root = resolve_granted_folder_path(paths, module_id, profile_id, folder_id)?;
+    let known: std::collections::HashSet<&str> = known_names.iter().map(|s| s.as_str()).collect();
+    let mut found = Vec::new();
+    let entries = fs::read_dir(&root)
+        .map_err(|_| HostError::backend("No se pudo escanear la carpeta autorizada."))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !known.contains(name) {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                .unwrap_or_default();
+            found.push(json!({
+                "name": name,
+                "extension": ext,
+                "size_bytes": meta.len(),
+            }));
+        }
+    }
+    found.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(found)
+}
+
+/// Fase 10 #485: Groups private files in `profiles/<id>/files/` by file extension (count & total bytes).
+#[derive(Debug, Clone, Serialize)]
+pub struct PrivateFileTypeStat {
+    pub extension: String,
+    pub count: usize,
+    pub total_bytes: u64,
+}
+
+pub fn compute_private_files_type_stats(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> Vec<PrivateFileTypeStat> {
+    let files = list_private_files_for_profile(paths, module_id, profile_id);
+    let mut map: std::collections::BTreeMap<String, (usize, u64)> =
+        std::collections::BTreeMap::new();
+    for f in files {
+        let ext = Path::new(&f.key)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+            .unwrap_or_else(|| "(sin ext.)".to_string());
+        let entry = map.entry(ext).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(f.size_bytes);
+    }
+    let mut out: Vec<PrivateFileTypeStat> = map
+        .into_iter()
+        .map(|(extension, (count, total_bytes))| PrivateFileTypeStat {
+            extension,
+            count,
+            total_bytes,
+        })
+        .collect();
+    out.sort_by_key(|a| std::cmp::Reverse(a.total_bytes));
+    out
+}
+
+/// Fase 10 #484: 7-day internal soft-delete trash for `profiles/<id>/files/`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivateTrashEntry {
+    pub trash_id: String,
+    pub original_key: String,
+    pub size_bytes: u64,
+    pub deleted_at: String,
+}
+
+fn private_trash_dir(paths: &AppPaths, module_id: &str, profile_id: &str) -> PathBuf {
+    paths.profile_dir(module_id, profile_id).join("files_trash")
+}
+
+pub fn delete_private_file_to_trash(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    key: &str,
+) -> HostResult<PrivateTrashEntry> {
+    let clean = validate_private_key(key)?;
+    let clean_str = clean.to_string_lossy().replace('\\', "/");
+    let src = paths.profile_files_dir(module_id, profile_id).join(&clean);
+    if !src.is_file() {
+        return Err(HostError::not_found("El archivo privado no existe."));
+    }
+    let bytes = fs::read(&src).map_err(|_| HostError::backend("No se pudo leer el archivo."))?;
+    let trash_dir = private_trash_dir(paths, module_id, profile_id);
+    fs::create_dir_all(&trash_dir)
+        .map_err(|_| HostError::backend("No se pudo crear la papelera interna."))?;
+    let trash_id = format!(
+        "{}_{}",
+        chrono::Utc::now().timestamp_millis(),
+        crate::plugins::sanitize_suggested_name(&clean_str.replace('/', "_"), "archivo")
+    );
+    let entry = PrivateTrashEntry {
+        trash_id: trash_id.clone(),
+        original_key: clean_str,
+        size_bytes: bytes.len() as u64,
+        deleted_at: chrono::Utc::now().to_rfc3339(),
+    };
+    write_file_atomic(&trash_dir.join(format!("{trash_id}.bin")), &bytes)?;
+    let meta_bytes = serde_json::to_vec_pretty(&entry)
+        .map_err(|_| HostError::backend("No se pudo serializar metadato de papelera."))?;
+    write_file_atomic(&trash_dir.join(format!("{trash_id}.json")), &meta_bytes)?;
+    let _ = fs::remove_file(&src);
+    let _ = purge_expired_private_trash(paths, module_id, profile_id, 7);
+    Ok(entry)
+}
+
+pub fn list_private_trash(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> Vec<PrivateTrashEntry> {
+    let _ = purge_expired_private_trash(paths, module_id, profile_id, 7);
+    let trash_dir = private_trash_dir(paths, module_id, profile_id);
+    let Ok(rd) = fs::read_dir(&trash_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) == Some("json") {
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(item) = serde_json::from_str::<PrivateTrashEntry>(&raw) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+    out
+}
+
+pub fn restore_private_file_from_trash(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    trash_id: &str,
+) -> HostResult<String> {
+    if trash_id.contains('/') || trash_id.contains('\\') || trash_id.contains("..") {
+        return Err(HostError::invalid_params(
+            "Identificador de papelera inválido.",
+        ));
+    }
+    let trash_dir = private_trash_dir(paths, module_id, profile_id);
+    let meta_p = trash_dir.join(format!("{trash_id}.json"));
+    let bin_p = trash_dir.join(format!("{trash_id}.bin"));
+    let raw = fs::read_to_string(&meta_p)
+        .map_err(|_| HostError::not_found("El archivo ya no está en la papelera."))?;
+    let entry: PrivateTrashEntry = serde_json::from_str(&raw)
+        .map_err(|_| HostError::invalid_params("Metadato de papelera dañado."))?;
+    let bytes = fs::read(&bin_p)
+        .map_err(|_| HostError::not_found("Contenido de papelera no encontrado."))?;
+    let clean = validate_private_key(&entry.original_key)?;
+    let clean_str = clean.to_string_lossy().replace('\\', "/");
+    let dest = paths.profile_files_dir(module_id, profile_id).join(&clean);
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    write_file_atomic(&dest, &bytes)?;
+    let _ = fs::remove_file(&meta_p);
+    let _ = fs::remove_file(&bin_p);
+    Ok(clean_str)
+}
+
+pub fn purge_expired_private_trash(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    max_days: i64,
+) -> usize {
+    let trash_dir = private_trash_dir(paths, module_id, profile_id);
+    let Ok(rd) = fs::read_dir(&trash_dir) else {
+        return 0;
+    };
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(max_days.max(1));
+    let mut removed = 0usize;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let expired = fs::read_to_string(&p)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PrivateTrashEntry>(&raw).ok())
+            .and_then(|ent| chrono::DateTime::parse_from_rfc3339(&ent.deleted_at).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc) < cutoff)
+            .unwrap_or(false);
+        if expired {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(trash_dir.join(format!("{stem}.bin")));
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub fn list_private_files_for_profile(
     paths: &AppPaths,
     module_id: &str,

@@ -1708,6 +1708,109 @@ pub fn explain_query_plan_readonly(
     })
 }
 
+/// Fase 10 #473: Runs silent `PRAGMA quick_check` across every SQLite DB of every installed app/profile.
+pub fn run_monthly_integrity_sweep(paths: &AppPaths) -> HostResult<Value> {
+    let store = crate::config::PermissionsStore::load(&paths.permissions_path())?;
+    let mut checked_dbs = 0usize;
+    let mut issues: Vec<Value> = Vec::new();
+    for (mod_id, rec) in &store.modules {
+        for pid in rec.profiles.keys() {
+            if let Ok(list) = quick_check_profile_dbs(paths, mod_id, pid) {
+                for item in list {
+                    checked_dbs += 1;
+                    if item.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                        issues.push(json!({
+                            "module_id": mod_id,
+                            "profile_id": pid,
+                            "db": item.get("db").cloned().unwrap_or_default(),
+                            "result": item.get("result").cloned().unwrap_or_default(),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "checked_at": chrono::Utc::now().to_rfc3339(),
+        "checked_dbs": checked_dbs,
+        "all_ok": issues.is_empty(),
+        "issues": issues,
+    }))
+}
+
+/// Fase 10 #475: Exports documented SQLite DDL (`CREATE TABLE` / `CREATE INDEX`) + row counts
+/// in Markdown without exposing any sensitive record contents.
+pub fn export_profile_schema_markdown(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> HostResult<String> {
+    let db_dir = paths.profile_db_dir(module_id, profile_id);
+    let mut md = format!(
+        "# Esquema SQLite Documentado — `{module_id}` (perfil `{profile_id}`)\n\n\
+         - **Generado:** {}\n\
+         - **Nota de privacidad:** Este documento incluye solo estructura DDL y conteos de filas (sin registros).\n\n",
+        chrono::Utc::now().to_rfc3339()
+    );
+    if !db_dir.is_dir() {
+        md.push_str("_No existen bases SQLite en este perfil todavía._\n");
+        return Ok(md);
+    }
+    let mut db_paths: Vec<PathBuf> = fs::read_dir(&db_dir)
+        .map_err(|_| HostError::backend("No se pudo listar las bases SQLite."))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("db"))
+        .collect();
+    db_paths.sort();
+
+    for p in db_paths {
+        let db_name = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("db")
+            .to_string();
+        let conn = Connection::open_with_flags(
+            &p,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| map_sqlite_error(e, false, false))?;
+        let user_ver: i64 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap_or(0);
+        md.push_str(&format!(
+            "## Base `{db_name}.db` (`user_version = {user_ver}`)\n\n"
+        ));
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT type, name, sql FROM sqlite_master \
+                 WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
+                 ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 ELSE 2 END, name",
+            )
+            .map_err(|e| map_sqlite_error(e, false, false))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| map_sqlite_error(e, false, false))?;
+        while let Some(r) = rows.next().map_err(|e| map_sqlite_error(e, false, false))? {
+            let obj_type: String = r.get(0).unwrap_or_default();
+            let obj_name: String = r.get(1).unwrap_or_default();
+            let ddl: String = r.get(2).unwrap_or_default();
+            let count_suffix = if obj_type == "table" {
+                let q = format!("SELECT COUNT(*) FROM \"{}\"", obj_name.replace('"', "\"\""));
+                let cnt: i64 = conn.query_row(&q, [], |cr| cr.get(0)).unwrap_or(0);
+                format!(" — **{cnt} registro(s)**")
+            } else {
+                String::new()
+            };
+            md.push_str(&format!(
+                "### `{obj_name}` ({obj_type}){count_suffix}\n\n```sql\n{ddl};\n```\n\n"
+            ));
+        }
+    }
+    Ok(md)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2148,5 +2251,10 @@ mod tests {
         .unwrap();
         assert!(plan.has_full_table_scan);
         assert!(!plan.suggestions.is_empty());
+
+        // Fase 10 #475: Export documented SQLite schema Markdown (DDL + row counts, no sensitive rows)
+        let schema_md = export_profile_schema_markdown(&paths, "org.test.app", "default").unwrap();
+        assert!(schema_md.contains("CREATE TABLE"));
+        assert!(schema_md.contains("1 registro(s)"));
     }
 }

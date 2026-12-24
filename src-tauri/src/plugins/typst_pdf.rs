@@ -409,6 +409,104 @@ pub fn prune_unused_typst_packages(paths: &AppPaths) -> HostResult<Value> {
     }))
 }
 
+/// Fase 10 #480: Compiles a built-in `@platform/*:1.0` template with representative sample data
+/// so users can preview the full catalog of built-in templates before cloning or customizing.
+pub fn preview_builtin_template_sample(template_id: &str) -> HostResult<Value> {
+    let sample_data = match template_id {
+        "@platform/table:1.0" => json!({
+            "title": "Listado de Gastos Mensuales",
+            "subtitle": "Diciembre 2026 — Muestra de catálogo",
+            "columns": ["Fecha", "Concepto", "Categoría", "Importe"],
+            "rows": [
+                ["2026-12-05", "Internet fibra oficina", "Servicios", "$ 45.000"],
+                ["2026-12-12", "Café molido 1 kg", "Insumos", "$ 18.500"],
+                ["2026-12-18", "Resma A4 x 5", "Librería", "$ 29.000"],
+            ],
+            "footer_note": "Total de muestra: $ 92.500"
+        }),
+        "@platform/report:1.0" => json!({
+            "title": "Informe Ejecutivo Trimestral",
+            "subtitle": "Resultados Q4 2026",
+            "include_cover": true,
+            "include_toc": true,
+            "kpis": [
+                {"label": "Ingresos", "value": "$ 1.480.000"},
+                {"label": "Egresos", "value": "$ 612.000"},
+                {"label": "Margen", "value": "58,6%"}
+            ],
+            "sections": [
+                {"heading": "Resumen General", "body": "El último trimestre mostró estabilidad operativa con reducción de gastos fijos."},
+                {"heading": "Detalle por Rubro", "table": {"columns": ["Rubro", "Importe"], "rows": [["Servicios", "$ 320.000"], ["Honorarios", "$ 292.000"]]}}
+            ]
+        }),
+        "@platform/receipt:1.0" => json!({
+            "title": "Recibo N° 0001-00000428",
+            "date": "2026-12-24",
+            "customer": "Acosta SRL",
+            "items": [
+                {"description": "Asesoramiento contable diciembre", "qty": 1, "total": "$ 85.000"},
+                {"description": "Certificación de ingresos", "qty": 1, "total": "$ 25.000"}
+            ],
+            "total": "$ 110.000",
+            "barcode": "REC-2026-0428"
+        }),
+        "@platform/letter:1.0" | "@platform/letter-official:1.0" => json!({
+            "institution": "Estudio Contable Río de la Plata",
+            "reference": "Nota N° 104/2026",
+            "city_date": "Buenos Aires, 24 de diciembre de 2026",
+            "recipient": "Sr./Sra. Cliente",
+            "recipient_role": "Dirección Administrativa",
+            "subject": "Presentación de documentación anual",
+            "paragraphs": [
+                "Nos dirigimos a usted a fin de remitir el resumen de movimientos del período en curso.",
+                "Quedamos a disposición ante cualquier consulta adicional."
+            ],
+            "sender": "Cdor. Martín Pérez",
+            "sender_role": "Socio Titular"
+        }),
+        "@platform/certificate:1.0" => json!({
+            "title": "Certificado de Participación",
+            "recipient": "Laura Gómez",
+            "body": "Por haber completado satisfactoriamente el taller práctico de gestión local offline.",
+            "date": "24 de diciembre de 2026",
+            "issuer": "paltaforma"
+        }),
+        "@platform/calendar:1.0" => json!({
+            "title": "Agenda de Vencimientos — Diciembre 2026",
+            "month_label": "Diciembre 2026",
+            "events": [
+                {"day": 10, "title": "Vencimiento IVA"},
+                {"day": 15, "title": "Cierre quincenal"},
+                {"day": 20, "title": "Respaldo mensual"}
+            ]
+        }),
+        _ => json!({
+            "title": format!("Vista previa de {template_id}"),
+            "subtitle": "Plantilla integrada de paltaforma",
+            "sections": [{"heading": "Ejemplo", "body": "Contenido de muestra generado localmente."}]
+        }),
+    };
+    let opts = ExportPdfOptions {
+        title: format!("Muestra {template_id}"),
+        paper: "a4".to_string(),
+        ..Default::default()
+    };
+    let doc = compile_document(
+        template_id,
+        &sample_data,
+        &opts,
+        "default",
+        None,
+        None,
+        None,
+        None,
+        vec![],
+        true,
+        MAX_TYPST_JSON_BYTES,
+    )?;
+    render_svg_preview_pages(&doc, Some([1, 3]), None)
+}
+
 /// Returns the editable Typst source of any built-in `@platform/*:1.0` template so users can clone it (QoL #55).
 pub fn get_builtin_template_source(template_id: &str) -> HostResult<String> {
     let body = match template_id {
@@ -795,6 +893,8 @@ const PAGE_PREAMBLE: &str = r##"
 #let brand_sub = branding.at("subtitle", default: "")
 #let brand_footer = branding.at("footer", default: "")
 #let brand_logo = branding.at("logo_file", default: none)
+#let brand_logo_align = branding.at("logo_align", default: "left")
+#let brand_logo_height = branding.at("logo_height_mm", default: 12) * 1mm
 #let brand_signature = branding.at("signature_file", default: none)
 #let brand_font_key = branding.at("font_family", default: "sans")
 #let brand_font_size = float(branding.at("font_size_pt", default: 10.0)) * 1pt
@@ -1060,28 +1160,74 @@ const TEMPLATE_REPORT_1_0: &str = r#"
 )
 
 #if show_brand and (brand_org != "" or brand_logo != none) [
-  #grid(
-    columns: if brand_logo != none { (auto, 1fr) } else { (1fr,) },
-    gutter: 8pt,
-    align: horizon,
-    ..if brand_logo != none { (image("/_assets/" + brand_logo, height: 12mm),) } else { () },
-    [
-      #if brand_org != "" [#text(size: 11.5pt, weight: "bold")[#brand_org]]
+  #if brand_logo != none and brand_logo_align == "center" [
+    #align(center)[
+      #image("/_assets/" + brand_logo, height: brand_logo_height)
+      #if brand_org != "" [\ #text(size: 11.5pt, weight: "bold")[#brand_org]]
       #if brand_sub != "" [\ #text(size: 8.5pt, fill: luma(100))[#brand_sub]]
     ]
-  )
+  ] else if brand_logo != none and brand_logo_align == "right" [
+    #grid(
+      columns: (1fr, auto),
+      gutter: 8pt,
+      align: horizon,
+      [
+        #if brand_org != "" [#text(size: 11.5pt, weight: "bold")[#brand_org]]
+        #if brand_sub != "" [\ #text(size: 8.5pt, fill: luma(100))[#brand_sub]]
+      ],
+      image("/_assets/" + brand_logo, height: brand_logo_height),
+    )
+  ] else [
+    #grid(
+      columns: if brand_logo != none { (auto, 1fr) } else { (1fr,) },
+      gutter: 8pt,
+      align: horizon,
+      ..if brand_logo != none { (image("/_assets/" + brand_logo, height: brand_logo_height),) } else { () },
+      [
+        #if brand_org != "" [#text(size: 11.5pt, weight: "bold")[#brand_org]]
+        #if brand_sub != "" [\ #text(size: 8.5pt, fill: luma(100))[#brand_sub]]
+      ]
+    )
+  ]
   #line(length: 100%, stroke: 0.4pt + luma(200))
   #v(3mm)
 ]
 
 #let title_str = data.at("title", default: meta.title)
-#text(size: 18pt, weight: "bold")[#title_str]
-#if data.at("subtitle", default: none) != none [
-  \ #text(size: 11pt, fill: luma(90))[#data.subtitle]
+#let include_cover = data.at("include_cover", default: false)
+#let include_toc = data.at("include_toc", default: false)
+
+#if include_cover [
+  #v(28mm)
+  #align(center)[
+    #text(size: 24pt, weight: "bold")[#title_str]
+    #if data.at("subtitle", default: none) != none [
+      #v(4mm)
+      #text(size: 13pt, fill: luma(90))[#data.subtitle]
+    ]
+    #v(10mm)
+    #line(length: 45%, stroke: 0.8pt + luma(160))
+    #v(6mm)
+    #if brand_org != "" [#text(size: 11pt, weight: "semibold")[#brand_org] \ ]
+    #text(size: 9.5pt, fill: luma(100))[Fecha: #datetime.today().display("[year]-[month]-[day]")]
+  ]
+  #pagebreak()
+] else [
+  #text(size: 18pt, weight: "bold")[#title_str]
+  #if data.at("subtitle", default: none) != none [
+    \ #text(size: 11pt, fill: luma(90))[#data.subtitle]
+  ]
+  #v(2mm)
+  #text(size: 8.5pt, fill: luma(100))[Fecha: #datetime.today().display("[year]-[month]-[day]")]
+  #v(5mm)
 ]
-#v(2mm)
-#text(size: 8.5pt, fill: luma(100))[Fecha: #datetime.today().display("[year]-[month]-[day]")]
-#v(5mm)
+
+#if include_toc [
+  #outline(title: [Índice de contenidos], indent: 1.2em)
+  #v(5mm)
+  #line(length: 100%, stroke: 0.4pt + luma(210))
+  #v(4mm)
+]
 
 #let kpis = data.at("kpis", default: ())
 #if kpis.len() > 0 {
@@ -2276,6 +2422,8 @@ pub(crate) fn compile_document(
             "subtitle": pp.subtitle,
             "footer": pp.footer,
             "logo_file": logo_file,
+            "logo_align": pp.logo_align,
+            "logo_height_mm": pp.logo_height_mm.clamp(6.0, 32.0),
             "signature_file": signature_file,
             "font_family": font_family,
             "font_size_pt": font_size_pt,
@@ -3103,6 +3251,8 @@ pub fn compile_batch_document(
             "subtitle": pp.subtitle,
             "footer": pp.footer,
             "logo_file": logo_file,
+            "logo_align": pp.logo_align,
+            "logo_height_mm": pp.logo_height_mm.clamp(6.0, 32.0),
             "signature_file": signature_file,
             "font_family": pp.font_family,
             "accent_color": pp.accent_color,
@@ -4186,5 +4336,11 @@ Texto con tipografía y encabezado sobrescritos por la plantilla Typst.
         assert_eq!(rev["verified"], 1);
         let pruned = prune_unused_typst_packages(&paths).unwrap();
         assert_eq!(pruned["removed_count"], 1);
+
+        // Fase 10 #477 & #480: Built-in sample catalog preview (incl. cover + TOC on report:1.0)
+        let rep_sample = preview_builtin_template_sample("@platform/report:1.0").unwrap();
+        assert!(rep_sample["page_count"].as_u64().unwrap() >= 2);
+        let rec_sample = preview_builtin_template_sample("@platform/receipt:1.0").unwrap();
+        assert!(rec_sample["page_count"].as_u64().unwrap() >= 1);
     }
 }
