@@ -549,6 +549,8 @@ pub fn uninstall_module(paths: &AppPaths, module_id: &str, delete_data: bool) ->
     let mut store = PermissionsStore::load(&paths.permissions_path())?;
     store.modules.remove(module_id);
     store.save(&paths.permissions_path())?;
+    // SPEC.md §12.2 #7: Revoke and remove all exchange links involving the uninstalled app immediately.
+    let _ = crate::plugins::exchange::ExchangeLinksStore::remove_links_for_module(paths, module_id);
 
     let mod_root = paths.module_root(module_id);
     if delete_data {

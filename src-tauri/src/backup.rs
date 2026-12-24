@@ -636,6 +636,12 @@ pub fn restore_appbackup_for_profile(
     }
 
     let _ = fs::remove_dir_all(&staging_dir);
+    // SPEC.md §12.2 #7: Any inter-app exchange links involving this restored profile MUST pause until manually re-enabled.
+    let _ = crate::plugins::exchange::ExchangeLinksStore::pause_links_for_profile(
+        paths,
+        expected_module_id,
+        target_profile_id,
+    );
     Ok(meta)
 }
 
@@ -724,10 +730,37 @@ mod tests {
 
         assert!(restore_appbackup(&paths, "org.other.app", &backup_zip).is_err());
 
+        // Seed an active exchange link involving mod_id/default -> restore MUST pause it (SPEC.md §12.2 #7)
+        let mut links = crate::plugins::exchange::ExchangeLinksStore::default();
+        links
+            .links
+            .push(crate::plugins::exchange::ExchangeLinkRecord {
+                link_id: "lnk_restore_test".into(),
+                source_module_id: mod_id.into(),
+                source_profile_id: DEFAULT_PROFILE_ID.into(),
+                feed_id: "datos".into(),
+                schema: "palta.table/v1".into(),
+                target_module_id: "org.other.consumer".into(),
+                target_profile_id: DEFAULT_PROFILE_ID.into(),
+                status: crate::plugins::exchange::ExchangeLinkStatus::Active,
+                created_at: "2026-12-23T00:00:00Z".into(),
+                cross_profile: false,
+                local_to_net_acknowledged: false,
+            });
+        links.save(&paths.exchange_links_path()).unwrap();
+
         restore_appbackup(&paths, mod_id, &backup_zip).unwrap();
         let conn = Connection::open(&db_path).unwrap();
         let val: String = conn.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(val, "original");
+
+        let after_restore =
+            crate::plugins::exchange::ExchangeLinksStore::load(&paths.exchange_links_path())
+                .unwrap();
+        assert_eq!(
+            after_restore.links[0].status,
+            crate::plugins::exchange::ExchangeLinkStatus::Paused
+        );
     }
 
     #[test]

@@ -1307,6 +1307,13 @@ pub fn duplicate_profile(
         }
     }
 
+    // SPEC.md §12.2 #7: Never auto-activate exchange links on cloned profiles.
+    let _ = crate::plugins::exchange::ExchangeLinksStore::pause_links_for_profile(
+        paths,
+        module_id,
+        dst_profile_id,
+    );
+
     Ok(profile)
 }
 
@@ -1328,6 +1335,10 @@ pub fn delete_profile(paths: &AppPaths, module_id: &str, profile_id: &str) -> Ho
         fs::remove_dir_all(&dir)
             .map_err(|_| HostError::backend("No se pudo eliminar el directorio del perfil."))?;
     }
+    // SPEC.md §12.2 #7: Remove all exchange links involving the deleted profile immediately.
+    let _ = crate::plugins::exchange::ExchangeLinksStore::remove_links_for_profile(
+        paths, module_id, profile_id,
+    );
     Ok(())
 }
 

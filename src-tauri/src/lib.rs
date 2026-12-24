@@ -35,8 +35,9 @@ use crate::installer::{
 use crate::logger::log_event;
 use crate::manifest::ModuleManifest;
 use crate::plugins::exchange::{
-    list_all_links_enriched, list_providers_for_schema, ExchangeLinkRecord, ExchangeLinkStatus,
-    ExchangeLinkSummary, ExchangeLinksStore, ExchangeProviderCandidate,
+    clear_exchange_audit, list_all_links_enriched, list_providers_for_schema, read_exchange_audit,
+    ExchangeAuditEntry, ExchangeLinkRecord, ExchangeLinkStatus, ExchangeLinkSummary,
+    ExchangeLinksStore, ExchangeProviderCandidate,
 };
 use crate::plugins::files::{
     delete_private_file_for_profile, delete_private_files_batch_for_profile,
@@ -2116,6 +2117,19 @@ fn exchange_revoke_link(state: State<'_, HostState>, link_id: String) -> Result<
     Ok(removed)
 }
 
+#[tauri::command]
+fn exchange_get_audit(
+    state: State<'_, HostState>,
+    limit: Option<usize>,
+) -> Result<Vec<ExchangeAuditEntry>, HostError> {
+    read_exchange_audit(&state.broker.paths, limit.unwrap_or(100))
+}
+
+#[tauri::command]
+fn exchange_clear_audit(state: State<'_, HostState>) -> Result<(), HostError> {
+    clear_exchange_audit(&state.broker.paths)
+}
+
 // ===== QoL Category 9 & 10: Logs, Dev Hot Reload, Signed Registry, Sidecar Assistant, Host Update (#90, #92, #97-#99) =====
 
 #[tauri::command]
@@ -2702,6 +2716,8 @@ pub fn run() {
             exchange_create_link,
             exchange_set_link_status,
             exchange_revoke_link,
+            exchange_get_audit,
+            exchange_clear_audit,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar paltaforma");

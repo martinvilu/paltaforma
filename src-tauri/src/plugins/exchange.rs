@@ -32,6 +32,77 @@ pub const MAX_IN_VALUES: usize = 50;
 pub const EXCHANGE_TIMEOUT_MS: u64 = 3_000;
 pub const EXCHANGE_RATE_LIMIT_MAX_CALLS: usize = 30;
 pub const EXCHANGE_RATE_LIMIT_WINDOW_SECS: u64 = 60;
+pub const EXCHANGE_AUDIT_MAX_BYTES: u64 = 1024 * 1024; // 1 MB (SPEC.md §12.3)
+pub const EXCHANGE_AUDIT_MAX_ENTRIES: usize = 500;
+
+/// Metadata-only audit event stored in `logs/exchange_audit.jsonl` (NEVER stores row data, SPEC.md §12.3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExchangeAuditEntry {
+    pub timestamp: String,
+    pub link_id: String,
+    pub source_label: String,
+    pub target_label: String,
+    pub schema: String,
+    pub row_count: usize,
+    pub duration_ms: u64,
+    pub outcome: String,
+}
+
+pub fn append_exchange_audit(paths: &AppPaths, entry: &ExchangeAuditEntry) {
+    let audit_path = paths.exchange_audit_path();
+    if let Some(parent) = audit_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let Ok(line) = serde_json::to_string(entry) else {
+        return;
+    };
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&audit_path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+    // Rotate / trim if over 1 MB or > 500 entries
+    let needs_trim = fs::metadata(&audit_path)
+        .map(|m| m.len() > EXCHANGE_AUDIT_MAX_BYTES)
+        .unwrap_or(false);
+    if needs_trim {
+        if let Ok(raw) = fs::read_to_string(&audit_path) {
+            let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+            let start = lines.len().saturating_sub(EXCHANGE_AUDIT_MAX_ENTRIES);
+            let trimmed = format!("{}\n", lines[start..].join("\n"));
+            let _ = write_file_atomic(&audit_path, trimmed.as_bytes());
+        }
+    }
+}
+
+pub fn read_exchange_audit(paths: &AppPaths, limit: usize) -> HostResult<Vec<ExchangeAuditEntry>> {
+    let audit_path = paths.exchange_audit_path();
+    if !audit_path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&audit_path)
+        .map_err(|_| HostError::backend("No se pudo leer exchange_audit.jsonl."))?;
+    let cap = limit.clamp(1, EXCHANGE_AUDIT_MAX_ENTRIES);
+    let mut entries: Vec<ExchangeAuditEntry> = raw
+        .lines()
+        .filter_map(|line| serde_json::from_str::<ExchangeAuditEntry>(line).ok())
+        .collect();
+    entries.reverse(); // Newest first
+    entries.truncate(cap);
+    Ok(entries)
+}
+
+pub fn clear_exchange_audit(paths: &AppPaths) -> HostResult<()> {
+    let audit_path = paths.exchange_audit_path();
+    if audit_path.exists() {
+        fs::remove_file(&audit_path)
+            .map_err(|_| HostError::backend("No se pudo limpiar exchange_audit.jsonl."))?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1181,22 +1252,107 @@ pub async fn dispatch(
             }))
         }
         "query_feed" => {
+            let started = Instant::now();
             let req: QueryFeedParams = serde_json::from_value(params)
                 .map_err(|_| HostError::invalid_params("Parámetros inválidos en query_feed."))?;
-            let (link, _src_rec, feed) = resolve_owned_link_and_feed(
+
+            let target_label = PermissionsStore::load(&paths.permissions_path())
+                .ok()
+                .and_then(|s| s.modules.get(&module_id).cloned())
+                .map(|r| friendly_source_label(&r, &profile_id))
+                .unwrap_or_else(|| format!("{module_id} ({profile_id})"));
+
+            let resolved = resolve_owned_link_and_feed(
                 &paths,
                 &module_id,
                 &profile_id,
                 &scope,
                 &req.link_id,
                 true,
-            )?;
-            limiter.check_and_record(&link.link_id)?;
-            tokio::task::spawn_blocking(move || {
+            );
+            let (link, src_rec, feed) = match resolved {
+                Ok(tuple) => tuple,
+                Err(err) => {
+                    append_exchange_audit(
+                        &paths,
+                        &ExchangeAuditEntry {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            link_id: req.link_id.clone(),
+                            source_label: "(desconocido)".to_string(),
+                            target_label,
+                            schema: "(sin resolver)".to_string(),
+                            row_count: 0,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            outcome: err.code.clone(),
+                        },
+                    );
+                    return Err(err);
+                }
+            };
+
+            let src_label = friendly_source_label(&src_rec, &link.source_profile_id);
+            let link_id_audit = link.link_id.clone();
+            let schema_audit = link.schema.clone();
+            let paths_audit = paths.clone();
+
+            if let Err(err) = limiter.check_and_record(&link.link_id) {
+                append_exchange_audit(
+                    &paths_audit,
+                    &ExchangeAuditEntry {
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        link_id: link_id_audit,
+                        source_label: src_label,
+                        target_label,
+                        schema: schema_audit,
+                        row_count: 0,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        outcome: err.code.clone(),
+                    },
+                );
+                return Err(err);
+            }
+
+            let res = tokio::task::spawn_blocking(move || {
                 query_sqlite_view_sync(&paths, &link, &feed, &req, &cancel, None)
             })
             .await
-            .map_err(|_| HostError::backend("Error en hilo de consulta de intercambio."))?
+            .map_err(|_| HostError::backend("Error en hilo de consulta de intercambio."))?;
+
+            let duration_ms = started.elapsed().as_millis() as u64;
+            match &res {
+                Ok(val) => {
+                    let row_count = val["total_returned"].as_u64().unwrap_or(0) as usize;
+                    append_exchange_audit(
+                        &paths_audit,
+                        &ExchangeAuditEntry {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            link_id: link_id_audit,
+                            source_label: src_label,
+                            target_label,
+                            schema: schema_audit,
+                            row_count,
+                            duration_ms,
+                            outcome: "ok".to_string(),
+                        },
+                    );
+                }
+                Err(err) => {
+                    append_exchange_audit(
+                        &paths_audit,
+                        &ExchangeAuditEntry {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            link_id: link_id_audit,
+                            source_label: src_label,
+                            target_label,
+                            schema: schema_audit,
+                            row_count: 0,
+                            duration_ms,
+                            outcome: err.code.clone(),
+                        },
+                    );
+                }
+            }
+            res
         }
         "request_link" => {
             let req: RequestLinkParams = serde_json::from_value(params)
@@ -1776,5 +1932,88 @@ mod tests {
         assert_eq!(enriched[0].target_module_name, "Facturación");
         assert!(enriched[0].local_to_net_risk);
         assert!(enriched[0].local_to_net_acknowledged);
+    }
+
+    #[tokio::test]
+    async fn records_metadata_only_audit_and_cleans_up_on_profile_delete_and_uninstall() {
+        let (_dir, paths, link) = setup_provider_and_consumer(false);
+        let scope = Some(ExchangeScope {
+            consumes: vec!["palta.contact/v1".into()],
+            max_links: 5,
+        });
+
+        // 1. Successful query writes metadata-only audit (ZERO row content leaked)
+        dispatch(
+            paths.clone(),
+            "org.ejemplo.facturacion".into(),
+            DEFAULT_PROFILE_ID.into(),
+            scope.clone(),
+            Arc::new(ExchangeLimiter::new()),
+            "query_feed",
+            json!({ "link_id": link.link_id }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let audit_raw = fs::read_to_string(paths.exchange_audit_path()).unwrap();
+        assert!(!audit_raw.contains("Acosta SRL"));
+        assert!(!audit_raw.contains("hola@acosta.ar"));
+        assert!(!audit_raw.contains("secreto"));
+
+        let entries = read_exchange_audit(&paths, 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].outcome, "ok");
+        assert_eq!(entries[0].row_count, 3);
+        assert_eq!(entries[0].schema, "palta.contact/v1");
+
+        // 2. Paused link attempt also records audit with error code
+        ExchangeLinksStore::set_link_status(&paths, &link.link_id, ExchangeLinkStatus::Paused)
+            .unwrap();
+        let _ = dispatch(
+            paths.clone(),
+            "org.ejemplo.facturacion".into(),
+            DEFAULT_PROFILE_ID.into(),
+            scope,
+            Arc::new(ExchangeLimiter::new()),
+            "query_feed",
+            json!({ "link_id": link.link_id }),
+            CancellationToken::new(),
+        )
+        .await;
+        let entries2 = read_exchange_audit(&paths, 10).unwrap();
+        assert_eq!(entries2.len(), 2);
+        assert_eq!(entries2[0].outcome, E_LINK_PAUSED); // Newest first
+
+        clear_exchange_audit(&paths).unwrap();
+        assert!(read_exchange_audit(&paths, 10).unwrap().is_empty());
+
+        // 3. Profile deletion removes links involving that profile
+        create_profile(
+            &paths,
+            "org.ejemplo.facturacion",
+            "secundario",
+            "Secundario",
+        )
+        .unwrap();
+        let link2 = ExchangeLinksStore::create_link(
+            &paths,
+            "org.ejemplo.agenda",
+            DEFAULT_PROFILE_ID,
+            "clientes",
+            "org.ejemplo.facturacion",
+            "secundario",
+            false,
+        )
+        .unwrap();
+        crate::config::delete_profile(&paths, "org.ejemplo.facturacion", "secundario").unwrap();
+        let after_del = ExchangeLinksStore::load(&paths.exchange_links_path()).unwrap();
+        assert!(!after_del.links.iter().any(|l| l.link_id == link2.link_id));
+        assert!(after_del.links.iter().any(|l| l.link_id == link.link_id));
+
+        // 4. Uninstall removes all remaining links involving the module
+        crate::installer::uninstall_module(&paths, "org.ejemplo.agenda", false).unwrap();
+        let after_uninst = ExchangeLinksStore::load(&paths.exchange_links_path()).unwrap();
+        assert!(after_uninst.links.is_empty());
     }
 }
