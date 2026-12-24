@@ -144,6 +144,43 @@ class _Sidecar:
         timeout_ms: int | None = None,
     ) -> dict[str, Any]: ...
 
+class ExchangeFilterClause(TypedDict):
+    field: str
+    op: Literal["eq", "neq", "gt", "gte", "lt", "lte", "contains", "in"]
+    value: Any
+
+class ExchangeFeedInfo(TypedDict):
+    link_id: str
+    schema: str
+    label: str
+    status: Literal["active", "paused"]
+    columns: list[str]
+    filterable_fields: list[str]
+    searchable_fields: list[str]
+    max_rows: int
+
+class ExchangeQueryResult(TypedDict):
+    columns: list[str]
+    rows: list[list[Any]]
+    truncated: bool
+    total_returned: int
+    next_offset: int | None
+
+class _Exchange:
+    async def list_linked_feeds(self, schema: str | None = None) -> dict[str, list[ExchangeFeedInfo]]: ...
+    async def describe_feed(self, link_id: str) -> dict[str, Any]: ...
+    async def query_feed(
+        self,
+        link_id: str,
+        filters: list[ExchangeFilterClause] | None = None,
+        search: str | None = None,
+        order_by: str | None = None,
+        order_dir: Literal["asc", "desc"] | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> ExchangeQueryResult: ...
+    async def request_link(self, schema: str, reason: str | None = None) -> dict[str, Any]: ...
+
 class _Ui:
     async def progress(self, fraction: float, message: str) -> dict[str, Any]: ...
     async def notify(
@@ -163,5 +200,6 @@ reports: _Reports
 net: _Net
 files: _Files
 sidecar: _Sidecar
+exchange: _Exchange
 ui: _Ui
 app: _App

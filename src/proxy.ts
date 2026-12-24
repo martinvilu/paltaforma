@@ -75,6 +75,12 @@ export interface WorkerProxyOptions {
   onWorkerCrash?: (moduleId: string, profileId: string, reason: string) => void;
   onSuspended?: (moduleId: string, profileId: string) => void;
   onApproveUserHost?: (moduleId: string, host: string) => Promise<boolean>;
+  onExchangeLinkRequest?: (
+    moduleId: string,
+    profileId: string,
+    schema: string,
+    reason?: string | null
+  ) => Promise<{ linked: boolean; link_id?: string }>;
   onPythonConsole?: (
     moduleId: string,
     profileId: string,
@@ -465,6 +471,43 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
                 });
                 return;
               }
+            }
+            // Fase 4 (SPEC.md §12.5): Interactive Powerbox modal for `native.exchange::request_link`
+            const okData = response.data as Record<string, unknown> | undefined;
+            if (
+              response.ok &&
+              sanitizedRequest.capability === "native.exchange" &&
+              sanitizedRequest.method === "request_link" &&
+              okData?.requires_powerbox === true &&
+              typeof okData.schema === "string"
+            ) {
+              const reason = typeof okData.reason === "string" ? okData.reason : null;
+              let linkOutcome: { linked: boolean; link_id?: string } = { linked: false };
+              if (options.onExchangeLinkRequest) {
+                try {
+                  const res = await options.onExchangeLinkRequest(
+                    moduleId,
+                    profileId,
+                    okData.schema,
+                    reason
+                  );
+                  linkOutcome = res.linked && res.link_id
+                    ? { linked: true, link_id: res.link_id }
+                    : { linked: false };
+                } catch {
+                  linkOutcome = { linked: false };
+                }
+              }
+              entry.activeCapabilityIds.delete(requestId);
+              worker.postMessage({
+                type: "capability_response",
+                response: {
+                  request_id: requestId,
+                  ok: true,
+                  data: linkOutcome,
+                },
+              });
+              return;
             }
             entry.activeCapabilityIds.delete(requestId);
             worker.postMessage({ type: "capability_response", response });

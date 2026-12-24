@@ -289,4 +289,98 @@ describe("Worker IPC Proxy (TCB — Phase 2)", () => {
     await manager.closeModule("app.hb", "default");
     manager.dispose();
   });
+
+  it("mediates native.exchange::request_link via Powerbox without leaking provider existence on cancel", async () => {
+    const workers: FakeWorker[] = [];
+    const onExchangeLinkRequest = vi
+      .fn()
+      .mockResolvedValueOnce({ linked: true, link_id: "lnk_abc123" })
+      .mockResolvedValueOnce({ linked: false });
+
+    const bridge: HostBridge = {
+      invokeCapability: vi.fn(async (r) => {
+        if (r.capability === "native.exchange" && r.method === "request_link") {
+          const p = r.params as { schema: string; reason?: string };
+          return {
+            request_id: r.request_id,
+            ok: true,
+            data: { requires_powerbox: true, schema: p.schema, reason: p.reason ?? null },
+          };
+        }
+        return { request_id: r.request_id, ok: true, data: {} };
+      }),
+      readRuntimeAsset: vi.fn(async () => new ArrayBuffer(0)),
+      cancelRequest: vi.fn(async () => true),
+      launchModule: vi.fn(async (moduleId, profileId = "default") => ({
+        instance_token: `tok_${moduleId}_${profileId}`,
+        ephemeral_prefix: `p_${moduleId}_${profileId}`,
+        module_id: moduleId,
+        profile_id: profileId,
+        version: "1.0.0",
+        entry: "main.py",
+        dependencies: [],
+      })),
+      unloadModule: vi.fn(async () => {}),
+    };
+
+    const manager = createWorkerProxyManager({
+      bridge,
+      createWorker: () => {
+        const w = new FakeWorker();
+        workers.push(w);
+        return w;
+      },
+      runtimeBaseUrl: "paltaforma-rt://localhost",
+      heartbeatIntervalMs: 60_000,
+      idleSuspendMs: 0,
+      onExchangeLinkRequest,
+    });
+
+    await manager.openModule("org.ejemplo.facturacion", "estudio");
+    const w = workers[0];
+    w.posted.length = 0;
+
+    // 1. User approves connection -> receives { linked: true, link_id }
+    w.emit("message", {
+      data: {
+        type: "capability_call",
+        request_id: "req_ex_ok",
+        capability: "native.exchange",
+        method: "request_link",
+        params: { schema: "palta.contact/v1", reason: "Elegir clientes" },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(onExchangeLinkRequest).toHaveBeenCalledWith(
+      "org.ejemplo.facturacion",
+      "estudio",
+      "palta.contact/v1",
+      "Elegir clientes"
+    );
+    const okMsg = w.posted.find(
+      (m) => m.type === "capability_response" && m.response?.request_id === "req_ex_ok"
+    );
+    expect(okMsg?.response?.ok).toBe(true);
+    expect(okMsg?.response?.data).toEqual({ linked: true, link_id: "lnk_abc123" });
+
+    // 2. User cancels -> receives strictly { linked: false } (zero enumeration)
+    w.emit("message", {
+      data: {
+        type: "capability_call",
+        request_id: "req_ex_cancel",
+        capability: "native.exchange",
+        method: "request_link",
+        params: { schema: "palta.transaction/v1" },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const cancelMsg = w.posted.find(
+      (m) => m.type === "capability_response" && m.response?.request_id === "req_ex_cancel"
+    );
+    expect(cancelMsg?.response?.ok).toBe(true);
+    expect(cancelMsg?.response?.data).toEqual({ linked: false });
+
+    await manager.closeModule("org.ejemplo.facturacion", "estudio");
+    manager.dispose();
+  });
 });

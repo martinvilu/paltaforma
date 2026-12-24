@@ -221,6 +221,39 @@ class _Sidecar:
         if timeout_ms is not None: p["timeout_ms"] = timeout_ms
         return await _call("native.sidecar", "call", p)
 
+class _Exchange:
+    async def list_linked_feeds(self, schema=None):
+        p = {}
+        if schema is not None: p["schema"] = schema
+        return await _call("native.exchange", "list_linked_feeds", p)
+
+    async def describe_feed(self, link_id: str):
+        return await _call("native.exchange", "describe_feed", {"link_id": link_id})
+
+    async def query_feed(
+        self,
+        link_id: str,
+        filters=None,
+        search=None,
+        order_by=None,
+        order_dir=None,
+        limit=None,
+        offset=None,
+    ):
+        p = {"link_id": link_id}
+        if filters is not None: p["filters"] = filters
+        if search is not None: p["search"] = search
+        if order_by is not None: p["order_by"] = order_by
+        if order_dir is not None: p["order_dir"] = order_dir
+        if limit is not None: p["limit"] = limit
+        if offset is not None: p["offset"] = offset
+        return await _call("native.exchange", "query_feed", p)
+
+    async def request_link(self, schema: str, reason=None):
+        p = {"schema": schema}
+        if reason is not None: p["reason"] = reason
+        return await _call("native.exchange", "request_link", p)
+
 class _Ui:
     async def progress(self, fraction: float, message: str):
         return await _call("native.host", "ui_progress", {"fraction": fraction, "message": message})
@@ -246,6 +279,7 @@ reports = _Reports()
 net = _Net()
 files = _Files()
 sidecar = _Sidecar()
+exchange = _Exchange()
 ui = _Ui()
 app = _App()
 `;
