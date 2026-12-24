@@ -1844,23 +1844,6 @@ pub fn rename_profile(
     Ok(updated)
 }
 
-pub fn duplicate_profile(
-    paths: &AppPaths,
-    module_id: &str,
-    src_profile_id: &str,
-    dst_profile_id: &str,
-    dst_label: &str,
-) -> HostResult<ProfileRecord> {
-    duplicate_profile_with_options(
-        paths,
-        module_id,
-        src_profile_id,
-        dst_profile_id,
-        dst_label,
-        false,
-    )
-}
-
 /// Fase 5 #224: Duplicates a profile, optionally cloning ONLY SQLite schema DDL (zero rows) + settings & templates.
 pub fn duplicate_profile_with_options(
     paths: &AppPaths,

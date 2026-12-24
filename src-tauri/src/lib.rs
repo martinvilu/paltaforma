@@ -1,7 +1,8 @@
 pub mod backup;
 pub mod bootstrap;
 pub mod broker;
-pub mod config;
+pub mod commands;
+mod config;
 pub mod deeplink;
 pub mod error;
 pub mod installer;
@@ -10,14 +11,14 @@ pub mod manifest;
 pub mod plugins;
 pub mod protocol;
 pub mod registry;
+mod tray;
 
 use crate::backup::{
     attach_live_row_counts, check_latest_auto_backup_health, create_appbackup_for_profile,
     create_appbackup_with_options, delete_auto_backup_passphrase, diff_appbackups,
-    export_all_module_profiles_backups, export_audit_readonly_bundle,
-    export_master_migration_bundle, get_auto_backup_passphrase, inspect_appbackup,
-    list_backup_history, merge_profile_sqlite_tables, record_backup_history, rekey_appbackup,
-    restore_appbackup_for_profile, restore_appbackup_selective, restore_master_migration_bundle,
+    export_all_module_profiles_backups, export_audit_readonly_bundle, get_auto_backup_passphrase,
+    inspect_appbackup, list_backup_history, merge_profile_sqlite_tables, record_backup_history,
+    rekey_appbackup, restore_appbackup_for_profile, restore_appbackup_selective,
     rotate_auto_backups, rotate_auto_backups_gfs, set_auto_backup_passphrase, write_sha256_sidecar,
     BackupDiffReport, BackupHistoryEntry, BackupInspection, BackupMetadata, RestoreSelection,
 };
@@ -26,16 +27,16 @@ use crate::bootstrap::{
     run_bootstrap, verify_runtime_integrity, BootstrapStatus, RuntimeIntegrityReport, RuntimeLock,
 };
 use crate::broker::{CapabilityBroker, LaunchInfo};
+use crate::commands::ecosystem::*;
 use crate::config::{
     build_profiles_inventory_json, clamp_window_state_to_monitors, cleanup_orphan_profile_dirs,
     cleanup_stale_temp_files, clear_profile_net_cache, compare_module_profiles_storage,
     compute_all_modules_disk_usage, compute_profile_storage_stats, create_profile, delete_profile,
-    duplicate_profile_with_options, export_personal_apps_catalog, get_disk_free_bytes,
-    mark_profile_backup_now, rename_profile, resolve_portable_data_dir, set_profile_archived,
-    set_profile_offline, update_profile_color, update_profile_meta, validate_custom_theme_json,
-    AppPaths, GlobalSettings, InstalledModuleRecord, OrphanCleanupReport, PermissionsStore,
-    PrintProfile, ProfileRecord, ProfileStorageComparison, ProfileStorageStats, SidecarTrustLevel,
-    WindowState, DEFAULT_PROFILE_ID, HOST_VERSION,
+    duplicate_profile_with_options, get_disk_free_bytes, mark_profile_backup_now, rename_profile,
+    resolve_portable_data_dir, set_profile_archived, set_profile_offline, update_profile_color,
+    update_profile_meta, AppPaths, GlobalSettings, InstalledModuleRecord, OrphanCleanupReport,
+    PermissionsStore, PrintProfile, ProfileRecord, ProfileStorageComparison, ProfileStorageStats,
+    SidecarTrustLevel, WindowState, DEFAULT_PROFILE_ID, HOST_VERSION,
 };
 use crate::deeplink::{
     check_scheme_handler_status, create_app_shortcut_with_mode, parse_kiosk_args,
@@ -55,17 +56,15 @@ use crate::plugins::exchange::{
     ExchangeLinksStore, ExchangeProviderCandidate,
 };
 use crate::plugins::files::{
-    compute_private_file_sha256_for_profile, compute_private_files_type_stats,
-    delete_private_file_for_profile, delete_private_file_to_trash,
+    compute_private_file_sha256_for_profile, delete_private_file_for_profile,
     delete_private_files_batch_for_profile, export_private_files_zip_for_profile,
     inspect_private_pdf_for_profile, list_granted_folders_for_profile,
-    list_private_files_for_profile, list_private_trash, read_private_file_for_profile,
+    list_private_files_for_profile, read_private_file_for_profile,
     read_private_file_preview_for_profile, read_private_image_preview_for_profile,
     rename_granted_folder_for_profile, rename_private_file_for_profile,
-    resolve_granted_folder_path, restore_private_file_from_trash,
-    revoke_granted_folder_for_profile, scan_broken_private_files_for_profile,
-    scan_watched_folder_new_files, set_persistent_folder_readonly, BrokenPrivateFile,
-    PersistentFolderStatus, PrivateFileInfo, PrivateFileTypeStat, PrivateTrashEntry,
+    resolve_granted_folder_path, revoke_granted_folder_for_profile,
+    scan_broken_private_files_for_profile, set_persistent_folder_readonly, BrokenPrivateFile,
+    PersistentFolderStatus, PrivateFileInfo,
 };
 use crate::plugins::host::UiEventSink;
 use crate::plugins::net::{
@@ -76,43 +75,36 @@ use crate::plugins::net::{
     NetCacheHostSummary, NetHostUsageEntry, OfflineQueueEntry, RateLimitHostStatus,
 };
 use crate::plugins::sidecar::{
-    check_registered_sidecars_health, ping_registered_sidecar, sha256_file_hex, SidecarHealthEntry,
-    SidecarRegistry, SidecarRegistryEntry,
+    ping_registered_sidecar, sha256_file_hex, SidecarRegistry, SidecarRegistryEntry,
 };
 use crate::plugins::sqlite::{
     check_profile_foreign_keys, check_profile_wal_health, checkpoint_profile_wal_truncate,
-    explain_query_plan_readonly, export_profile_schema_markdown, inspect_profile_table_stats,
-    list_db_backups, optimize_profile_databases, quick_check_profile_dbs, restore_db_backup,
-    run_adhoc_readonly_sql, run_monthly_integrity_sweep, AdhocReadOnlySqlResult, DbBackupEntry,
-    ExplainPlanResult, SqliteTableStat, WalHealthEntry,
+    explain_query_plan_readonly, inspect_profile_table_stats, list_db_backups,
+    optimize_profile_databases, quick_check_profile_dbs, restore_db_backup, run_adhoc_readonly_sql,
+    AdhocReadOnlySqlResult, DbBackupEntry, ExplainPlanResult, SqliteTableStat, WalHealthEntry,
 };
 use crate::plugins::typst_pdf::{
     compile_platform_pdf, compile_to_temp_pdf, delete_profile_template,
     get_builtin_template_source, import_community_templates_pack, import_typst_package_from_zip,
     list_profile_templates, list_system_printers, list_template_history,
-    list_verified_typst_packages, list_verified_typst_packages_detailed,
-    preview_builtin_template_sample, preview_template_draft, prune_unused_typst_packages,
-    read_profile_template, restore_template_version, reverify_all_typst_packages,
-    save_profile_template, ExportPdfOptions, PrinterInfo, TypstTemplateInfo, TypstTemplateVersion,
-    VerifiedTypstPackageStatus,
+    list_verified_typst_packages, list_verified_typst_packages_detailed, preview_template_draft,
+    prune_unused_typst_packages, read_profile_template, restore_template_version,
+    reverify_all_typst_packages, save_profile_template, ExportPdfOptions, PrinterInfo,
+    TypstTemplateInfo, TypstTemplateVersion, VerifiedTypstPackageStatus,
 };
 use crate::plugins::DialogProvider;
-use crate::registry::{
-    find_registry_updates_for_installed, verify_signed_registry, AvailableModuleUpdate,
-    RegistryIndex,
-};
+use crate::registry::{verify_signed_registry, RegistryIndex};
+use crate::tray::{focus_main_window, rebuild_tray_menu, setup_system_tray};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
-use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-fn file_path_to_pathbuf(fp: FilePath) -> Option<PathBuf> {
+pub(crate) fn file_path_to_pathbuf(fp: FilePath) -> Option<PathBuf> {
     match fp {
         FilePath::Path(p) => Some(p),
         FilePath::Url(u) => u.to_file_path().ok(),
@@ -4001,548 +3993,6 @@ fn record_app_stability_incident_cmd(
         &format!("Incidente local ({kind}) registrado para {module_id}"),
     );
     Ok(gs)
-}
-
-// ===== Fase 10 QoL (#451–#500): Ecosystem, Migration, Trash, Theme, Catalogs & Health =====
-
-#[tauri::command]
-fn is_portable_mode_cmd(state: State<'_, HostState>) -> bool {
-    state.is_portable_mode
-}
-
-#[tauri::command]
-async fn export_personal_catalog_dialog(
-    app: AppHandle,
-    state: State<'_, HostState>,
-) -> Result<bool, HostError> {
-    let (tx, rx) = oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Exportar catálogo personal de apps instaladas (.json)")
-        .set_file_name("paltaforma-mi-catalogo.json")
-        .add_filter("JSON", &["json"])
-        .save_file(move |fp| {
-            let _ = tx.send(fp);
-        });
-    let Some(fp) = rx.await.ok().flatten() else {
-        return Ok(false);
-    };
-    let dest =
-        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Ruta inválida."))?;
-    let cat = export_personal_apps_catalog(&state.broker.paths)?;
-    let bytes = serde_json::to_vec_pretty(&cat)
-        .map_err(|_| HostError::backend("No se pudo serializar catálogo."))?;
-    crate::plugins::write_file_atomic(&dest, &bytes)?;
-    state
-        .broker
-        .ui_sink
-        .emit_file_exported("host", "Catálogo personal exportado", &dest);
-    Ok(true)
-}
-
-#[tauri::command]
-async fn pick_and_load_custom_theme_dialog(
-    app: AppHandle,
-    state: State<'_, HostState>,
-) -> Result<Option<GlobalSettings>, HostError> {
-    let (tx, rx) = oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Elegir tema corporativo local (theme.json)")
-        .add_filter("JSON", &["json"])
-        .pick_file(move |fp| {
-            let _ = tx.send(fp);
-        });
-    let Some(fp) = rx.await.ok().flatten() else {
-        return Ok(None);
-    };
-    let src =
-        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Ruta inválida."))?;
-    let raw = std::fs::read_to_string(&src)
-        .map_err(|_| HostError::not_found("No se pudo leer theme.json."))?;
-    let vars = validate_custom_theme_json(&raw)?;
-    let spath = state.broker.paths.settings_path();
-    let mut gs = GlobalSettings::load_or_default(&spath);
-    gs.custom_theme_vars = vars;
-    gs.save(&spath)?;
-    Ok(Some(gs))
-}
-
-#[tauri::command]
-fn clear_custom_theme_cmd(state: State<'_, HostState>) -> Result<GlobalSettings, HostError> {
-    let spath = state.broker.paths.settings_path();
-    let mut gs = GlobalSettings::load_or_default(&spath);
-    gs.custom_theme_vars.clear();
-    gs.save(&spath)?;
-    Ok(gs)
-}
-
-#[tauri::command]
-async fn export_master_migration_dialog(
-    app: AppHandle,
-    state: State<'_, HostState>,
-    passphrase: Option<String>,
-) -> Result<Option<Value>, HostError> {
-    let stamp = chrono::Utc::now().format("%Y%m%d");
-    let (tx, rx) = oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Empaquetar todo paltaforma para migración de equipo (.paltamaster)")
-        .set_file_name(format!("paltaforma-migracion-{stamp}.paltamaster"))
-        .add_filter("Paquete maestro paltaforma", &["paltamaster"])
-        .save_file(move |fp| {
-            let _ = tx.send(fp);
-        });
-    let Some(fp) = rx.await.ok().flatten() else {
-        return Ok(None);
-    };
-    let dest =
-        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Ruta inválida."))?;
-    let paths = state.broker.paths.clone();
-    let pass = passphrase.filter(|s| !s.is_empty());
-    let res = tokio::task::spawn_blocking(move || {
-        export_master_migration_bundle(&paths, &dest, pass.as_deref())
-    })
-    .await
-    .map_err(|_| HostError::backend("Error al generar paquete maestro."))??;
-    Ok(Some(res))
-}
-
-#[tauri::command]
-async fn restore_master_migration_dialog(
-    app: AppHandle,
-    state: State<'_, HostState>,
-    passphrase: Option<String>,
-) -> Result<Option<Value>, HostError> {
-    let (tx, rx) = oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Restaurar paquete maestro de migración (.paltamaster)")
-        .add_filter("Paquete maestro paltaforma", &["paltamaster"])
-        .pick_file(move |fp| {
-            let _ = tx.send(fp);
-        });
-    let Some(fp) = rx.await.ok().flatten() else {
-        return Ok(None);
-    };
-    let src =
-        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Ruta inválida."))?;
-    let paths = state.broker.paths.clone();
-    let pass = passphrase.filter(|s| !s.is_empty());
-    let res = tokio::task::spawn_blocking(move || {
-        restore_master_migration_bundle(&paths, &src, pass.as_deref())
-    })
-    .await
-    .map_err(|_| HostError::backend("Error al restaurar paquete maestro."))??;
-    Ok(Some(res))
-}
-
-#[tauri::command]
-async fn run_monthly_sqlite_integrity_sweep_cmd(
-    state: State<'_, HostState>,
-) -> Result<Value, HostError> {
-    let paths = state.broker.paths.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let rep = run_monthly_integrity_sweep(&paths)?;
-        let spath = paths.settings_path();
-        let mut gs = GlobalSettings::load_or_default(&spath);
-        gs.last_monthly_integrity_check = Some(chrono::Utc::now().to_rfc3339());
-        let _ = gs.save(&spath);
-        Ok::<Value, HostError>(rep)
-    })
-    .await
-    .map_err(|_| HostError::backend("Error en verificación mensual SQLite."))??;
-    Ok(res)
-}
-
-#[tauri::command]
-async fn export_sqlite_schema_doc_dialog(
-    app: AppHandle,
-    state: State<'_, HostState>,
-    module_id: String,
-    profile_id: Option<String>,
-) -> Result<bool, HostError> {
-    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    let (tx, rx) = oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Exportar esquema SQLite documentado (.md)")
-        .set_file_name(format!("esquema-{module_id}-{pid}.md"))
-        .add_filter("Markdown", &["md"])
-        .save_file(move |fp| {
-            let _ = tx.send(fp);
-        });
-    let Some(fp) = rx.await.ok().flatten() else {
-        return Ok(false);
-    };
-    let dest =
-        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Ruta inválida."))?;
-    let md = export_profile_schema_markdown(&state.broker.paths, &module_id, &pid)?;
-    crate::plugins::write_file_atomic(&dest, md.as_bytes())?;
-    state
-        .broker
-        .ui_sink
-        .emit_file_exported(&module_id, "Esquema SQLite documentado (.md)", &dest);
-    Ok(true)
-}
-
-#[tauri::command]
-async fn preview_builtin_template_sample_cmd(template_id: String) -> Result<Value, HostError> {
-    tokio::task::spawn_blocking(move || preview_builtin_template_sample(&template_id))
-        .await
-        .map_err(|_| HostError::backend("Error al compilar plantilla de muestra."))?
-}
-
-#[tauri::command]
-fn scan_watched_folder_new_files_cmd(
-    state: State<'_, HostState>,
-    module_id: String,
-    profile_id: Option<String>,
-    folder_id: String,
-    known_names: Vec<String>,
-) -> Result<Vec<Value>, HostError> {
-    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    scan_watched_folder_new_files(
-        &state.broker.paths,
-        &module_id,
-        &pid,
-        &folder_id,
-        &known_names,
-    )
-}
-
-#[tauri::command]
-fn move_private_file_to_trash_cmd(
-    state: State<'_, HostState>,
-    module_id: String,
-    profile_id: Option<String>,
-    key: String,
-) -> Result<PrivateTrashEntry, HostError> {
-    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    delete_private_file_to_trash(&state.broker.paths, &module_id, &pid, &key)
-}
-
-#[tauri::command]
-fn list_private_trash_cmd(
-    state: State<'_, HostState>,
-    module_id: String,
-    profile_id: Option<String>,
-) -> Vec<PrivateTrashEntry> {
-    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    list_private_trash(&state.broker.paths, &module_id, &pid)
-}
-
-#[tauri::command]
-fn restore_private_file_from_trash_cmd(
-    state: State<'_, HostState>,
-    module_id: String,
-    profile_id: Option<String>,
-    trash_id: String,
-) -> Result<String, HostError> {
-    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    restore_private_file_from_trash(&state.broker.paths, &module_id, &pid, &trash_id)
-}
-
-#[tauri::command]
-fn get_private_files_type_stats_cmd(
-    state: State<'_, HostState>,
-    module_id: String,
-    profile_id: Option<String>,
-) -> Vec<PrivateFileTypeStat> {
-    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    compute_private_files_type_stats(&state.broker.paths, &module_id, &pid)
-}
-
-#[tauri::command]
-async fn check_subscribed_registries_updates_cmd(
-    state: State<'_, HostState>,
-) -> Result<Vec<AvailableModuleUpdate>, HostError> {
-    if state.broker.is_offline_mode() {
-        return Ok(Vec::new());
-    }
-    let gs = GlobalSettings::load_or_default(&state.broker.paths.settings_path());
-    if gs.registry_subscriptions.is_empty() {
-        return Ok(Vec::new());
-    }
-    let store = PermissionsStore::load(&state.broker.paths.permissions_path())?;
-    let installed: std::collections::BTreeMap<String, String> = store
-        .modules
-        .iter()
-        .map(|(id, m)| (id.clone(), m.version.clone()))
-        .collect();
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|_| HostError::backend("No se pudo iniciar cliente HTTP."))?;
-    let mut verified_regs: Vec<(String, RegistryIndex)> = Vec::new();
-    for sub in &gs.registry_subscriptions {
-        if !sub.url.starts_with("https://") || sub.pubkey.trim().is_empty() {
-            continue;
-        }
-        let sig_url = format!("{}.minisig", sub.url.trim_end_matches('/'));
-        let Ok(reg_resp) = client.get(&sub.url).send().await else {
-            continue;
-        };
-        let Ok(sig_resp) = client.get(&sig_url).send().await else {
-            continue;
-        };
-        if !reg_resp.status().is_success() || !sig_resp.status().is_success() {
-            continue;
-        }
-        let (Ok(reg_bytes), Ok(sig_txt)) = (reg_resp.bytes().await, sig_resp.text().await) else {
-            continue;
-        };
-        if let Ok(idx) = verify_signed_registry(&reg_bytes, &sig_txt, &[sub.pubkey.as_str()]) {
-            verified_regs.push((sub.label.clone(), idx));
-        }
-    }
-    Ok(find_registry_updates_for_installed(
-        &installed,
-        &verified_regs,
-    ))
-}
-
-#[tauri::command]
-fn check_registered_sidecars_health_cmd(state: State<'_, HostState>) -> Vec<SidecarHealthEntry> {
-    check_registered_sidecars_health(&state.broker.paths)
-}
-
-fn focus_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-    }
-}
-
-fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
-    let mut builder = MenuBuilder::new(app);
-    let show_item = MenuItemBuilder::with_id("show", "Mostrar paltaforma")
-        .build(app)
-        .ok()?;
-    let palette_item = MenuItemBuilder::with_id("palette", "Paleta rápida (Ctrl+K)")
-        .build(app)
-        .ok()?;
-    // Fase 10 #458: Quick capture shortcut from System Tray to favorite app's primary capture view
-    let quick_cap_item = MenuItemBuilder::with_id("quick_capture", "Captura rápida (app favorita)")
-        .build(app)
-        .ok()?;
-    // Fase 5 #208: Quick privacy lock directly from the System Tray menu
-    let lock_item = MenuItemBuilder::with_id("lock_screen", "Bloquear pantalla (Ctrl+L)")
-        .build(app)
-        .ok()?;
-    // Fase 6 #260: Do Not Disturb toggle directly from System Tray
-    let dnd_active = app
-        .try_state::<HostState>()
-        .map(|st| GlobalSettings::load_or_default(&st.broker.paths.settings_path()).do_not_disturb)
-        .unwrap_or(false);
-    let dnd_label = if dnd_active {
-        "Desactivar No molestar"
-    } else {
-        "Modo No molestar (silenciar avisos)"
-    };
-    let dnd_item = MenuItemBuilder::with_id("toggle_dnd", dnd_label)
-        .build(app)
-        .ok()?;
-    // Fase 7 #310: Network & offline status summary + toggle directly from System Tray
-    let offline_active = app
-        .try_state::<HostState>()
-        .map(|st| st.broker.is_offline_mode())
-        .unwrap_or(false);
-    let offline_label = if offline_active {
-        "Red: Offline (clic para reconectar)"
-    } else {
-        "Red: Conectado (activar modo offline)"
-    };
-    let offline_item = MenuItemBuilder::with_id("toggle_offline", offline_label)
-        .build(app)
-        .ok()?;
-    builder = builder
-        .item(&show_item)
-        .item(&palette_item)
-        .item(&quick_cap_item)
-        .item(&lock_item)
-        .item(&dnd_item)
-        .item(&offline_item);
-
-    // Fase 9 #408: Discreetly surface available host update in the System Tray menu
-    if let Some(state) = app.try_state::<HostState>() {
-        if let Some(ver) = state
-            .tray_update_version
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            if let Ok(upd_item) = MenuItemBuilder::with_id(
-                "host_update_info",
-                format!("Actualización disponible: paltaforma v{ver}"),
-            )
-            .build(app)
-            {
-                builder = builder.item(&upd_item);
-            }
-        }
-    }
-
-    // QoL #16, Fase 2 #60 & #91: Dynamic list of active app instances + Recent sessions in System Tray
-    if let Some(state) = app.try_state::<HostState>() {
-        let active = state.broker.list_active_instances();
-        if !active.is_empty() {
-            if let Ok(sep) = PredefinedMenuItem::separator(app) {
-                builder = builder.item(&sep);
-            }
-            for (mod_id, pid, plabel) in active.into_iter().take(8) {
-                let item_id = format!("open::{mod_id}::{pid}");
-                let label = format!("Activa: {mod_id} ({plabel})");
-                if let Ok(mi) = MenuItemBuilder::with_id(item_id, label).build(app) {
-                    builder = builder.item(&mi);
-                }
-            }
-            if let Ok(close_all) =
-                MenuItemBuilder::with_id("close_all", "Cerrar todas las instancias tibias")
-                    .build(app)
-            {
-                builder = builder.item(&close_all);
-            }
-        }
-
-        // Fase 2 #60: Recent sessions submenu/items in tray
-        let settings = GlobalSettings::load_or_default(&state.broker.paths.settings_path());
-        if !settings.recent_sessions.is_empty() {
-            if let Ok(sep) = PredefinedMenuItem::separator(app) {
-                builder = builder.item(&sep);
-            }
-            for rec in settings.recent_sessions.iter().take(5) {
-                let item_id = format!("recent::{}::{}", rec.module_id, rec.profile_id);
-                let label = format!("Reciente: {} ({})", rec.module_id, rec.profile_id);
-                if let Ok(mi) = MenuItemBuilder::with_id(item_id, label).build(app) {
-                    builder = builder.item(&mi);
-                }
-            }
-        }
-    }
-
-    if let Ok(sep) = PredefinedMenuItem::separator(app) {
-        builder = builder.item(&sep);
-    }
-    let quit_item = MenuItemBuilder::with_id("quit", "Salir").build(app).ok()?;
-    builder = builder.item(&quit_item);
-    builder.build().ok()
-}
-
-fn rebuild_tray_menu(app: &AppHandle) {
-    if let (Some(tray), Some(menu)) = (app.tray_by_id("main-tray"), build_tray_menu(app)) {
-        let _ = tray.set_menu(Some(menu));
-        // Fase 2 #91: Show warm worker count in tray tooltip
-        if let Some(state) = app.try_state::<HostState>() {
-            let active_count = state.broker.list_active_instances().len();
-            let s = GlobalSettings::load_or_default(&state.broker.paths.settings_path());
-            // Fase 5 #210: Clearly flag (Offline) in tray tooltip when global offline mode is active
-            let offline_tag = if state.broker.is_offline_mode() {
-                " (Offline)"
-            } else {
-                ""
-            };
-            let dnd_tag = if s.do_not_disturb {
-                " (Silenciado)"
-            } else {
-                ""
-            };
-            let tip = format!(
-                "paltaforma{offline_tag}{dnd_tag} · Workers tibios: {}/{}",
-                active_count, s.max_warm_workers
-            );
-            let _ = tray.set_tooltip(Some(&tip));
-        }
-    }
-}
-
-fn setup_system_tray(app: &AppHandle) {
-    let Some(menu) = build_tray_menu(app) else {
-        return;
-    };
-
-    let mut builder = TrayIconBuilder::with_id("main-tray")
-        .menu(&menu)
-        .tooltip("paltaforma")
-        .on_menu_event(|app, event| {
-            let id = event.id().as_ref();
-            match id {
-                "show" | "host_update_info" => focus_main_window(app),
-                "palette" => {
-                    focus_main_window(app);
-                    let _ = app.emit("paltaforma://open-palette", json!({}));
-                }
-                "quick_capture" => {
-                    focus_main_window(app);
-                    let _ = app.emit("paltaforma://tray-quick-capture", json!({}));
-                }
-                "lock_screen" => {
-                    let _ = app.emit("paltaforma://lock-screen", json!({}));
-                }
-                "toggle_dnd" => {
-                    if let Some(st) = app.try_state::<HostState>() {
-                        let spath = st.broker.paths.settings_path();
-                        let mut gs = GlobalSettings::load_or_default(&spath);
-                        gs.do_not_disturb = !gs.do_not_disturb;
-                        let next = gs.do_not_disturb;
-                        let _ = gs.save(&spath);
-                        rebuild_tray_menu(app);
-                        let _ = app.emit("paltaforma://dnd-changed", json!({ "enabled": next }));
-                    }
-                }
-                "toggle_offline" => {
-                    if let Some(st) = app.try_state::<HostState>() {
-                        let next = !st.broker.is_offline_mode();
-                        st.broker.set_offline_mode(next);
-                        let spath = st.broker.paths.settings_path();
-                        let mut gs = GlobalSettings::load_or_default(&spath);
-                        gs.offline_mode = next;
-                        let _ = gs.save(&spath);
-                        rebuild_tray_menu(app);
-                        let _ =
-                            app.emit("paltaforma://offline-changed", json!({ "offline": next }));
-                    }
-                }
-                "close_all" => {
-                    let _ = app.emit("paltaforma://tray-close-all", json!({}));
-                }
-                "quit" => {
-                    if let Some(st) = app.try_state::<HostState>() {
-                        let _ = std::fs::remove_file(st.broker.paths.crash_sentinel_path());
-                        // Fase 5 #234: Purge temporary print/export PDFs on clean exit
-                        st.broker.paths.clear_temp_files();
-                    }
-                    app.exit(0);
-                }
-                other if other.starts_with("open::") || other.starts_with("recent::") => {
-                    let parts: Vec<&str> = other.splitn(3, "::").collect();
-                    if parts.len() == 3 {
-                        focus_main_window(app);
-                        let _ = app.emit(
-                            "paltaforma://tray-open-app",
-                            json!({ "module_id": parts[1], "profile_id": parts[2] }),
-                        );
-                    }
-                }
-                _ => {}
-            }
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                focus_main_window(tray.app_handle());
-            }
-        });
-
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    let _ = builder.build(app);
 }
 
 pub fn run() {
