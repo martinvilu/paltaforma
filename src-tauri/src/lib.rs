@@ -13,14 +13,15 @@ pub mod registry;
 
 use crate::backup::{
     attach_live_row_counts, check_latest_auto_backup_health, create_appbackup_for_profile,
-    delete_auto_backup_passphrase, diff_appbackups, get_auto_backup_passphrase, inspect_appbackup,
-    rekey_appbackup, restore_appbackup_for_profile, restore_appbackup_selective,
-    rotate_auto_backups, set_auto_backup_passphrase, write_sha256_sidecar, BackupDiffReport,
-    BackupInspection, BackupMetadata, RestoreSelection,
+    create_appbackup_with_options, delete_auto_backup_passphrase, diff_appbackups,
+    export_all_module_profiles_backups, get_auto_backup_passphrase, inspect_appbackup,
+    merge_profile_sqlite_tables, rekey_appbackup, restore_appbackup_for_profile,
+    restore_appbackup_selective, rotate_auto_backups, set_auto_backup_passphrase,
+    write_sha256_sidecar, BackupDiffReport, BackupInspection, BackupMetadata, RestoreSelection,
 };
 use crate::bootstrap::{
-    check_bootstrap_status, run_bootstrap, verify_runtime_integrity, BootstrapStatus,
-    RuntimeIntegrityReport, RuntimeLock,
+    check_bootstrap_status, export_offline_pyodide_bundle, import_offline_pyodide_bundle,
+    run_bootstrap, verify_runtime_integrity, BootstrapStatus, RuntimeIntegrityReport, RuntimeLock,
 };
 use crate::broker::{CapabilityBroker, LaunchInfo};
 use crate::config::{
@@ -40,7 +41,7 @@ use crate::installer::{
     build_module_about_info, confirm_install_local_zip, inspect_local_zip,
     install_or_reload_local_dir, uninstall_module, InstallInspection, ModuleAboutInfo,
 };
-use crate::logger::{log_event, read_host_log_tail};
+use crate::logger::{export_sanitized_diagnostic_zip, log_event, read_host_log_tail};
 use crate::manifest::ModuleManifest;
 use crate::plugins::exchange::{
     clear_exchange_audit, list_all_links_enriched, list_providers_for_schema, read_exchange_audit,
@@ -50,9 +51,10 @@ use crate::plugins::exchange::{
 use crate::plugins::files::{
     compute_private_file_sha256_for_profile, delete_private_file_for_profile,
     delete_private_files_batch_for_profile, export_private_files_zip_for_profile,
-    list_granted_folders_for_profile, list_private_files_for_profile,
-    read_private_file_for_profile, read_private_file_preview_for_profile,
-    read_private_image_preview_for_profile, rename_granted_folder_for_profile,
+    inspect_private_pdf_for_profile, list_granted_folders_for_profile,
+    list_private_files_for_profile, read_private_file_for_profile,
+    read_private_file_preview_for_profile, read_private_image_preview_for_profile,
+    rename_granted_folder_for_profile, rename_private_file_for_profile,
     resolve_granted_folder_path, revoke_granted_folder_for_profile, set_persistent_folder_readonly,
     PersistentFolderStatus, PrivateFileInfo,
 };
@@ -60,8 +62,8 @@ use crate::plugins::host::UiEventSink;
 use crate::plugins::net::{
     check_auth_secret_configured, check_keychain_health, check_local_hosts_reachability,
     delete_auth_secret, invalidate_net_cache_for_host, network_diagnostics,
-    probe_host_connectivity, store_auth_secret, HostConnectivityProbe, HostNetStats, NetAuditEntry,
-    NetHostUsageEntry, OfflineQueueEntry,
+    probe_host_connectivity, store_auth_secret, summarize_net_cache_by_host, HostConnectivityProbe,
+    HostNetStats, NetAuditEntry, NetCacheHostSummary, NetHostUsageEntry, OfflineQueueEntry,
 };
 use crate::plugins::sidecar::{
     ping_registered_sidecar, sha256_file_hex, SidecarRegistry, SidecarRegistryEntry,
@@ -73,11 +75,11 @@ use crate::plugins::sqlite::{
 };
 use crate::plugins::typst_pdf::{
     build_lp_print_args, compile_platform_pdf, compile_to_temp_pdf, delete_profile_template,
-    get_builtin_template_source, import_typst_package_from_zip, list_profile_templates,
-    list_system_printers, list_template_history, list_verified_typst_packages,
-    list_verified_typst_packages_detailed, preview_template_draft, read_profile_template,
-    restore_template_version, save_profile_template, ExportPdfOptions, PrinterInfo,
-    TypstTemplateInfo, TypstTemplateVersion, VerifiedTypstPackageStatus,
+    get_builtin_template_source, import_community_templates_pack, import_typst_package_from_zip,
+    list_profile_templates, list_system_printers, list_template_history,
+    list_verified_typst_packages, list_verified_typst_packages_detailed, preview_template_draft,
+    read_profile_template, restore_template_version, save_profile_template, ExportPdfOptions,
+    PrinterInfo, TypstTemplateInfo, TypstTemplateVersion, VerifiedTypstPackageStatus,
 };
 use crate::plugins::DialogProvider;
 use crate::registry::{verify_signed_registry, RegistryIndex};
@@ -229,6 +231,7 @@ pub struct HostState {
     pub runtime_lock: RuntimeLock,
     pub bootstrap_cancel: Mutex<Option<CancellationToken>>,
     pub pending_deeplink: Mutex<Option<ParsedDeepLink>>,
+    pub pending_open_file: Mutex<Option<String>>,
     pub previous_crash_session: Mutex<Option<Value>>,
 }
 
@@ -1092,6 +1095,7 @@ fn slugify_filename(raw: &str) -> String {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn create_backup_dialog(
     app: AppHandle,
     state: State<'_, HostState>,
@@ -1099,6 +1103,8 @@ async fn create_backup_dialog(
     profile_id: Option<String>,
     passphrase: Option<String>,
     write_sha256: Option<bool>,
+    comment: Option<String>,
+    compression: Option<String>,
 ) -> Result<Option<BackupMetadata>, HostError> {
     let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
     let stamp = chrono::Utc::now().format("%Y-%m-%d");
@@ -1139,12 +1145,24 @@ async fn create_backup_dialog(
 
     let paths = state.broker.paths.clone();
     let pass = passphrase.filter(|s| !s.is_empty());
+    let clean_comment = comment
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty());
+    let comp = compression.unwrap_or_else(|| "fast".to_string());
     let mod_id_c = module_id.clone();
     let pid_c = pid.clone();
     let dest_c = path.clone();
     let write_sha = write_sha256.unwrap_or(false);
     let meta = tokio::task::spawn_blocking(move || {
-        let m = create_appbackup_for_profile(&paths, &mod_id_c, &pid_c, &dest_c, pass.as_deref())?;
+        let m = create_appbackup_with_options(
+            &paths,
+            &mod_id_c,
+            &pid_c,
+            &dest_c,
+            pass.as_deref(),
+            clean_comment.as_deref(),
+            &comp,
+        )?;
         if write_sha {
             let _ = write_sha256_sidecar(&dest_c);
         }
@@ -3198,6 +3216,277 @@ fn write_module_pyc_cache(
     Ok(true)
 }
 
+// ── Fase 7 QoL commands (#306, #307, #321, #325, #326, #331, #332, #334, #335, #338, #342) ──
+
+#[tauri::command]
+fn take_pending_open_file(state: State<'_, HostState>) -> Option<String> {
+    state.pending_open_file.lock().unwrap().take()
+}
+
+#[tauri::command]
+async fn inspect_backup_any_path(
+    state: State<'_, HostState>,
+    backup_path: String,
+    passphrase: Option<String>,
+) -> Result<BackupInspection, HostError> {
+    let pass = passphrase.filter(|s| !s.is_empty());
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut insp = inspect_appbackup("", &PathBuf::from(&backup_path), pass.as_deref())?;
+        if insp.unlocked {
+            if let Some(mod_id) = insp.module_id.clone() {
+                let pid = insp
+                    .profile_id
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+                insp.matches_module = PermissionsStore::load(&paths.permissions_path())
+                    .map(|s| s.modules.contains_key(&mod_id))
+                    .unwrap_or(false);
+                attach_live_row_counts(&paths, &mod_id, &pid, &mut insp);
+            }
+        }
+        Ok::<BackupInspection, HostError>(insp)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al inspeccionar archivo .appbackup."))?
+}
+
+#[tauri::command]
+async fn export_all_profiles_backups_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    passphrase: Option<String>,
+    comment: Option<String>,
+    compression: Option<String>,
+) -> Result<Option<Value>, HostError> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí carpeta destino para respaldar todos los perfiles")
+        .pick_folder(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let dest_dir =
+        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Carpeta inválida."))?;
+    let paths = state.broker.paths.clone();
+    let pass = passphrase.filter(|s| !s.is_empty());
+    let clean_comment = comment
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty());
+    let comp = compression.unwrap_or_else(|| "fast".to_string());
+    let dest_c = dest_dir.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        export_all_module_profiles_backups(
+            &paths,
+            &module_id,
+            &dest_c,
+            pass.as_deref(),
+            clean_comment.as_deref(),
+            &comp,
+        )
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al exportar respaldos de perfiles."))??;
+    state.broker.ui_sink.emit_file_exported(
+        "host",
+        "Todos los perfiles respaldados (.appbackup)",
+        &dest_dir,
+    );
+    Ok(Some(summary))
+}
+
+#[tauri::command]
+async fn merge_profile_tables_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    source_profile: String,
+    target_profile: String,
+    db_name: String,
+    tables: Vec<String>,
+) -> Result<Value, HostError> {
+    state.broker.unload_profile(&module_id, &target_profile);
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        merge_profile_sqlite_tables(
+            &paths,
+            &module_id,
+            &source_profile,
+            &target_profile,
+            &db_name,
+            &tables,
+        )
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al fusionar tablas entre perfiles."))?
+}
+
+#[tauri::command]
+async fn import_community_templates_pack_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Option<Value>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí un paquete comunitario de plantillas Typst (.zip)")
+        .add_filter("Paquete de plantillas", &["zip"])
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let zip_path = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de paquete inválida."))?;
+    let paths = state.broker.paths.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        import_community_templates_pack(&paths, &module_id, &pid, &zip_path)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al importar paquete de plantillas."))??;
+    Ok(Some(res))
+}
+
+#[tauri::command]
+async fn export_offline_pyodide_bundle_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+) -> Result<Option<Value>, HostError> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí carpeta destino para el bundle offline de Pyodide")
+        .pick_folder(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let dest =
+        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Carpeta inválida."))?;
+    let paths = state.broker.paths.clone();
+    let lock = state.runtime_lock.clone();
+    let dest_c = dest.clone();
+    let res =
+        tokio::task::spawn_blocking(move || export_offline_pyodide_bundle(&paths, &lock, &dest_c))
+            .await
+            .map_err(|_| HostError::backend("Error al exportar bundle offline de Pyodide."))??;
+    state
+        .broker
+        .ui_sink
+        .emit_file_exported("host", "Bundle offline de Pyodide exportado", &dest);
+    Ok(Some(res))
+}
+
+#[tauri::command]
+async fn import_offline_pyodide_bundle_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+) -> Result<Option<BootstrapStatus>, HostError> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí la carpeta del bundle offline de Pyodide")
+        .pick_folder(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let src =
+        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Carpeta inválida."))?;
+    let paths = state.broker.paths.clone();
+    let lock = state.runtime_lock.clone();
+    let status =
+        tokio::task::spawn_blocking(move || import_offline_pyodide_bundle(&paths, &lock, &src))
+            .await
+            .map_err(|_| HostError::backend("Error al importar bundle offline de Pyodide."))??;
+    Ok(Some(status))
+}
+
+#[tauri::command]
+fn rename_private_file_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    old_key: String,
+    new_key: String,
+) -> Result<String, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    rename_private_file_for_profile(&state.broker.paths, &module_id, pid, &old_key, &new_key)
+}
+
+#[tauri::command]
+fn open_private_pdf_cmd(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    key: String,
+    open_viewer: Option<bool>,
+) -> Result<Value, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    let (pdf_path, info) =
+        inspect_private_pdf_for_profile(&state.broker.paths, &module_id, pid, &key)?;
+    if open_viewer.unwrap_or(false) {
+        app.opener()
+            .open_path(pdf_path.to_string_lossy().to_string(), None::<&str>)
+            .map_err(|_| HostError::backend("No se pudo abrir el PDF en el visor del sistema."))?;
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+fn get_net_cache_summary_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Vec<NetCacheHostSummary> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    summarize_net_cache_by_host(&state.broker.paths, &module_id, pid)
+}
+
+#[tauri::command]
+async fn export_diagnostic_zip_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+) -> Result<Option<Value>, HostError> {
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let suggested = format!("paltaforma-diagnostico-{stamp}.zip");
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Exportar paquete de diagnóstico sanitizado (.zip)")
+        .set_file_name(&suggested)
+        .add_filter("Paquete diagnóstico ZIP", &["zip"])
+        .save_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let dest = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de destino inválida."))?;
+    let paths = state.broker.paths.clone();
+    let dest_c = dest.clone();
+    let res = tokio::task::spawn_blocking(move || export_sanitized_diagnostic_zip(&paths, &dest_c))
+        .await
+        .map_err(|_| HostError::backend("Error al generar paquete de diagnóstico."))??;
+    state.broker.ui_sink.emit_file_exported(
+        "host",
+        "Paquete de diagnóstico exportado (.zip)",
+        &dest,
+    );
+    Ok(Some(res))
+}
+
 fn focus_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -3231,11 +3520,25 @@ fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
     let dnd_item = MenuItemBuilder::with_id("toggle_dnd", dnd_label)
         .build(app)
         .ok()?;
+    // Fase 7 #310: Network & offline status summary + toggle directly from System Tray
+    let offline_active = app
+        .try_state::<HostState>()
+        .map(|st| st.broker.is_offline_mode())
+        .unwrap_or(false);
+    let offline_label = if offline_active {
+        "Red: Offline (clic para reconectar)"
+    } else {
+        "Red: Conectado (activar modo offline)"
+    };
+    let offline_item = MenuItemBuilder::with_id("toggle_offline", offline_label)
+        .build(app)
+        .ok()?;
     builder = builder
         .item(&show_item)
         .item(&palette_item)
         .item(&lock_item)
-        .item(&dnd_item);
+        .item(&dnd_item)
+        .item(&offline_item);
 
     // QoL #16, Fase 2 #60 & #91: Dynamic list of active app instances + Recent sessions in System Tray
     if let Some(state) = app.try_state::<HostState>() {
@@ -3340,6 +3643,19 @@ fn setup_system_tray(app: &AppHandle) {
                         let _ = app.emit("paltaforma://dnd-changed", json!({ "enabled": next }));
                     }
                 }
+                "toggle_offline" => {
+                    if let Some(st) = app.try_state::<HostState>() {
+                        let next = !st.broker.is_offline_mode();
+                        st.broker.set_offline_mode(next);
+                        let spath = st.broker.paths.settings_path();
+                        let mut gs = GlobalSettings::load_or_default(&spath);
+                        gs.offline_mode = next;
+                        let _ = gs.save(&spath);
+                        rebuild_tray_menu(app);
+                        let _ =
+                            app.emit("paltaforma://offline-changed", json!({ "offline": next }));
+                    }
+                }
                 "close_all" => {
                     let _ = app.emit("paltaforma://tray-close-all", json!({}));
                 }
@@ -3389,6 +3705,13 @@ pub fn run() {
                 if arg.starts_with("paltaforma://") {
                     if let Ok(parsed) = parse_paltaforma_uri(&arg) {
                         let _ = app.emit("paltaforma://deep-link", parsed);
+                    }
+                } else {
+                    let lower = arg.to_ascii_lowercase();
+                    if (lower.ends_with(".palta") || lower.ends_with(".appbackup"))
+                        && PathBuf::from(&arg).is_file()
+                    {
+                        let _ = app.emit("paltaforma://open-file-intent", json!({ "path": arg }));
                     }
                 }
             }
@@ -3496,6 +3819,12 @@ pub fn run() {
                 .skip(1)
                 .find(|a| a.starts_with("paltaforma://"))
                 .and_then(|uri| parse_paltaforma_uri(&uri).ok());
+            // Fase 7 #306 & #307: Detect `.palta` or `.appbackup` opened via OS double-click
+            let initial_open_file = std::env::args().skip(1).find(|a| {
+                let lower = a.to_ascii_lowercase();
+                (lower.ends_with(".palta") || lower.ends_with(".appbackup"))
+                    && PathBuf::from(a).is_file()
+            });
             // Fase 2 #59: Start minimized to System Tray when launched with `--minimized`
             let start_minimized = std::env::args().skip(1).any(|a| a == "--minimized");
 
@@ -3558,6 +3887,7 @@ pub fn run() {
                 runtime_lock,
                 bootstrap_cancel: Mutex::new(None),
                 pending_deeplink: Mutex::new(initial_deeplink),
+                pending_open_file: Mutex::new(initial_open_file),
                 previous_crash_session: Mutex::new(previous_crash_session),
             });
 
@@ -3788,6 +4118,17 @@ pub fn run() {
             probe_host_connectivity_cmd,
             read_module_pyc_cache,
             write_module_pyc_cache,
+            take_pending_open_file,
+            inspect_backup_any_path,
+            export_all_profiles_backups_dialog,
+            merge_profile_tables_cmd,
+            import_community_templates_pack_dialog,
+            export_offline_pyodide_bundle_dialog,
+            import_offline_pyodide_bundle_dialog,
+            rename_private_file_cmd,
+            open_private_pdf_cmd,
+            get_net_cache_summary_cmd,
+            export_diagnostic_zip_dialog,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar paltaforma");

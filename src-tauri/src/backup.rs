@@ -38,6 +38,8 @@ pub struct BackupMetadata {
     pub host_version: String,
     #[serde(default)]
     pub encrypted: bool,
+    #[serde(default)]
+    pub comment: Option<String>,
     pub sha256: BTreeMap<String, String>,
 }
 
@@ -52,6 +54,10 @@ pub struct BackupInspection {
     pub module_version: Option<String>,
     pub host_version: Option<String>,
     pub created_at: Option<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub newer_module_version_warning: bool,
     pub schema_versions: BTreeMap<String, u32>,
     pub db_files: Vec<String>,
     #[serde(default)]
@@ -171,6 +177,8 @@ pub fn inspect_appbackup(
                     module_version: None,
                     host_version: None,
                     created_at: None,
+                    comment: None,
+                    newer_module_version_warning: false,
                     schema_versions: BTreeMap::new(),
                     db_files: Vec::new(),
                     db_row_counts: BTreeMap::new(),
@@ -283,6 +291,8 @@ pub fn inspect_appbackup(
         module_version: Some(meta.module_version),
         host_version: Some(meta.host_version),
         created_at: Some(meta.created_at),
+        comment: meta.comment,
+        newer_module_version_warning: false,
         schema_versions: meta.schema_versions,
         db_files,
         db_row_counts,
@@ -317,6 +327,19 @@ pub fn attach_live_row_counts(
         );
     }
     insp.live_db_row_counts = live;
+    // Fase 7 #324: Warn if backup was created by a newer module version than currently installed
+    if let Ok(store) = PermissionsStore::load(&paths.permissions_path()) {
+        if let (Some(rec), Some(bak_ver_str)) =
+            (store.modules.get(module_id), insp.module_version.as_deref())
+        {
+            if let (Ok(inst_v), Ok(bak_v)) = (
+                semver::Version::parse(&rec.version),
+                semver::Version::parse(bak_ver_str),
+            ) {
+                insp.newer_module_version_warning = bak_v > inst_v;
+            }
+        }
+    }
 }
 
 fn default_profile() -> String {
@@ -459,6 +482,22 @@ pub fn create_appbackup_for_profile(
     dest_zip: &Path,
     passphrase: Option<&str>,
 ) -> HostResult<BackupMetadata> {
+    create_appbackup_with_options(
+        paths, module_id, profile_id, dest_zip, passphrase, None, "max",
+    )
+}
+
+/// Fase 7 #322 & #323: Creates a `.appbackup` archive with optional comment embedded in `backup.json`
+/// and configurable compression level (`"fast"` or `"max"`).
+pub fn create_appbackup_with_options(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    dest_zip: &Path,
+    passphrase: Option<&str>,
+    comment: Option<&str>,
+    compression: &str,
+) -> HostResult<BackupMetadata> {
     let store = PermissionsStore::load(&paths.permissions_path())?;
     let record = store.modules.get(module_id).ok_or_else(|| {
         HostError::not_found(format!("La aplicación '{module_id}' no está instalada."))
@@ -542,6 +581,10 @@ pub fn create_appbackup_for_profile(
     }
 
     let encrypted = passphrase.is_some_and(|p| !p.is_empty());
+    let clean_comment = comment
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(240).collect::<String>());
     let metadata = BackupMetadata {
         module_id: module_id.to_string(),
         profile_id: profile_id.to_string(),
@@ -550,16 +593,25 @@ pub fn create_appbackup_for_profile(
         created_at: chrono::Utc::now().to_rfc3339(),
         host_version: HOST_VERSION.to_string(),
         encrypted,
+        comment: clean_comment,
         sha256: sha256_map,
     };
 
     let meta_bytes = serde_json::to_vec_pretty(&metadata)
         .map_err(|_| HostError::backend("No se pudo serializar backup.json."))?;
 
+    let comp_level: i64 = if compression.eq_ignore_ascii_case("fast") {
+        1
+    } else {
+        9
+    };
+
     let mut zip_buf = Cursor::new(Vec::new());
     {
         let mut zw = ZipWriter::new(&mut zip_buf);
-        let opts = SimpleFileOptions::default();
+        let opts = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(comp_level));
         zw.start_file("backup.json", opts)
             .map_err(|_| HostError::backend("Error al crear backup.json en ZIP."))?;
         zw.write_all(&meta_bytes)
@@ -1293,6 +1345,183 @@ pub fn diff_appbackups(
     })
 }
 
+/// Fase 7 #325: Exports `.appbackup` archives for ALL profiles of a given module into `dest_dir`.
+pub fn export_all_module_profiles_backups(
+    paths: &AppPaths,
+    module_id: &str,
+    dest_dir: &Path,
+    passphrase: Option<&str>,
+    comment: Option<&str>,
+    compression: &str,
+) -> HostResult<serde_json::Value> {
+    let store = PermissionsStore::load(&paths.permissions_path())?;
+    let rec = store
+        .modules
+        .get(module_id)
+        .ok_or_else(|| HostError::not_found("Aplicación no instalada."))?;
+    fs::create_dir_all(dest_dir)
+        .map_err(|_| HostError::backend("No se pudo crear la carpeta destino."))?;
+    let stamp = chrono::Utc::now().format("%Y-%m-%d");
+    let mut exported = Vec::new();
+    for pid in rec.profiles.keys() {
+        let dest = dest_dir.join(format!("{module_id}-{pid}-{stamp}.appbackup"));
+        let meta = create_appbackup_with_options(
+            paths,
+            module_id,
+            pid,
+            &dest,
+            passphrase,
+            comment,
+            compression,
+        )?;
+        exported.push(serde_json::json!({
+            "profile_id": pid,
+            "file": dest.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            "created_at": meta.created_at,
+        }));
+    }
+    Ok(serde_json::json!({
+        "module_id": module_id,
+        "count": exported.len(),
+        "profiles": exported,
+    }))
+}
+
+/// Fase 7 #321: Controlled SQLite profile merge assistant copying rows from `source_profile`
+/// into `target_profile` using `INSERT OR IGNORE` on matching columns for selected tables.
+pub fn merge_profile_sqlite_tables(
+    paths: &AppPaths,
+    module_id: &str,
+    source_profile: &str,
+    target_profile: &str,
+    db_name: &str,
+    tables: &[String],
+) -> HostResult<serde_json::Value> {
+    if source_profile == target_profile {
+        return Err(HostError::invalid_params(
+            "El perfil origen y el perfil destino deben ser distintos.",
+        ));
+    }
+    let clean_db = db_name.trim().trim_end_matches(".db");
+    let src_path = paths
+        .profile_db_dir(module_id, source_profile)
+        .join(format!("{clean_db}.db"));
+    let dst_path = paths
+        .profile_db_dir(module_id, target_profile)
+        .join(format!("{clean_db}.db"));
+    if !src_path.is_file() || !dst_path.is_file() {
+        return Err(HostError::not_found(
+            "Ambos perfiles deben tener la base SQLite creada para fusionarlos.",
+        ));
+    }
+
+    let src_conn = Connection::open_with_flags(&src_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| HostError::backend("No se pudo abrir la base origen."))?;
+    let mut dst_conn = Connection::open(&dst_path)
+        .map_err(|_| HostError::backend("No se pudo abrir la base destino."))?;
+
+    let target_tables: Vec<String> = if tables.is_empty() {
+        let mut st = src_conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .map_err(|_| HostError::backend("No se pudieron listar tablas origen."))?;
+        let found: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|_| HostError::backend("Error listando tablas origen."))?
+            .flatten()
+            .collect();
+        found
+    } else {
+        tables.to_vec()
+    };
+
+    let tx = dst_conn
+        .transaction()
+        .map_err(|_| HostError::backend("No se pudo iniciar transacción de fusión."))?;
+    let mut summary = BTreeMap::new();
+    let mut total_inserted = 0usize;
+
+    for tbl in target_tables {
+        if tbl.is_empty() || !tbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        let get_cols = |c: &Connection| -> Vec<String> {
+            c.prepare(&format!("PRAGMA table_info(\"{tbl}\")"))
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| r.get::<_, String>(1))
+                        .ok()
+                        .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default()
+        };
+        let src_cols = get_cols(&src_conn);
+        let dst_cols = get_cols(&tx);
+        let shared: Vec<String> = src_cols
+            .into_iter()
+            .filter(|c| dst_cols.contains(c))
+            .collect();
+        if shared.is_empty() {
+            continue;
+        }
+        let col_list = shared
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let placeholders = (1..=shared.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let mut sel = src_conn
+            .prepare(&format!("SELECT {col_list} FROM \"{tbl}\""))
+            .map_err(|_| HostError::backend("Error leyendo tabla origen."))?;
+        let mut ins = tx
+            .prepare(&format!(
+                "INSERT OR IGNORE INTO \"{tbl}\" ({col_list}) VALUES ({placeholders})"
+            ))
+            .map_err(|_| HostError::backend("Error preparando inserción en destino."))?;
+
+        let mut inserted = 0usize;
+        let mut scanned = 0usize;
+        let mut rows = sel
+            .query([])
+            .map_err(|_| HostError::backend("Error consultando filas origen."))?;
+        while let Some(r) = rows
+            .next()
+            .map_err(|_| HostError::backend("Error iterando filas origen."))?
+        {
+            scanned += 1;
+            let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(shared.len());
+            for i in 0..shared.len() {
+                vals.push(
+                    r.get_ref(i)
+                        .map(rusqlite::types::Value::from)
+                        .unwrap_or(rusqlite::types::Value::Null),
+                );
+            }
+            if let Ok(ch) = ins.execute(rusqlite::params_from_iter(vals)) {
+                inserted += ch;
+            }
+        }
+        total_inserted += inserted;
+        summary.insert(
+            tbl,
+            serde_json::json!({ "scanned": scanned, "inserted": inserted, "skipped": scanned.saturating_sub(inserted) }),
+        );
+    }
+    tx.commit()
+        .map_err(|_| HostError::backend("No se pudo confirmar la fusión de perfiles."))?;
+
+    Ok(serde_json::json!({
+        "merged": true,
+        "source_profile": source_profile,
+        "target_profile": target_profile,
+        "total_inserted": total_inserted,
+        "tables": summary,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1578,5 +1807,61 @@ mod tests {
         );
         assert!(diff.markdown.contains("principal.db::mov"));
         assert!(diff.markdown.contains("+1"));
+
+        // Fase 7 #322, #323, #324, #325: Comment + fast compression + version warning + export all profiles + profile merge
+        let noted_bak = dir.path().join("con-nota.appbackup");
+        let meta_noted = create_appbackup_with_options(
+            &paths,
+            mod_id,
+            DEFAULT_PROFILE_ID,
+            &noted_bak,
+            None,
+            Some("Antes de cierre anual 2026"),
+            "fast",
+        )
+        .unwrap();
+        assert_eq!(
+            meta_noted.comment.as_deref(),
+            Some("Antes de cierre anual 2026")
+        );
+        let mut insp_noted = inspect_appbackup(mod_id, &noted_bak, None).unwrap();
+        assert_eq!(
+            insp_noted.comment.as_deref(),
+            Some("Antes de cierre anual 2026")
+        );
+        insp_noted.module_version = Some("9.9.9".into());
+        attach_live_row_counts(&paths, mod_id, DEFAULT_PROFILE_ID, &mut insp_noted);
+        assert!(insp_noted.newer_module_version_warning);
+
+        let all_dir = dir.path().join("all-profs");
+        let exp_all = export_all_module_profiles_backups(
+            &paths,
+            mod_id,
+            &all_dir,
+            None,
+            Some("Respaldo masivo"),
+            "fast",
+        )
+        .unwrap();
+        assert_eq!(exp_all["count"], 1);
+
+        // #321: Merge profile tables from default into destino
+        let dst_db_dir = paths.profile_db_dir(mod_id, "destino");
+        fs::create_dir_all(&dst_db_dir).unwrap();
+        {
+            let c = Connection::open(dst_db_dir.join("principal.db")).unwrap();
+            c.execute_batch("CREATE TABLE mov (id INTEGER PRIMARY KEY, desc TEXT); INSERT INTO mov VALUES (1, 'Existente');").unwrap();
+        }
+        let merge_res = merge_profile_sqlite_tables(
+            &paths,
+            mod_id,
+            DEFAULT_PROFILE_ID,
+            "destino",
+            "principal",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(merge_res["merged"], true);
+        assert_eq!(merge_res["total_inserted"], 2);
     }
 }

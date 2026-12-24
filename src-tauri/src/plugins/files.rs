@@ -940,6 +940,72 @@ fn collect_private_files(base: &Path, dir: &Path, out: &mut Vec<PrivateFileInfo>
     }
 }
 
+/// Fase 7 #334: Renames a private file inside `profiles/<id>/files/` with strict path validation.
+pub fn rename_private_file_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    old_key: &str,
+    new_key: &str,
+) -> HostResult<String> {
+    let old_rel = validate_private_key(old_key)?;
+    let new_rel = validate_private_key(new_key)?;
+    let base = paths.profile_files_dir(module_id, profile_id);
+    let src = base.join(&old_rel);
+    let dst = base.join(&new_rel);
+    if !src.is_file() {
+        return Err(HostError::not_found("El archivo privado origen no existe."));
+    }
+    if dst.exists() {
+        return Err(HostError::invalid_params(
+            "Ya existe un archivo privado con ese nombre.",
+        ));
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|_| HostError::backend("No se pudo crear la subcarpeta destino."))?;
+    }
+    fs::rename(&src, &dst)
+        .map_err(|_| HostError::backend("No se pudo renombrar el archivo privado."))?;
+    Ok(new_rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// Fase 7 #335: Validates a private PDF (`%PDF-`) and estimates page count for quick preview/opening.
+pub fn inspect_private_pdf_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    key: &str,
+) -> HostResult<(PathBuf, Value)> {
+    let rel = validate_private_key(key)?;
+    let target = paths.profile_files_dir(module_id, profile_id).join(rel);
+    if !target.is_file() {
+        return Err(HostError::not_found("El archivo PDF privado no existe."));
+    }
+    let bytes = fs::read(&target)
+        .map_err(|_| HostError::backend("No se pudo leer el archivo PDF privado."))?;
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(HostError::new(
+            E_FILE_TYPE_NOT_ALLOWED,
+            "El archivo seleccionado no es un PDF válido (%PDF-).",
+            false,
+        ));
+    }
+    let text_lossy = String::from_utf8_lossy(&bytes);
+    let page_markers = text_lossy.matches("/Type /Page").count();
+    let pages_parent = text_lossy.matches("/Type /Pages").count();
+    let est_pages = page_markers.saturating_sub(pages_parent).max(1);
+    Ok((
+        target,
+        json!({
+            "key": key,
+            "size_bytes": bytes.len(),
+            "estimated_pages": est_pages,
+            "valid_pdf": true,
+        }),
+    ))
+}
+
 /// Lists private files stored in `profiles/<id>/files/` for "Mis datos" UI (QoL #63).
 pub fn list_private_files_for_profile(
     paths: &AppPaths,
@@ -3155,5 +3221,32 @@ mod tests {
             .unwrap();
         assert!(upd.read_only);
         assert!(FoldersStoreFile::load(&fpath).folders[0].read_only);
+
+        // Fase 7 #334 & #335: Rename private file & inspect private PDF
+        let renamed = rename_private_file_for_profile(
+            &paths,
+            "org.test.app",
+            "default",
+            "nota.txt",
+            "2026/nota-renombrada.txt",
+        )
+        .unwrap();
+        assert_eq!(renamed, "2026/nota-renombrada.txt");
+        assert!(paths
+            .profile_files_dir("org.test.app", "default")
+            .join("2026/nota-renombrada.txt")
+            .is_file());
+
+        fs::write(
+            paths
+                .profile_files_dir("org.test.app", "default")
+                .join("comp.pdf"),
+            b"%PDF-1.7\n1 0 obj << /Type /Pages /Count 2 >> endobj\n2 0 obj << /Type /Page >> endobj\n3 0 obj << /Type /Page >> endobj\n",
+        )
+        .unwrap();
+        let (_, pdf_meta) =
+            inspect_private_pdf_for_profile(&paths, "org.test.app", "default", "comp.pdf").unwrap();
+        assert_eq!(pdf_meta["valid_pdf"], true);
+        assert_eq!(pdf_meta["estimated_pages"], 2);
     }
 }

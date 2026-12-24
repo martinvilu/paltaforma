@@ -34,6 +34,20 @@
       "icons/icon.icns",
       "icons/icon.ico",
       "icons/icon.png"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["palta"],
+        "name": "Paquete Paltapp",
+        "description": "Aplicación empaquetada para paltaforma",
+        "mimeType": "application/vnd.paltaforma.app+zip"
+      },
+      {
+        "ext": ["appbackup"],
+        "name": "Respaldo paltaforma",
+        "description": "Copia de seguridad verificada de paltaforma",
+        "mimeType": "application/vnd.paltaforma.backup+zip"
+      }
     ]
   }
 }

@@ -813,8 +813,31 @@ pub async fn network_diagnostics(limiter: &NetLimiter, offline_mode: bool) -> Va
     let mut dns_ok = false;
     let mut dns_latency_ms: Option<u64> = None;
     let mut https_latency_ms: Option<u64> = None;
+    // Fase 7 #339: Explicitly probe configured HTTPS_PROXY to distinguish proxy failure vs internet outage
+    let mut proxy_reachable: Option<bool> = None;
+    let mut proxy_warning: Option<String> = None;
 
     if !offline_mode {
+        if let Some(ref raw_proxy) = proxy_env {
+            if let Ok(parsed) = Url::parse(raw_proxy) {
+                if let Some(phost) = parsed.host_str() {
+                    let pport = parsed.port_or_known_default().unwrap_or(8080);
+                    let ok = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        tokio::net::TcpStream::connect((phost, pport)),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                    proxy_reachable = Some(ok);
+                    if !ok {
+                        proxy_warning = Some(format!(
+                            "HTTPS_PROXY ({phost}:{pport}) está configurado pero no responde. Revisá tu proxy corporativo."
+                        ));
+                    }
+                }
+            }
+        }
+
         let t0 = Instant::now();
         let resolved = tokio::time::timeout(
             Duration::from_secs(3),
@@ -840,11 +863,63 @@ pub async fn network_diagnostics(limiter: &NetLimiter, offline_mode: bool) -> Va
     json!({
         "offline_mode": offline_mode,
         "https_proxy_configured": proxy_env.is_some(),
+        "https_proxy_reachable": proxy_reachable,
+        "https_proxy_warning": proxy_warning,
+        "native_root_certs_enabled": true,
         "dns_ok": dns_ok,
         "dns_latency_ms": dns_latency_ms,
         "https_latency_ms": https_latency_ms,
         "audit_entries": audit_count,
     })
+}
+
+/// Fase 7 #338: Summarizes `net_cache/` disk usage (file count and bytes) grouped by domain host.
+#[derive(Debug, Clone, Serialize)]
+pub struct NetCacheHostSummary {
+    pub host: String,
+    pub entries: usize,
+    pub total_bytes: u64,
+}
+
+pub fn summarize_net_cache_by_host(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> Vec<NetCacheHostSummary> {
+    let dir = paths.profile_net_cache_dir(module_id, profile_id);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut agg: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<CachedMeta>(&raw) else {
+            continue;
+        };
+        let host = Url::parse(&meta.final_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .unwrap_or_else(|| "desconocido".to_string());
+        let body_path = p.with_extension("bin");
+        let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+            + fs::metadata(&body_path).map(|m| m.len()).unwrap_or(0);
+        let cur = agg.entry(host).or_insert((0, 0));
+        cur.0 += 1;
+        cur.1 += sz;
+    }
+    agg.into_iter()
+        .map(|(host, (entries, total_bytes))| NetCacheHostSummary {
+            host,
+            entries,
+            total_bytes,
+        })
+        .collect()
 }
 
 fn load_auth_secret(module_id: &str, profile_id: &str, auth_profile: &str) -> HostResult<String> {

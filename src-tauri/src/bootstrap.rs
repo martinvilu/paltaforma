@@ -420,6 +420,85 @@ where
     Ok(check_bootstrap_status(paths, lock))
 }
 
+/// Fase 7 #331: Exports all SHA-256 verified Pyodide runtime artifacts to an offline folder (e.g. USB stick).
+pub fn export_offline_pyodide_bundle(
+    paths: &AppPaths,
+    lock: &RuntimeLock,
+    dest_dir: &Path,
+) -> HostResult<serde_json::Value> {
+    let report = verify_runtime_integrity(paths, lock, false);
+    if !report.all_ok {
+        return Err(HostError::invalid_params(format!(
+            "El entorno local tiene {} faltante(s) y {} dañado(s); reparalo antes de exportarlo.",
+            report.missing_count, report.corrupted_count
+        )));
+    }
+    fs::create_dir_all(dest_dir).map_err(|_| {
+        HostError::backend("No se pudo crear la carpeta destino del paquete offline.")
+    })?;
+    let mut copied_files = 0usize;
+    let mut copied_bytes = 0u64;
+    for art in &lock.artifacts {
+        let src = paths.runtime_dir().join(&art.relative_path);
+        let dst = dest_dir.join(&art.relative_path);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|_| {
+                HostError::backend("No se pudo crear subcarpeta del paquete offline.")
+            })?;
+        }
+        let n = fs::copy(&src, &dst)
+            .map_err(|_| HostError::backend("No se pudo copiar artefacto Pyodide al destino."))?;
+        copied_files += 1;
+        copied_bytes += n;
+    }
+    let lock_bytes = serde_json::to_vec_pretty(lock)
+        .map_err(|_| HostError::backend("No se pudo serializar runtime-lock.json."))?;
+    crate::plugins::write_file_atomic(&dest_dir.join("runtime-lock.json"), &lock_bytes)?;
+    Ok(serde_json::json!({
+        "exported": true,
+        "files": copied_files,
+        "bytes": copied_bytes,
+    }))
+}
+
+/// Fase 7 #332: Imports Pyodide artifacts from a local offline folder/USB stick verifying every SHA-256.
+pub fn import_offline_pyodide_bundle(
+    paths: &AppPaths,
+    lock: &RuntimeLock,
+    src_dir: &Path,
+) -> HostResult<BootstrapStatus> {
+    paths.ensure_base_dirs()?;
+    for art in &lock.artifacts {
+        let candidate = src_dir.join(&art.relative_path);
+        if !candidate.is_file() {
+            return Err(HostError::not_found(format!(
+                "Falta el archivo '{}' en la carpeta del paquete offline.",
+                art.relative_path
+            )));
+        }
+        let actual = sha256_file_hex(&candidate).map_err(|_| {
+            HostError::backend("No se pudo calcular SHA-256 del artefacto offline.")
+        })?;
+        if !actual.eq_ignore_ascii_case(&art.sha256) {
+            return Err(HostError::permission_denied(format!(
+                "SHA-256 inválido para '{}' en la carpeta offline (esperado {}, recibido {}).",
+                art.relative_path,
+                &art.sha256[..12.min(art.sha256.len())],
+                &actual[..12.min(actual.len())]
+            )));
+        }
+        let dest = paths.runtime_dir().join(&art.relative_path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|_| HostError::backend("No se pudo preparar directorio runtime/."))?;
+        }
+        let bytes = fs::read(&candidate)
+            .map_err(|_| HostError::backend("No se pudo leer artefacto offline."))?;
+        crate::plugins::write_file_atomic(&dest, &bytes)?;
+    }
+    Ok(check_bootstrap_status(paths, lock))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +605,20 @@ mod tests {
         assert!(!bad_rep.all_ok);
         assert_eq!(bad_rep.corrupted_count, 1);
         assert!(!paths.pyodide_dir().join("a2.js").exists());
+
+        // Fase 7 #331 & #332: Export verified offline Pyodide bundle and import into a fresh host offline
+        fs::write(paths.pyodide_dir().join("a2.js"), a2).unwrap();
+        let usb_dir = dir.path().join("usb-bundle");
+        let exp = export_offline_pyodide_bundle(&paths, &lock, &usb_dir).unwrap();
+        assert_eq!(exp["files"], 2);
+
+        let fresh_dir = tempdir().unwrap();
+        let fresh_paths = AppPaths::new(fresh_dir.path().to_path_buf());
+        let imp = import_offline_pyodide_bundle(&fresh_paths, &lock, &usb_dir).unwrap();
+        assert!(imp.ready);
+
+        // Tampered offline file must be rejected by SHA-256 check
+        fs::write(usb_dir.join("pyodide/a1.js"), b"TAMPERED").unwrap();
+        assert!(import_offline_pyodide_bundle(&fresh_paths, &lock, &usb_dir).is_err());
     }
 }

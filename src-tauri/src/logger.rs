@@ -33,13 +33,96 @@ pub fn log_event(paths: &AppPaths, level: &str, component: &str, message: &str) 
 }
 
 fn rotate_if_needed(log_path: &std::path::Path, max_bytes: u64) {
+    // Fase 7 #343: 3-file rotation (`host.log` + `.1` + `.2`, max 2 MB each = 6 MB cap total)
     if let Ok(meta) = fs::metadata(log_path) {
         if meta.len() >= max_bytes {
-            let rotated = log_path.with_file_name("host.log.1");
-            let _ = fs::remove_file(&rotated);
-            let _ = fs::rename(log_path, rotated);
+            let rot1 = log_path.with_file_name("host.log.1");
+            let rot2 = log_path.with_file_name("host.log.2");
+            let _ = fs::remove_file(&rot2);
+            if rot1.exists() {
+                let _ = fs::rename(&rot1, &rot2);
+            }
+            let _ = fs::rename(log_path, &rot1);
         }
     }
+}
+
+/// Fase 7 #342: Exports a sanitized `.zip` diagnostic bundle containing `host.log*`, host version,
+/// and installed `manifest.toml` files (strictly NEVER databases, secrets, or private files).
+pub fn export_sanitized_diagnostic_zip(
+    paths: &AppPaths,
+    dest_zip: &std::path::Path,
+) -> crate::error::HostResult<serde_json::Value> {
+    use crate::error::HostError;
+    use std::io::Cursor;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let mut buf = Cursor::new(Vec::new());
+    let mut file_count = 0usize;
+    {
+        let mut zw = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let summary = json!({
+            "host_version": crate::config::HOST_VERSION,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "exported_at": chrono::Utc::now().to_rfc3339(),
+            "note": "Paquete sanitizado: no incluye bases SQLite, secretos del llavero ni archivos privados.",
+        });
+        zw.start_file("diagnostic.json", opts)
+            .map_err(|_| HostError::backend("Error creando diagnostic.json."))?;
+        let sbytes = serde_json::to_vec_pretty(&summary).unwrap_or_default();
+        zw.write_all(&sbytes)
+            .map_err(|_| HostError::backend("Error escribiendo diagnostic.json."))?;
+        file_count += 1;
+
+        for lname in ["host.log", "host.log.1", "host.log.2"] {
+            let p = paths.logs_dir().join(lname);
+            if p.is_file() {
+                if let Ok(bytes) = fs::read(&p) {
+                    zw.start_file(format!("logs/{lname}"), opts)
+                        .map_err(|_| HostError::backend("Error agregando log al ZIP."))?;
+                    zw.write_all(&bytes)
+                        .map_err(|_| HostError::backend("Error escribiendo log al ZIP."))?;
+                    file_count += 1;
+                }
+            }
+        }
+
+        if let Ok(mods) = fs::read_dir(paths.modules_dir()) {
+            for entry in mods.flatten() {
+                let mdir = entry.path();
+                if !mdir.is_dir() {
+                    continue;
+                }
+                let Some(mid) = mdir.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let mpath = mdir.join("manifest.toml");
+                if mpath.is_file() {
+                    if let Ok(bytes) = fs::read(&mpath) {
+                        zw.start_file(format!("manifests/{mid}.toml"), opts)
+                            .map_err(|_| HostError::backend("Error agregando manifiesto."))?;
+                        zw.write_all(&bytes)
+                            .map_err(|_| HostError::backend("Error escribiendo manifiesto."))?;
+                        file_count += 1;
+                    }
+                }
+            }
+        }
+        zw.finish()
+            .map_err(|_| HostError::backend("Error cerrando ZIP de diagnóstico."))?;
+    }
+
+    let final_bytes = buf.into_inner();
+    crate::plugins::write_file_atomic(dest_zip, &final_bytes)?;
+    Ok(json!({
+        "exported": true,
+        "file_count": file_count,
+        "size_bytes": final_bytes.len(),
+    }))
 }
 
 /// Fase 5 #242: Reads the last `max_lines` entries from `logs/host.log`, optionally filtered by `level`.
@@ -124,5 +207,17 @@ mod tests {
         let only_err = read_host_log_tail(&paths, 50, Some("error"));
         assert_eq!(only_err.len(), 1);
         assert_eq!(only_err[0]["component"], "net");
+
+        // Fase 7 #343: 3-file rotation shifts .1 -> .2 and live -> .1
+        rotate_if_needed(&log_path, 1);
+        assert!(paths.logs_dir().join("host.log.1").is_file());
+        assert!(paths.logs_dir().join("host.log.2").is_file());
+
+        // Fase 7 #342: Sanitized diagnostic ZIP exports logs & manifests only
+        let diag_zip = dir.path().join("diag.zip");
+        let res = export_sanitized_diagnostic_zip(&paths, &diag_zip).unwrap();
+        assert_eq!(res["exported"], true);
+        assert!(res["file_count"].as_u64().unwrap() >= 3);
+        assert!(diag_zip.is_file());
     }
 }
