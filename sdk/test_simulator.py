@@ -538,6 +538,119 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             self.assertIn("urllib", r_strict.stdout)
             self.assertIn("concatena SQL", r_strict.stdout)
 
+    def test_fase6_cli_diff_pack_dev_ci_a11y_batch_and_recorder(self):
+        """Fase 6 (#280, #296, #297, #298, #299, #300): batch PDF, diff, pack --dev, new --ci, IPC recorder y a11y."""
+        async def run_sim():
+            with install_simulator() as sim:
+                import host
+
+                sim.start_recording()
+                db = host.sqlite("principal")
+                await db.execute("CREATE TABLE t (id INT, nombre TEXT)")
+                await db.execute("INSERT INTO t VALUES (?1, ?2)", [1, "Palta"])
+                q = await db.query("SELECT nombre FROM t")
+                self.assertEqual(q["rows"], [["Palta"]])
+
+                # #280: Batch PDF export simulation
+                batch_res = await host.reports.export_batch(
+                    "@platform/receipt:1.0",
+                    [{"title": "Recibo 1"}, {"title": "Recibo 2"}],
+                    "lote.pdf",
+                )
+                self.assertEqual(batch_res["item_count"], 2)
+                self.assertEqual(batch_res["page_count"], 2)
+
+                # #299: Stop recording, export Python regression test & replay session
+                events = sim.stop_recording()
+                self.assertGreaterEqual(len(events), 4)
+                test_src = sim.export_recording_test("test_flujo")
+                self.assertIn("def test_flujo", test_src)
+                self.assertIn("replay_recording", test_src)
+
+            with install_simulator() as sim2:
+                replayed = await sim2.replay_recording(events)
+                self.assertEqual(len(replayed), len(events))
+                self.assertEqual(replayed[2]["rows"], [["Palta"]])
+
+        asyncio.run(run_sim())
+
+        cli = REPO_ROOT / "scripts" / "paltaforma-cli.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            # #298: `paltaforma new --ci` creates GitHub Actions workflow
+            mod_dir = Path(tmp) / "app-f6"
+            r_new = subprocess.run(
+                [sys.executable, str(cli), "new", "App F6", "--ci", "--dir", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_new.returncode, 0, r_new.stderr)
+            wf = mod_dir / ".github" / "workflows" / "paltaforma-ci.yml"
+            self.assertTrue(wf.is_file())
+            self.assertIn("check . --strict", wf.read_text(encoding="utf-8"))
+
+            # #297: `paltaforma pack --dev` validates get_ui_schema() and emits -dev.palta
+            pkg_v1 = Path(tmp) / "v1.palta"
+            r_dev = subprocess.run(
+                [sys.executable, str(cli), "pack", "--dev", str(mod_dir), "--out", str(pkg_v1)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_dev.returncode, 0, r_dev.stdout + r_dev.stderr)
+            self.assertIn("Schema verificado en simulador (--dev)", r_dev.stdout)
+            self.assertTrue(pkg_v1.is_file())
+
+            # #296: `paltaforma diff v1.palta v2.palta` reports version, permissions and file changes
+            toml_path = mod_dir / "module.toml"
+            toml_path.write_text(
+                toml_path.read_text(encoding="utf-8").replace('version = "0.1.0"', 'version = "0.2.0"')
+                + '\n[permissions.net]\nallowed_hosts = ["api.dolarapi.com"]\nallowed_methods = ["GET"]\n',
+                encoding="utf-8",
+            )
+            (mod_dir / "extra.txt").write_text("nuevo archivo\n", encoding="utf-8")
+            pkg_v2 = Path(tmp) / "v2.palta"
+            subprocess.run(
+                [sys.executable, str(cli), "pack", str(mod_dir), "--out", str(pkg_v2)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            r_diff = subprocess.run(
+                [sys.executable, str(cli), "diff", str(pkg_v1), str(pkg_v2)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_diff.returncode, 0, r_diff.stderr)
+            self.assertIn("v0.1.0", r_diff.stdout)
+            self.assertIn("v0.2.0", r_diff.stdout)
+            self.assertIn("api.dolarapi.com", r_diff.stdout)
+            self.assertIn("extra.txt", r_diff.stdout)
+
+            # #300: Accessibility check warns on chart view without title
+            a11y_dir = Path(tmp) / "app-a11y"
+            subprocess.run(
+                [sys.executable, str(cli), "new", "App A11y", "--dir", str(a11y_dir)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            (a11y_dir / "main.py").write_text(
+                'async def init(): pass\n'
+                'async def get_ui_schema():\n'
+                '    return {"views": [{"id": "g", "type": "chart", "title": "", "chart_type": "bar", "data": []}]}\n'
+                'async def run_action(a, p): return {}\n',
+                encoding="utf-8",
+            )
+            r_a11y = subprocess.run(
+                [sys.executable, str(cli), "check", str(a11y_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertIn("Accesibilidad (#300)", r_a11y.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
