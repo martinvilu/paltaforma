@@ -1,8 +1,8 @@
 # Especificación Técnica: `paltaforma` — Plataforma Modular de Aplicaciones Python (Tauri v2 + Pyodide)
 
-**Versión del documento:** 3.0 (revisión del RFC; binario host en `0.3.0` con Fases 1, 2 y 3 implementadas)
+**Versión del documento:** 3.1 (revisión del RFC; binario host en `0.3.0` con Fases 1, 2 y 3 implementadas + Fase 4 `native.exchange` Estrategia B especificada)
 
-**Estado:** Fases 1, 2 y 3 implementadas (host `v0.3.0`, 30 tests Rust + 17 tests frontend)
+**Estado:** Fases 1, 2 y 3 implementadas (host `v0.3.0`, 34 tests Rust + 35 tests frontend + 3 tests Python); Fase 4 (§12) especificada y lista para implementación incremental
 
 **Nombre oficial / binario:** `paltaforma`
 
@@ -32,6 +32,7 @@ Esta especificación se organiza en tres fases:
 - **Fase 1 (Núcleo mínimo — alcance normativo de este documento — IMPLEMENTADA):** Un único host Tauri v2, perfil `"default"` (mostrado en UI como *"Principal"*), un máximo acotado de *Dedicated Web Workers* (hilos aislados del navegador sin acceso al DOM), aprovisionamiento inicial (*one-time bootstrap*) de Pyodide y *wheels* verificados por SHA-256, proxy IPC (*Inter-Process Communication*) en el hilo principal con `instance_token`, y cinco módulos nativos *in-tree* despachados por un `enum` tipado en Rust: `native.sqlite`, `native.typst` (solo plantillas integradas `@platform/table:1.0` y `@platform/report:1.0` a PDF 1.7 en `a4`/`us-letter`), `native.net` (HTTPS con lista blanca de hosts exactos y bloqueo anti-SSRF), `native.files` (patrón *Powerbox* de solo lectura + helper interno de guardado atómico) y `native.host` (progreso, notificaciones y preferencias básicas). Incluye paquete de controles declarativos (`src/controls/`), historial de mensajes de sesión (`src/history.ts`), instalación desde paquetes `.palta` (compatible con `.zip`) con aviso de confianza, respaldo `.appbackup` en ZIP plano y un único flujo de CI/CD del host.
 - **Fase 2 (Expansión — Apéndice A — IMPLEMENTADA):** Perfiles múltiples concurrentes (`profile_id`), CRUD de perfiles, suspensión automática por inactividad, modo seguro de solo lectura, canal binario nativo (`capability_call_binary`), `write_handle` con cuota anti *sparse-file* y fallback `EXDEV`, `read_bytes`, `private_storage_mb`, `copy_to_profile_asset` con sanitizador SVG, `native.typst` ampliado (`@platform/receipt:1.0`, `@platform/letter:1.0`, papel apaisado/legal/térmico, `PDF/A-2b` y `PDF/UA-1`, `print_profile.json` + `/_assets/<slot>`, `render_preview` SVG vía `<img src="blob:...">` y `render_from_sqlite`), `native.net` ampliado (comodines de subdominio de una etiqueta, `auth_profiles` en llavero del SO `keyring` con limpieza de cabeceras custom en redirección *cross-origin*, caché condicional `net_cache`, `allow_user_urls`, `download_and_save`, *rate limiting* token-bucket y auditoría de red), `FTS5` + `JSON1` en SQLite, *Drag & Drop*, respaldos `.appbackup` cifrados (`XChaCha20-Poly1305` + `Argon2id` con AAD) y verificación de registro remoto firmado (`minisign-verify`).
 - **Fase 3 (Ecosistema — Apéndice A — IMPLEMENTADA):** Enlaces externos `paltaforma://` con registro en tiempo de ejecución por SO (incl. AppImage), `tauri-plugin-single-instance`, accesos directos de escritorio y *tainting* en tiempo de ejecución dentro de `CapabilityBroker`, paleta rápida `Ctrl+K` / `Cmd+K`, bandeja del sistema (*System Tray*), `sandboxed_iframe` (`sandbox="allow-scripts"` comunicado únicamente por `window.parent.postMessage`), carpetas persistentes (`folder_id`) con verificación anti-TOCTOU y `O_NOFOLLOW`, paquetes Typst `@preview/*` espejados y verificados por SHA-256, Gestor de plantillas Typst (`templates/*.typ`), *sidecars* externos por NDJSON JSON-RPC 2.0 sobre `stdio` verificados por SHA-256 (`native.sidecar`) y alcance opcional `allowed_local_hosts` para LAN/intranet (manteniendo SIEMPRE bloqueado `169.254.169.254`).
+- **Fase 4 (Interoperabilidad Mediada — §12 — ESPECIFICADA):** Intercambio de datos entre aplicaciones mediado por el Host mediante la **Estrategia B: Fuentes de Datos de Solo Lectura (*Mediated Read-Only Feeds*, `native.exchange`)**, desacoplado por contrato/esquema, con *fast-path* `sqlite_view` ejecutado directo en Rust sin despertar un segundo Worker, autorización *Powerbox* por perfil, mitigación explícita de exfiltración *local → red*, auditoría y revocación inmediata.
 
 **Aplicaciones de referencia implementadas:**
 - `org.ejemplo.gestor-gastos` (*Gestor de Gastos*): [examples/gestor-gastos/main.py](examples/gestor-gastos/main.py) (SQLite, importación CSV, HTTPS y PDF).
@@ -592,6 +593,7 @@ description = "Permite elegir archivos CSV o TXT para importar y guardar informe
 | `[permissions.typst]` | `native.typst` | `host.reports` |
 | `[permissions.net]` | `native.net` | `host.net` |
 | `[permissions.files]` | `native.files` | `host.files` |
+| `[exchange.feeds.<feed_id>]` / `[permissions.exchange]` *(Fase 4, §12)* | `native.exchange` | `host.exchange` |
 | *(siempre disponible)* | `native.host` | `host.ui`, `host.app` |
 
 ### 8.4 Contrato del Módulo Python
@@ -673,6 +675,189 @@ En Fase 1 hay **un único flujo de GitHub Actions** (`ci-host.yml`), mantenido p
 - [x] Respaldo/restauración `.appbackup` con `PRAGMA integrity_check` y modo offline verificados (§9.2 — `backup::tests`).
 - [ ] Arranque `< 4 s`, memoria del Worker `< 256 MB` y *smoke tests* de WebView/Worker en Windows y macOS medidos en equipo de referencia / CI (§8.4, §10 — validado manualmente en Linux WebKitGTK; falta benchmark formal multi-SO).
 
+## 12. Subsistema Nativo de Intercambio Mediado entre Aplicaciones (`native.exchange` — Estrategia B)
+
+Esta sección especifica la arquitectura normativa de **Fase 4** para compartir datos entre aplicaciones instaladas en `paltaforma` de forma mediada por el host, adoptando la **Estrategia B: Fuentes de Datos de Solo Lectura (*Mediated Read-Only Feeds*)**.
+
+### 12.1 Propósito y Alcance de la Estrategia B
+
+Muchas aplicaciones de productividad local comparten datos maestros (por ejemplo, clientes/proveedores, categorías contables, catálogo de productos o resúmenes de gastos). Compartir archivos `.db` crudos rompería el encapsulamiento de esquemas internos, las migraciones y la privacidad de tablas internas; por otro lado, un bus libre entre Workers violaría el aislamiento y el tope de memoria.
+
+La **Estrategia B** resuelve este problema mediante **fuentes de datos contractuales de solo lectura** mediadas por un `ExchangeBroker` dentro de `CapabilityBroker`:
+
+1. Una aplicación **proveedora** publica una o más fuentes con nombre (`feed_id`) asociadas a un **esquema contractual versionado** (por ejemplo `palta.contact/v1`), respaldadas prioritariamente por una **`VIEW` SQLite de solo lectura** (`mode = "sqlite_view"`) o, de forma opcional en una etapa posterior, por un handler computado en Python (`mode = "python"`).
+2. Una aplicación **consumidora** declara únicamente qué **esquemas** sabe consumir (`consumes`), nunca un `module_id` rígido ni tablas SQLite internas de otra aplicación.
+3. El usuario vincula explícitamente `(app_proveedora, perfil_origen, feed_id) ──[solo lectura]──▶ (app_consumidora, perfil_destino)` mediante un diálogo *Powerbox* del Shell o desde la pestaña **«Mis datos»**.
+4. En el modo principal `sqlite_view`, **Rust ejecuta la lectura directo contra la `VIEW` en modo `SQLITE_OPEN_READ_ONLY`**, aplicando filtros estructurados seguros, paginación y validación de esquema **sin despertar un Worker adicional** para la app proveedora.
+
+*(Los patrones complementarios de envío puntual tipo Intents/Buzón y el selector interactivo de un único registro quedan registrados como extensiones futuras fuera del alcance inicial de la Estrategia B.)*
+
+### 12.2 Principios de Seguridad y Modelo de Amenazas
+
+Toda implementación de `native.exchange` **DEBE** cumplir las siguientes invariantes:
+
+1. **Acoplamiento por contrato, nunca por identidad interna:** La consumidora **NO DEBE** especificar ni conocer el `module_id`, `profile_id` ni rutas físicas del proveedor; opera exclusivamente con un `link_id` opaco (`lnk_...`) emitido por el Host tras aprobación del usuario.
+2. **Cero enumeración (*No Discovery*):** Ningún módulo Python puede listar qué otras aplicaciones, perfiles o fuentes existen en el equipo. Si una consumidora invoca `request_link(schema)` y el usuario cancela —o no existen proveedores instalados—, el Host devuelve únicamente `{ "linked": false }` sin revelar si hay apps instaladas.
+3. **Frontera explícita entre perfiles:** Cada vínculo pertenece a la tupla exacta `(source_module_id, source_profile_id, feed_id) -> (target_module_id, target_profile_id)`. Si `source_profile_id != target_profile_id`, el modal de autorización **DEBE** mostrar una advertencia destacada de cruce de perfiles (por ejemplo: *«Estás conectando datos del perfil "Personal" hacia el perfil "Empresa"»*).
+4. **Mitigación de exfiltración encadenada (*Local → Red* / *Confused Deputy*):**
+   - Antes de crear un vínculo, el Host inspecciona `GrantedScopes` de la app consumidora. Si la consumidora posee `[permissions.net]` (acceso a Internet o LAN) y la proveedora **no** posee acceso a red, el diálogo *Powerbox* **DEBE** mostrar una alerta de riesgo explícita (*«Atención: esta app tiene acceso a Internet (`api.ejemplo.com`) y va a poder leer datos de una app 100% local»*) y exigir confirmación adicional.
+   - Todo acceso a un feed queda registrado en la auditoría de intercambios y puede revocarse al instante desde «Mis datos».
+5. **Aislamiento estricto de SQLite en `sqlite_view`:**
+   - El consumidor **NUNCA** envía SQL. Solo envía filtros estructurados (`field`, `op`, `value`) y `search`/`limit`/`offset`.
+   - Rust verifica que `<view>` exista en `sqlite_master` con `type = 'view'` y que las columnas solicitadas coincidan exactamente con las declaradas en `module.toml` (identificadores validados con `[a-zA-Z_][a-zA-Z0-9_]*` y escapados entre comillas dobles).
+   - La conexión se abre con `OpenFlags::SQLITE_OPEN_READ_ONLY`, `PRAGMA trusted_schema = OFF`, `PRAGMA query_only = ON`, `Connection::authorizer` bloqueando `ATTACH`, `PRAGMA` y funciones peligrosas, y `progress_handler` conectado a `CancellationToken` con timeout máximo de **3.000 ms**.
+6. **Cuotas, límites y anti-reentrancia:**
+   - Tope por consulta: `max_rows <= 500` (el mínimo entre la declaración del proveedor y el tope del host) y payload serializado `<= 1,5 MB` (con `"truncated": true` si se supera).
+   - *Rate limit* por vínculo: máximo **30 consultas/minuto** (token-bucket en `ExchangeBroker`).
+   - En `mode = "python"` (Hito B.4), un handler `on_feed_query` **NO DEBE** consultar otros feeds (`hop_count <= 1`); cualquier intento reentrante falla con `E_EXCHANGE_REENTRANT`.
+7. **Seguridad en respaldos `.appbackup` y desinstalación:**
+   - Al restaurar un respaldo `.appbackup` o clonar un perfil, cualquier vínculo previo que involucre a ese `(module_id, profile_id)` **DEBE** quedar en estado `paused` hasta reactivación manual por el usuario.
+   - Al desinstalar una app o borrar un perfil, el Host revoca y elimina automáticamente todos los vínculos en los que participe como origen o destino.
+
+### 12.3 Arquitectura y Almacenamiento en Disco
+
+```text
++-------------------------------------------------------------------------+
+|                  WebView Principal (TCB - Shell UI)                     |
+|  - Modal Powerbox: "Conectar fuente de datos" (muestra origen,          |
+|    columnas expuestas, cruce de perfiles y alerta Local -> Red)         |
+|  - Pestaña «Mis datos» -> «Vínculos entre aplicaciones» + Auditoría     |
++----------------------+-------------------------------+------------------+
+                       |                               |
+          postMessage  |                               | (solo si mode="python"
+                       v                               |  y sin caché vigente)
+        +----------------------------+                 v
+        | Worker App B (Consumidora) |   +----------------------------+
+        | host.exchange.query_feed() |   | Worker App A (Proveedora)  |
+        | (solo conoce link_id)      |   | on_feed_query() [opcional] |
+        +-------------+--------------+   +--------------+-------------+
+                      |                                 ^
+                      v                                 |
++-------------------------------------------------------------------------+
+|                  CapabilityBroker + ExchangeBroker (Rust)               |
+|  - Valida instance_token -> (target_module, target_profile)             |
+|  - Resuelve link_id en `config/exchange_links.json` (estado == active)  |
+|  - Fast-path `sqlite_view`: SELECT parametrizado en SQLITE_OPEN_READ_ONLY|
+|    sobre `modules/<src>/profiles/<src_prof>/db/<db>.db` (sin Worker A)  |
+|  - Valida columnas/tipos contra esquema + cuotas + rate-limit           |
+|  - Registra metadatos en `logs/exchange_audit.jsonl` (sin volcar datos) |
++-------------------------------------------------------------------------+
+```
+
+**Nuevos archivos gestionados por el Host bajo `<app_data_dir>/`:**
+
+- `config/exchange_links.json` (escritura atómica): almacena los vínculos aprobados `{ link_id, source_module_id, source_profile_id, feed_id, schema, target_module_id, target_profile_id, status: "active" | "paused", created_at, cross_profile, local_to_net_acknowledged }`.
+- `logs/exchange_audit.jsonl` (rotativo, máx. 1 MB / últimos 500 eventos): registra únicamente metadatos (`timestamp`, `link_id`, `source_label`, `target_label`, `schema`, `row_count`, `duration_ms`, `outcome`), **nunca** el contenido de las filas.
+
+### 12.4 Contrato en `module.toml` y Catálogo de Esquemas Estándar
+
+#### Declaración en la app proveedora (`module.toml`)
+
+```toml
+[exchange.feeds.clientes]
+schema = "palta.contact/v1"
+mode = "sqlite_view"                      # "sqlite_view" (predeterminado) | "python" (Hito B.4)
+db = "principal"                          # Alias declarado en [permissions.sqlite.<alias>]
+view = "v_exchange_clientes"              # Nombre exacto de la VIEW SQLite de solo lectura
+columns = ["id", "display_name", "tax_id", "email", "phone", "tags"]
+filterable_fields = ["display_name", "tax_id", "email"]
+searchable_fields = ["display_name", "tax_id", "email"]
+max_rows = 500                            # Rango válido: 1..500
+description = "Listado básico de clientes (nombre, CUIT y contacto, sin notas internas)."
+```
+
+#### Declaración en la app consumidora (`module.toml`)
+
+```toml
+[permissions.exchange]
+consumes = ["palta.contact/v1", "palta.transaction/v1"]
+max_links = 5                             # Rango válido: 1..20 (predeterminado: 5)
+description = "Consulta clientes y movimientos en solo lectura desde otras apps que vincules."
+```
+
+#### Reglas de validación del manifiesto y frases de consentimiento
+
+- Todo `schema` **DEBE** seguir `<namespace>.<entidad>/v<entero>` en minúsculas (`[a-z0-9._-]+/v[1-9][0-9]*`).
+- En `mode = "sqlite_view"`, `db` **DEBE** existir en `[permissions.sqlite]` del proveedor, y `filterable_fields`/`searchable_fields` **DEBEN** ser subconjuntos de `columns`.
+- El Host genera el texto normativo de consentimiento desde `GrantedScopes` (por ejemplo: *«Consultar en solo lectura fuentes compatibles con `palta.contact/v1` que vos conectes manualmente (hasta 5 vínculos).»*); `description` se muestra únicamente como contexto informativo.
+
+#### Catálogo inicial de esquemas estándar (`palta.*/v1`)
+
+| Esquema estándar | Columnas mínimas obligatorias | Columnas opcionales recomendadas | Caso de uso principal |
+| --- | --- | --- | --- |
+| `palta.table/v1` | *(cualquier conjunto de escalares declarados en `columns`)* | — | Intercambio tabular genérico entre cualquier par de apps. |
+| `palta.contact/v1` | `id`, `display_name` | `tax_id`, `email`, `phone`, `address`, `tags` | Agenda / CRM → Facturación, presupuestos, proyectos. |
+| `palta.transaction/v1` | `id`, `date`, `concept`, `amount`, `currency` | `category`, `direction`, `reference` | Gestor de Gastos → Tableros, informes fiscales, conciliación. |
+| `palta.note/v1` | `id`, `title`, `markdown` | `updated_at`, `tags` | Notas / Base de conocimiento → Generadores de informes. |
+
+También se admiten esquemas personalizados con dominio invertido (por ejemplo `org.miestudio.expediente/v1`), que validan estructura tabular de escalares JSON (`string | number | boolean | null`) según `columns` declaradas.
+
+### 12.5 Contrato IPC (`native.exchange`), API `host_sdk` y Códigos de Error
+
+#### Métodos IPC expuestos a Python (`native.exchange`)
+
+| Método IPC (`native.exchange`) | Método `host_sdk` | Parámetros | Respuesta | Descripción |
+| --- | --- | --- | --- | --- |
+| `list_linked_feeds` | `host.exchange.list_linked_feeds(schema?)` | `{ schema? }` | `{ feeds: [{ link_id, schema, label, status, columns, filterable_fields, searchable_fields, max_rows }] }` | Lista **solo** los vínculos ya aprobados para la instancia actual (nunca otras apps no vinculadas). |
+| `describe_feed` | `host.exchange.describe_feed(link_id)` | `{ link_id }` | `{ link_id, schema, label, columns, filterable_fields, searchable_fields, max_rows, mode, last_updated_at? }` | Devuelve metadatos y capacidades de filtrado de un vínculo activo. |
+| `query_feed` | `host.exchange.query_feed(link_id, ...)` | `{ link_id, filters?, search?, order_by?, order_dir?, limit?, offset? }` | `{ columns, rows, truncated, total_returned, next_offset? }` | Ejecuta consulta de solo lectura validada y parametrizada. |
+| `request_link` | `host.exchange.request_link(schema, reason?)` | `{ schema, reason? }` | `{ linked: bool, link_id? }` | Solicita al Shell abrir el diálogo *Powerbox* para que el usuario elija y apruebe una fuente compatible con `schema`. |
+
+**Estructura segura de `filters` en `query_feed`:**
+
+```json
+{
+  "link_id": "lnk_01J9X9A2B3",
+  "filters": [
+    { "field": "tax_id", "op": "eq", "value": "20-12345678-9" }
+  ],
+  "search": "Acosta",
+  "order_by": "display_name",
+  "order_dir": "asc",
+  "limit": 50,
+  "offset": 0
+}
+```
+
+Operadores permitidos en `op`: `"eq"`, `"neq"`, `"gt"`, `"gte"`, `"lt"`, `"lte"`, `"contains"`, `"in"` (máximo 8 filtros por llamada; todos enlazados como parámetros SQL `?N` en Rust, jamás interpolados).
+
+#### Comandos Tauri exclusivos del Shell (TCB — no accesibles desde Workers)
+
+- `exchange_list_providers_for_schema(schema, target_module_id, target_profile_id)`: devuelve al modal *Powerbox* del Shell las fuentes compatibles instaladas junto con las banderas de advertencia `cross_profile` y `local_to_net_risk`.
+- `exchange_list_links()`: lista todos los vínculos configurados para la pestaña **«Mis datos»**.
+- `exchange_create_link(source_module_id, source_profile_id, feed_id, target_module_id, target_profile_id, acknowledge_local_to_net)`: persiste el vínculo de forma atómica tras confirmación explícita.
+- `exchange_set_link_status(link_id, status)`: pausa o reactiva un vínculo (`"active" | "paused"`).
+- `exchange_revoke_link(link_id)`: revoca e invalida el vínculo de forma inmediata.
+- `exchange_get_audit(limit?)`: devuelve el historial saneado de accesos entre aplicaciones.
+
+#### Códigos de error adicionales de `native.exchange`
+
+- `E_LINK_NOT_FOUND`: El `link_id` no existe, fue revocado o no pertenece a la instancia llamante.
+- `E_LINK_PAUSED`: El vínculo existe pero está pausado (por ejemplo, tras restaurar un `.appbackup`).
+- `E_FEED_SCHEMA_MISMATCH`: La fuente del proveedor no cumple el esquema o las columnas declaradas.
+- `E_FEED_VIEW_MISSING`: La `VIEW` SQLite declarada por el proveedor aún no fue creada (por ejemplo, la app proveedora nunca completó su `init()`/migración en ese perfil).
+- `E_EXCHANGE_REENTRANT`: Intento prohibido de consultar un feed desde dentro de un handler `on_feed_query`.
+
+### 12.6 Experiencia de Usuario en el Shell
+
+- **Pestaña «Mis datos» → sección «Vínculos entre aplicaciones»:**
+  - Tarjetas claras en español rioplatense: `Gestor de Gastos (Principal) ──[Movimientos · Solo lectura]──▶ Estudio & Comprobantes (Estudio)`.
+  - Badges explícitos cuando aplica: `Solo lectura`, `Cruce de perfiles`, `App con red` o `Pausado`.
+  - Acciones directas: **Conectar fuente**, **Pausar / Reactivar**, **Revocar** y **Ver historial de accesos**.
+- **Diálogo *Powerbox* (`request_link`):** muestra nombre/ícono del proveedor, perfil, columnas exactas que se compartirán (en lenguaje claro), advertencias de perfil o red si corresponden y botones **Conectar** / **Cancelar**.
+- **Paleta rápida (`Ctrl+K`):** agrega el comando *«Gestionar vínculos entre aplicaciones»* bajo la sección de Diagnóstico / Datos.
+
+### 12.7 Plan Incremental Recomendado para Implementar la Estrategia B
+
+La implementación **DEBE** ejecutarse en **4 hitos incrementales verificables**, manteniendo en todo momento `npm run verify:all` en verde y sin habilitar `mode = "python"` antes de consolidar el *fast-path* `sqlite_view`.
+
+| Hito | Alcance concreto | Módulos principales a implementar/modificar | Criterio de aceptación (verificable) |
+| --- | --- | --- | --- |
+| **Hito B.1 — Manifiesto, Broker y *Fast-Path* `sqlite_view`** | Parseo y validación de `[exchange.feeds.*]` y `[permissions.exchange]` en `module.toml`; persistencia atómica `config/exchange_links.json`; módulo `plugins/exchange.rs` con `list_linked_feeds`, `describe_feed` y `query_feed` en `SQLITE_OPEN_READ_ONLY` + filtros parametrizados + `authorizer` + timeout 3 s + *rate limit* + validación de columnas/esquema. | `src-tauri/src/manifest.rs`, `src-tauri/src/config.rs`, `src-tauri/src/plugins/exchange.rs`, `src-tauri/src/broker.rs`, `src-tauri/src/error.rs` | Tests unitarios Rust verificando: lectura exitosa de `VIEW` sin Worker proveedor, bloqueo de tablas no declaradas/SQL injection en filtros, rechazo de `E_LINK_NOT_FOUND` cross-instancia, cuota `max_rows`/`1,5 MB` y `rate_limit`. |
+| **Hito B.2 — Flujo *Powerbox*, UI en «Mis datos» y `host_sdk`** | Comandos Tauri del Shell (`exchange_*`); diálogo modal *Powerbox* para `request_link` (con alertas de cruce de perfiles y *Local → Red*); sección «Vínculos entre aplicaciones» en «Mis datos» con revocación instantánea y comando en `Ctrl+K`; API `host.exchange` en `pyodide-worker.ts` y `sdk/host.pyi`. | `src-tauri/src/lib.rs`, `src/worker/pyodide-worker.ts`, `src/proxy.ts`, `src/main.ts`, `index.html`, `src/styles.css`, `sdk/host.pyi` | Tests frontend Vitest + flujo manual: una app llama `request_link`, el usuario aprueba o cancela sin fuga de existencia, consulta el feed y al pulsar **Revocar** la siguiente llamada falla al instante con `E_LINK_NOT_FOUND`. |
+| **Hito B.3 — Auditoría, Respaldos, CLI y Simulador Python** | Log rotativo `logs/exchange_audit.jsonl` (solo metadatos) + visor en «Mis datos»; pausado automático de vínculos al restaurar `.appbackup` o clonar perfil y limpieza al desinstalar/borrar perfil; soporte `host.exchange` en `sdk/host_simulator.py` y validación de `[exchange]`/`[permissions.exchange]` en `scripts/paltaforma-cli.py check`. | `src-tauri/src/plugins/exchange.rs`, `src-tauri/src/backup.rs`, `src-tauri/src/lib.rs`, `sdk/host_simulator.py`, `sdk/test_simulator.py`, `scripts/paltaforma-cli.py` | `npm run verify:all` en verde: tests de pausa post-restore en `backup::tests`, auditoría sin fuga de contenido de filas, cobertura de `paltaforma-cli.py check` y tests offline en `test_simulator.py`. |
+| **Hito B.4 — Integración Piloto entre Paltapps y Feeds Computados (Opcional)** | Publicar una `VIEW` `v_exchange_gastos` (`palta.transaction/v1`) en `examples/gestor-gastos` y consumirla en solo lectura desde `examples/estudio-facturacion` para armar informes/facturación sin exportar CSV a mano. Evaluar y agregar `mode = "python"` (`on_feed_query` con caché TTL y bloqueo `E_EXCHANGE_REENTRANT`) solo si un caso real lo requiere. | `examples/gestor-gastos/`, `examples/estudio-facturacion/`, `src-tauri/src/plugins/exchange.rs` (si se activa `mode = "python"`) | Demostración E2E verificada: registrar un gasto en *Gestor de Gastos*, vincular la fuente en *Estudio & Comprobantes* y reflejar el gasto al instante en solo lectura manteniendo ambos `.db` completamente aislados. |
+
 &#32;   
 
 ## Apéndice A: Roadmap por Fases (No Normativo)
@@ -700,3 +885,11 @@ Las capacidades siguientes quedan fuera de Fase 1 y tendrán su propio RFC antes
 - [x] Paquetes Typst `@preview/*` espejados y verificados por SHA-256 (`packages-lock.json`) y Gestor de plantillas Typst (`plugins/typst_pdf.rs`, `main.ts`).
 - [x] *Sidecars* (procesos nativos externos por NDJSON JSON-RPC 2.0 sobre `stdio`), clasificados explícitamente (`trusted_signed` / `sandboxed`) y verificados por SHA-256 (`plugins/sidecar.rs`).
 - [x] Alcance opcional `allowed_local_hosts` para herramientas LAN/intranet (manteniendo SIEMPRE bloqueado `169.254.169.254` y `0.0.0.0/8`) (`plugins/net.rs`, `manifest.rs`).
+
+### Fase 4: Interoperabilidad Mediada entre Aplicaciones (Especificada en §12)
+
+- [ ] **Hito B.1:** Contrato `[exchange.feeds.*]` / `[permissions.exchange]`, `ExchangeBroker`, persistencia atómica `config/exchange_links.json` y *fast-path* `sqlite_view` de solo lectura en Rust (`manifest.rs`, `plugins/exchange.rs`, `broker.rs`).
+- [ ] **Hito B.2:** Diálogo *Powerbox* (`request_link`) con alertas de cruce de perfiles y *Local → Red*, sección «Vínculos entre aplicaciones» en «Mis datos», comando en `Ctrl+K` y espacio de nombres `host.exchange` en `host_sdk`.
+- [ ] **Hito B.3:** Auditoría de intercambios (`logs/exchange_audit.jsonl`), pausa automática tras restaurar `.appbackup` / clonar perfil, limpieza al desinstalar, y soporte en `host_simulator.py` y `paltaforma-cli.py check`.
+- [ ] **Hito B.4:** Integración piloto `examples/gestor-gastos` (`palta.transaction/v1`) → `examples/estudio-facturacion` y evaluación opcional de feeds computados `mode = "python"` con anti-reentrancia (`E_EXCHANGE_REENTRANT`).
+- [ ] *Extensiones futuras (fuera de Estrategia B):* Envíos puntuales mediados con buzón durable (*Mediated Intents / Share Sheet*) y selector interactivo de registro único (*Mediated Picker*).
