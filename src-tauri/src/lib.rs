@@ -17,31 +17,30 @@ use crate::backup::{
     attach_live_row_counts, check_latest_auto_backup_health, create_appbackup_for_profile,
     create_appbackup_with_options, delete_auto_backup_passphrase, diff_appbackups,
     export_all_module_profiles_backups, export_audit_readonly_bundle, get_auto_backup_passphrase,
-    inspect_appbackup, list_backup_history, merge_profile_sqlite_tables, record_backup_history,
-    rekey_appbackup, restore_appbackup_for_profile, restore_appbackup_selective,
-    rotate_auto_backups, rotate_auto_backups_gfs, set_auto_backup_passphrase, write_sha256_sidecar,
-    BackupDiffReport, BackupHistoryEntry, BackupInspection, BackupMetadata, RestoreSelection,
+    inspect_appbackup, merge_profile_sqlite_tables, record_backup_history, rekey_appbackup,
+    restore_appbackup_for_profile, restore_appbackup_selective, rotate_auto_backups,
+    rotate_auto_backups_gfs, set_auto_backup_passphrase, write_sha256_sidecar, BackupDiffReport,
+    BackupHistoryEntry, BackupInspection, BackupMetadata, RestoreSelection,
 };
 use crate::bootstrap::{
     check_bootstrap_status, export_offline_pyodide_bundle, import_offline_pyodide_bundle,
     run_bootstrap, verify_runtime_integrity, BootstrapStatus, RuntimeIntegrityReport, RuntimeLock,
 };
 use crate::broker::{CapabilityBroker, LaunchInfo};
+use crate::commands::diagnostics::*;
 use crate::commands::ecosystem::*;
 use crate::config::{
-    build_profiles_inventory_json, clamp_window_state_to_monitors, cleanup_orphan_profile_dirs,
-    cleanup_stale_temp_files, clear_profile_net_cache, compare_module_profiles_storage,
-    compute_all_modules_disk_usage, compute_profile_storage_stats, create_profile, delete_profile,
-    duplicate_profile_with_options, get_disk_free_bytes, mark_profile_backup_now, rename_profile,
-    resolve_portable_data_dir, set_profile_archived, set_profile_offline, update_profile_color,
-    update_profile_meta, AppPaths, GlobalSettings, InstalledModuleRecord, OrphanCleanupReport,
-    PermissionsStore, PrintProfile, ProfileRecord, ProfileStorageComparison, ProfileStorageStats,
-    SidecarTrustLevel, WindowState, DEFAULT_PROFILE_ID, HOST_VERSION,
+    build_profiles_inventory_json, clamp_window_state_to_monitors, cleanup_stale_temp_files,
+    clear_profile_net_cache, compare_module_profiles_storage, compute_profile_storage_stats,
+    create_profile, delete_profile, duplicate_profile_with_options, get_disk_free_bytes,
+    mark_profile_backup_now, rename_profile, resolve_portable_data_dir, set_profile_archived,
+    set_profile_offline, update_profile_color, update_profile_meta, AppPaths, GlobalSettings,
+    InstalledModuleRecord, PermissionsStore, PrintProfile, ProfileRecord, ProfileStorageComparison,
+    ProfileStorageStats, SidecarTrustLevel, WindowState, DEFAULT_PROFILE_ID, HOST_VERSION,
 };
 use crate::deeplink::{
-    check_scheme_handler_status, create_app_shortcut_with_mode, parse_kiosk_args,
-    parse_paltaforma_uri, register_os_scheme_handler, KioskLaunchConfig, ParsedDeepLink,
-    SchemeHandlerStatus,
+    create_app_shortcut_with_mode, parse_kiosk_args, parse_paltaforma_uri,
+    register_os_scheme_handler, KioskLaunchConfig, ParsedDeepLink,
 };
 use crate::error::{CapabilityRequest, CapabilityResponse, HostError};
 use crate::installer::{
@@ -62,35 +61,31 @@ use crate::plugins::files::{
     list_private_files_for_profile, read_private_file_for_profile,
     read_private_file_preview_for_profile, read_private_image_preview_for_profile,
     rename_granted_folder_for_profile, rename_private_file_for_profile,
-    resolve_granted_folder_path, revoke_granted_folder_for_profile,
-    scan_broken_private_files_for_profile, set_persistent_folder_readonly, BrokenPrivateFile,
+    resolve_granted_folder_path, revoke_granted_folder_for_profile, set_persistent_folder_readonly,
     PersistentFolderStatus, PrivateFileInfo,
 };
 use crate::plugins::host::UiEventSink;
 use crate::plugins::net::{
     check_auth_secret_configured, check_keychain_health, check_local_hosts_reachability,
     delete_auth_secret, invalidate_net_cache_for_host, network_diagnostics,
-    probe_host_connectivity, read_persistent_net_audit, store_auth_secret,
-    summarize_net_cache_by_host, HostConnectivityProbe, HostNetStats, NetAuditEntry,
-    NetCacheHostSummary, NetHostUsageEntry, OfflineQueueEntry, RateLimitHostStatus,
+    probe_host_connectivity, store_auth_secret, summarize_net_cache_by_host, HostConnectivityProbe,
+    HostNetStats, NetAuditEntry, NetCacheHostSummary, NetHostUsageEntry, OfflineQueueEntry,
 };
 use crate::plugins::sidecar::{
     ping_registered_sidecar, sha256_file_hex, SidecarRegistry, SidecarRegistryEntry,
 };
 use crate::plugins::sqlite::{
-    check_profile_foreign_keys, check_profile_wal_health, checkpoint_profile_wal_truncate,
-    explain_query_plan_readonly, inspect_profile_table_stats, list_db_backups,
+    check_profile_foreign_keys, inspect_profile_table_stats, list_db_backups,
     optimize_profile_databases, quick_check_profile_dbs, restore_db_backup, run_adhoc_readonly_sql,
-    AdhocReadOnlySqlResult, DbBackupEntry, ExplainPlanResult, SqliteTableStat, WalHealthEntry,
+    AdhocReadOnlySqlResult, DbBackupEntry, SqliteTableStat,
 };
 use crate::plugins::typst_pdf::{
     compile_platform_pdf, compile_to_temp_pdf, delete_profile_template,
     get_builtin_template_source, import_community_templates_pack, import_typst_package_from_zip,
     list_profile_templates, list_system_printers, list_template_history,
     list_verified_typst_packages, list_verified_typst_packages_detailed, preview_template_draft,
-    prune_unused_typst_packages, read_profile_template, restore_template_version,
-    reverify_all_typst_packages, save_profile_template, ExportPdfOptions, PrinterInfo,
-    TypstTemplateInfo, TypstTemplateVersion, VerifiedTypstPackageStatus,
+    read_profile_template, restore_template_version, save_profile_template, ExportPdfOptions,
+    PrinterInfo, TypstTemplateInfo, TypstTemplateVersion, VerifiedTypstPackageStatus,
 };
 use crate::plugins::DialogProvider;
 use crate::registry::{verify_signed_registry, RegistryIndex};
@@ -3693,306 +3688,6 @@ async fn export_privacy_statement_dialog(
         &dest,
     );
     Ok(true)
-}
-
-// ===== Fase 9 QoL (#401–#445): Proactive Diagnostics, Local Telemetry & Stability =====
-
-#[tauri::command]
-fn check_system_health_cmd(state: State<'_, HostState>) -> Value {
-    let paths = &state.broker.paths;
-    let boot = check_bootstrap_status(paths, &state.runtime_lock);
-    let runtime_ok = boot.ready;
-    let free_mb = get_disk_free_bytes(&paths.root).map(|b| b / (1024 * 1024));
-    let disk_ok = free_mb.map(|mb| mb >= 300).unwrap_or(true);
-    let offline = state.broker.is_offline_mode();
-    let kc = check_keychain_health();
-    let keychain_ok = kc
-        .get("available")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let scheme = check_scheme_handler_status();
-    let gs = GlobalSettings::load_or_default(&paths.settings_path());
-    let overall_ok = runtime_ok && disk_ok;
-    json!({
-        "overall_ok": overall_ok,
-        "host_version": HOST_VERSION,
-        "checks": [
-            {
-                "id": "runtime",
-                "label": "Runtime Pyodide",
-                "status": if runtime_ok { "ok" } else { "error" },
-                "detail": if runtime_ok { "Listo y verificado localmente." } else { "Pendiente de descarga inicial o incompleto." },
-            },
-            {
-                "id": "disk",
-                "label": "Espacio en disco",
-                "status": if disk_ok { "ok" } else { "warn" },
-                "detail": free_mb.map(|mb| format!("{mb} MB libres en la carpeta de datos.")).unwrap_or_else(|| "No se pudo consultar el espacio libre.".to_string()),
-            },
-            {
-                "id": "network",
-                "label": "Estado de red",
-                "status": if offline { "warn" } else { "ok" },
-                "detail": if offline { "Modo sin conexión activado manualmente." } else { "Conectividad disponible según permisos de cada app." },
-            },
-            {
-                "id": "keychain",
-                "label": "Llavero del SO",
-                "status": if keychain_ok { "ok" } else { "warn" },
-                "detail": kc.get("message").and_then(|v| v.as_str()).unwrap_or("Sin información."),
-            },
-            {
-                "id": "tray_and_scheme",
-                "label": "Bandeja y enlaces paltaforma://",
-                "status": if scheme.registered && scheme.exec_matches { "ok" } else { "warn" },
-                "detail": format!("{} · Minimizar a bandeja: {}.", scheme.detail, if gs.minimize_to_tray { "activo" } else { "desactivado" }),
-            }
-        ]
-    })
-}
-
-#[tauri::command]
-fn get_startup_kiosk_args(state: State<'_, HostState>) -> Option<KioskLaunchConfig> {
-    state
-        .kiosk_launch
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
-#[tauri::command]
-fn take_settings_recovered_notice(state: State<'_, HostState>) -> bool {
-    let mut g = state
-        .settings_recovered
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let v = *g;
-    *g = false;
-    v
-}
-
-#[tauri::command]
-async fn export_global_settings_dialog(
-    app: AppHandle,
-    state: State<'_, HostState>,
-) -> Result<bool, HostError> {
-    let (tx, rx) = oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Exportar preferencias de paltaforma (sin rutas privadas)")
-        .set_file_name("paltaforma-settings-portable.json")
-        .add_filter("JSON", &["json"])
-        .save_file(move |fp| {
-            let _ = tx.send(fp);
-        });
-    let Some(fp) = rx.await.ok().flatten() else {
-        return Ok(false);
-    };
-    let dest =
-        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Ruta inválida."))?;
-    let gs = GlobalSettings::load_or_default(&state.broker.paths.settings_path());
-    let portable = gs.to_portable_sanitized();
-    let bytes = serde_json::to_vec_pretty(&portable)
-        .map_err(|_| HostError::backend("No se pudo serializar settings.json."))?;
-    crate::plugins::write_file_atomic(&dest, &bytes)?;
-    state
-        .broker
-        .ui_sink
-        .emit_file_exported("host", "Preferencias portables exportadas", &dest);
-    Ok(true)
-}
-
-#[tauri::command]
-async fn import_global_settings_dialog(
-    app: AppHandle,
-    state: State<'_, HostState>,
-) -> Result<Option<GlobalSettings>, HostError> {
-    let (tx, rx) = oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Importar preferencias portables de paltaforma (.json)")
-        .add_filter("JSON", &["json"])
-        .pick_file(move |fp| {
-            let _ = tx.send(fp);
-        });
-    let Some(fp) = rx.await.ok().flatten() else {
-        return Ok(None);
-    };
-    let src =
-        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Ruta inválida."))?;
-    let raw = std::fs::read_to_string(&src)
-        .map_err(|_| HostError::not_found("No se pudo leer el archivo seleccionado."))?;
-    let val: Value = serde_json::from_str(&raw)
-        .map_err(|_| HostError::invalid_params("El archivo no es un JSON válido."))?;
-    let spath = state.broker.paths.settings_path();
-    let mut gs = GlobalSettings::load_or_default(&spath);
-    gs.merge_portable_import(&val)?;
-    gs.save(&spath)?;
-    state.broker.set_offline_mode(gs.offline_mode);
-    rebuild_tray_menu(&app);
-    Ok(Some(gs))
-}
-
-#[tauri::command]
-fn compute_all_modules_disk_usage_cmd(
-    state: State<'_, HostState>,
-) -> std::collections::BTreeMap<String, u64> {
-    compute_all_modules_disk_usage(&state.broker.paths)
-}
-
-#[tauri::command]
-fn open_app_data_folder_support_cmd(
-    app: AppHandle,
-    state: State<'_, HostState>,
-    module_id: Option<String>,
-) -> Result<(), HostError> {
-    let target = if let Some(mid) = module_id.filter(|s| !s.trim().is_empty()) {
-        crate::manifest::validate_module_id(&mid)?;
-        state.broker.paths.module_root(&mid)
-    } else {
-        state.broker.paths.root.clone()
-    };
-    std::fs::create_dir_all(&target)
-        .map_err(|_| HostError::backend("No se pudo preparar la carpeta de datos."))?;
-    app.opener()
-        .open_path(target.to_string_lossy().to_string(), None::<&str>)
-        .map_err(|e| {
-            HostError::backend(format!("No se pudo abrir la carpeta en el explorador: {e}"))
-        })?;
-    Ok(())
-}
-
-#[tauri::command]
-fn set_tray_update_available(
-    app: AppHandle,
-    state: State<'_, HostState>,
-    latest_version: Option<String>,
-) {
-    *state
-        .tray_update_version
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = latest_version;
-    rebuild_tray_menu(&app);
-}
-
-#[tauri::command]
-fn check_deeplink_scheme_status() -> SchemeHandlerStatus {
-    check_scheme_handler_status()
-}
-
-#[tauri::command]
-fn list_backup_history_cmd(
-    state: State<'_, HostState>,
-    module_id: String,
-    profile_id: Option<String>,
-) -> Result<Vec<BackupHistoryEntry>, HostError> {
-    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    list_backup_history(&state.broker.paths, &module_id, &pid)
-}
-
-#[tauri::command]
-fn check_profile_wal_health_cmd(
-    state: State<'_, HostState>,
-    module_id: String,
-    profile_id: Option<String>,
-) -> Result<Vec<WalHealthEntry>, HostError> {
-    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    check_profile_wal_health(&state.broker.paths, &module_id, &pid)
-}
-
-#[tauri::command]
-fn checkpoint_profile_wal_truncate_cmd(
-    state: State<'_, HostState>,
-    module_id: String,
-    profile_id: Option<String>,
-) -> Result<Value, HostError> {
-    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    checkpoint_profile_wal_truncate(&state.broker.paths, &module_id, &pid)
-}
-
-#[tauri::command]
-fn explain_profile_sql_plan_cmd(
-    state: State<'_, HostState>,
-    module_id: String,
-    profile_id: Option<String>,
-    db_alias: String,
-    sql: String,
-) -> Result<ExplainPlanResult, HostError> {
-    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    explain_query_plan_readonly(&state.broker.paths, &module_id, &pid, &db_alias, &sql)
-}
-
-#[tauri::command]
-fn cleanup_orphan_profile_dirs_cmd(
-    state: State<'_, HostState>,
-) -> Result<OrphanCleanupReport, HostError> {
-    cleanup_orphan_profile_dirs(&state.broker.paths)
-}
-
-#[tauri::command]
-fn reverify_all_typst_packages_cmd(state: State<'_, HostState>) -> Value {
-    reverify_all_typst_packages(&state.broker.paths)
-}
-
-#[tauri::command]
-fn prune_unused_typst_packages_cmd(state: State<'_, HostState>) -> Result<Value, HostError> {
-    prune_unused_typst_packages(&state.broker.paths)
-}
-
-#[tauri::command]
-fn scan_broken_private_files_cmd(
-    state: State<'_, HostState>,
-    module_id: String,
-    profile_id: Option<String>,
-) -> Vec<BrokenPrivateFile> {
-    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    scan_broken_private_files_for_profile(&state.broker.paths, &module_id, &pid)
-}
-
-#[tauri::command]
-fn get_persistent_net_audit_cmd(
-    state: State<'_, HostState>,
-    module_id: Option<String>,
-) -> Vec<NetAuditEntry> {
-    read_persistent_net_audit(&state.broker.paths, module_id.as_deref())
-}
-
-#[tauri::command]
-fn get_net_rate_limit_status_cmd(
-    state: State<'_, HostState>,
-    module_id: String,
-    profile_id: Option<String>,
-) -> Vec<RateLimitHostStatus> {
-    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    state
-        .broker
-        .net_limiter
-        .rate_limit_statuses(&module_id, &pid)
-}
-
-#[tauri::command]
-fn record_app_stability_incident_cmd(
-    state: State<'_, HostState>,
-    module_id: String,
-    kind: String, // "crash" | "timeout"
-) -> Result<GlobalSettings, HostError> {
-    let spath = state.broker.paths.settings_path();
-    let mut gs = GlobalSettings::load_or_default(&spath);
-    let entry = gs.stability_telemetry.entry(module_id.clone()).or_default();
-    if kind == "timeout" {
-        entry.timeouts = entry.timeouts.saturating_add(1);
-    } else {
-        entry.crashes = entry.crashes.saturating_add(1);
-    }
-    entry.last_incident_at = Some(chrono::Utc::now().to_rfc3339());
-    gs.save(&spath)?;
-    log_event(
-        &state.broker.paths,
-        "warn",
-        "stability",
-        &format!("Incidente local ({kind}) registrado para {module_id}"),
-    );
-    Ok(gs)
 }
 
 pub fn run() {
