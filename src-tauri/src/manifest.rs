@@ -1,6 +1,7 @@
 use crate::config::{
-    AuthProfileConfig, FilesScope, FoldersScope, GrantedScopes, NetScope, SidecarScope,
-    SidecarTrustLevel, SqliteMode, SqliteScope, TypstScope, HOST_VERSION,
+    AuthProfileConfig, ExchangeFeedMode, ExchangeFeedSpec, ExchangeScope, FilesScope, FoldersScope,
+    GrantedScopes, NetScope, SidecarScope, SidecarTrustLevel, SqliteMode, SqliteScope, TypstScope,
+    HOST_VERSION,
 };
 use crate::error::{HostError, HostResult};
 use semver::Version;
@@ -63,6 +64,8 @@ pub struct ModuleManifest {
     pub typst: Option<TypstConfigSection>,
     pub ui: UiSection,
     #[serde(default)]
+    pub exchange: Option<ExchangeSection>,
+    #[serde(default)]
     pub permissions: PermissionsSection,
 }
 
@@ -117,6 +120,41 @@ pub struct UiSection {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ExchangeSection {
+    #[serde(default)]
+    pub feeds: BTreeMap<String, ExchangeFeedDecl>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ExchangeFeedDecl {
+    pub schema: String,
+    #[serde(default)]
+    pub mode: ExchangeFeedMode,
+    #[serde(default)]
+    pub db: Option<String>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub filterable_fields: Vec<String>,
+    #[serde(default)]
+    pub searchable_fields: Vec<String>,
+    #[serde(default = "default_exchange_max_rows")]
+    pub max_rows: u32,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+fn default_exchange_max_rows() -> u32 {
+    500
+}
+
+fn default_exchange_max_links() -> u32 {
+    5
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PermissionsSection {
     #[serde(default)]
     pub sqlite: BTreeMap<String, SqlitePermissionDecl>,
@@ -130,6 +168,18 @@ pub struct PermissionsSection {
     pub folders: Option<FoldersPermissionDecl>,
     #[serde(default)]
     pub sidecar: Option<SidecarPermissionDecl>,
+    #[serde(default)]
+    pub exchange: Option<ExchangePermissionDecl>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ExchangePermissionDecl {
+    #[serde(default)]
+    pub consumes: Vec<String>,
+    #[serde(default = "default_exchange_max_links")]
+    pub max_links: u32,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -437,6 +487,92 @@ pub fn validate_host_pattern(pattern: &str) -> HostResult<()> {
     } else {
         validate_exact_host(pattern)
     }
+}
+
+pub fn validate_exchange_schema(schema: &str) -> HostResult<()> {
+    if schema.is_empty() || schema.len() > 96 {
+        return Err(HostError::invalid_params(
+            "Esquema de intercambio inválido: longitud fuera de rango (1..=96).",
+        ));
+    }
+    let Some((name, ver)) = schema.split_once("/v") else {
+        return Err(HostError::invalid_params(format!(
+            "Esquema de intercambio inválido '{schema}': debe seguir '<namespace>.<entidad>/v<N>'."
+        )));
+    };
+    if ver.is_empty()
+        || ver.starts_with('0')
+        || !ver.bytes().all(|b| b.is_ascii_digit())
+        || ver.parse::<u32>().unwrap_or(0) == 0
+    {
+        return Err(HostError::invalid_params(format!(
+            "Versión de esquema de intercambio inválida en '{schema}' (esperado /v1, /v2, ...)."
+        )));
+    }
+    if !name.contains('.')
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains("..")
+        || !name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+        || name.split('.').any(|seg| seg.is_empty())
+    {
+        return Err(HostError::invalid_params(format!(
+            "Nombre de esquema de intercambio inválido '{schema}': solo minúsculas ASCII [a-z0-9._-] con namespace."
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_sql_identifier(ident: &str, kind: &str) -> HostResult<()> {
+    let bytes = ident.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(HostError::invalid_params(format!(
+            "Identificador SQL inválido para {kind}: '{ident}'."
+        )));
+    }
+    let first_ok = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if !first_ok || !rest_ok {
+        return Err(HostError::invalid_params(format!(
+            "Identificador SQL inválido para {kind}: '{ident}' (solo [a-zA-Z_][a-zA-Z0-9_]*)."
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_feed_id(feed_id: &str) -> HostResult<()> {
+    if feed_id.is_empty()
+        || feed_id.len() > 64
+        || !feed_id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err(HostError::invalid_params(format!(
+            "Identificador de fuente inválido: '{feed_id}' (solo [a-z0-9_-])."
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_standard_schema_columns(schema: &str, columns: &[String]) -> HostResult<()> {
+    let required: &[&str] = match schema {
+        "palta.contact/v1" => &["id", "display_name"],
+        "palta.transaction/v1" => &["id", "date", "concept", "amount", "currency"],
+        "palta.note/v1" => &["id", "title", "markdown"],
+        _ => &[],
+    };
+    for req in required {
+        if !columns.iter().any(|c| c == req) {
+            return Err(HostError::invalid_params(format!(
+                "El esquema estándar '{schema}' requiere la columna obligatoria '{req}'."
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_extension(ext: &str) -> HostResult<()> {
@@ -751,7 +887,111 @@ impl ModuleManifest {
             });
         }
 
+        if let Some(ex) = &manifest.permissions.exchange {
+            if ex.consumes.is_empty() {
+                return Err(HostError::invalid_params(
+                    "permissions.exchange.consumes no puede estar vacío.",
+                ));
+            }
+            if ex.max_links < 1 || ex.max_links > 20 {
+                return Err(HostError::invalid_params(
+                    "permissions.exchange.max_links debe estar entre 1 y 20.",
+                ));
+            }
+            for schema in &ex.consumes {
+                validate_exchange_schema(schema)?;
+            }
+            scopes.exchange = Some(ExchangeScope {
+                consumes: ex.consumes.clone(),
+                max_links: ex.max_links,
+            });
+        }
+
+        if let Some(ex_sec) = &manifest.exchange {
+            for (feed_id, feed) in &ex_sec.feeds {
+                validate_feed_id(feed_id)?;
+                validate_exchange_schema(&feed.schema)?;
+                if feed.max_rows < 1 || feed.max_rows > 500 {
+                    return Err(HostError::invalid_params(format!(
+                        "exchange.feeds.{feed_id}.max_rows debe estar entre 1 y 500."
+                    )));
+                }
+                if feed.columns.is_empty() || feed.columns.len() > 64 {
+                    return Err(HostError::invalid_params(format!(
+                        "exchange.feeds.{feed_id}.columns debe declarar entre 1 y 64 columnas."
+                    )));
+                }
+                let mut seen_cols = HashSet::new();
+                for col in &feed.columns {
+                    validate_sql_identifier(col, "columna")?;
+                    if !seen_cols.insert(col.as_str()) {
+                        return Err(HostError::invalid_params(format!(
+                            "Columna duplicada '{col}' en exchange.feeds.{feed_id}."
+                        )));
+                    }
+                }
+                validate_standard_schema_columns(&feed.schema, &feed.columns)?;
+                for f in &feed.filterable_fields {
+                    if !seen_cols.contains(f.as_str()) {
+                        return Err(HostError::invalid_params(format!(
+                            "filterable_fields '{f}' en exchange.feeds.{feed_id} debe figurar en columns."
+                        )));
+                    }
+                }
+                for f in &feed.searchable_fields {
+                    if !seen_cols.contains(f.as_str()) {
+                        return Err(HostError::invalid_params(format!(
+                            "searchable_fields '{f}' en exchange.feeds.{feed_id} debe figurar en columns."
+                        )));
+                    }
+                }
+                if feed.mode == ExchangeFeedMode::SqliteView {
+                    let db_alias = feed.db.as_deref().ok_or_else(|| {
+                        HostError::invalid_params(format!(
+                            "exchange.feeds.{feed_id} (mode='sqlite_view') requiere declarar 'db'."
+                        ))
+                    })?;
+                    if !scopes.sqlite.contains_key(db_alias) {
+                        return Err(HostError::invalid_params(format!(
+                            "exchange.feeds.{feed_id}.db referencia una base no declarada: '{db_alias}'."
+                        )));
+                    }
+                    let view_name = feed.view.as_deref().ok_or_else(|| {
+                        HostError::invalid_params(format!(
+                            "exchange.feeds.{feed_id} (mode='sqlite_view') requiere declarar 'view'."
+                        ))
+                    })?;
+                    validate_sql_identifier(view_name, "view")?;
+                }
+            }
+        }
+
         Ok((manifest, scopes))
+    }
+
+    pub fn validated_exchange_feeds(&self) -> BTreeMap<String, ExchangeFeedSpec> {
+        let Some(sec) = &self.exchange else {
+            return BTreeMap::new();
+        };
+        sec.feeds
+            .iter()
+            .map(|(id, f)| {
+                (
+                    id.clone(),
+                    ExchangeFeedSpec {
+                        schema: f.schema.clone(),
+                        mode: f.mode,
+                        db: f.db.clone(),
+                        view: f.view.clone(),
+                        columns: f.columns.clone(),
+                        filterable_fields: f.filterable_fields.clone(),
+                        searchable_fields: f.searchable_fields.clone(),
+                        max_rows: f.max_rows,
+                        description: f.description.clone(),
+                    },
+                )
+            })
+            .collect()
     }
 }
 
@@ -859,5 +1099,76 @@ private_storage_mb = 50
                 "Example manifest failed validation: {rel}"
             );
         }
+    }
+
+    #[test]
+    fn validates_exchange_provider_and_consumer_manifests() {
+        let valid = r#"
+[module]
+id = "org.ejemplo.agenda"
+name = "Agenda"
+summary = "Contactos y clientes."
+version = "1.0.0"
+min_host_version = "0.1.0"
+entry = "main.py"
+
+[runtime]
+python_api = "3.12"
+dependencies = []
+
+[ui]
+mode = "declarative"
+
+[permissions.sqlite.principal]
+mode = "read_write"
+max_size_mb = 50
+
+[permissions.exchange]
+consumes = ["palta.transaction/v1"]
+max_links = 4
+
+[exchange.feeds.clientes]
+schema = "palta.contact/v1"
+mode = "sqlite_view"
+db = "principal"
+view = "v_exchange_clientes"
+columns = ["id", "display_name", "tax_id", "email"]
+filterable_fields = ["display_name", "tax_id"]
+searchable_fields = ["display_name", "email"]
+max_rows = 250
+description = "Clientes básicos."
+"#;
+        let (m, scopes) = ModuleManifest::parse_and_validate(valid, &default_pkgs()).unwrap();
+        let ex_scope = scopes.exchange.expect("exchange scope");
+        assert_eq!(ex_scope.consumes, vec!["palta.transaction/v1"]);
+        assert_eq!(ex_scope.max_links, 4);
+        let feeds = m.validated_exchange_feeds();
+        assert_eq!(feeds["clientes"].max_rows, 250);
+
+        // Missing required column for palta.contact/v1 (`display_name`) -> rejected
+        let missing_col = valid.replace(
+            "columns = [\"id\", \"display_name\", \"tax_id\", \"email\"]",
+            "columns = [\"id\", \"tax_id\", \"email\"]",
+        );
+        assert!(ModuleManifest::parse_and_validate(&missing_col, &default_pkgs()).is_err());
+
+        // Filterable field not in columns -> rejected
+        let bad_filter = valid.replace(
+            "filterable_fields = [\"display_name\", \"tax_id\"]",
+            "filterable_fields = [\"secret_col\"]",
+        );
+        assert!(ModuleManifest::parse_and_validate(&bad_filter, &default_pkgs()).is_err());
+
+        // Undeclared sqlite db -> rejected
+        let bad_db = valid.replace("db = \"principal\"", "db = \"otra\"");
+        assert!(ModuleManifest::parse_and_validate(&bad_db, &default_pkgs()).is_err());
+
+        // Invalid schema format -> rejected
+        let bad_schema = valid.replace("palta.contact/v1", "contact_sin_version");
+        assert!(ModuleManifest::parse_and_validate(&bad_schema, &default_pkgs()).is_err());
+
+        // Invalid SQL view identifier -> rejected
+        let bad_view = valid.replace("v_exchange_clientes", "v_clients; DROP TABLE x");
+        assert!(ModuleManifest::parse_and_validate(&bad_view, &default_pkgs()).is_err());
     }
 }

@@ -17,6 +17,11 @@ pub const E_FILE_HANDLE_EXPIRED: &str = "E_FILE_HANDLE_EXPIRED";
 pub const E_FILE_TYPE_NOT_ALLOWED: &str = "E_FILE_TYPE_NOT_ALLOWED";
 pub const E_CONSTRAINT_VIOLATION: &str = "E_CONSTRAINT_VIOLATION";
 pub const E_BACKEND_ERROR: &str = "E_BACKEND_ERROR";
+pub const E_LINK_NOT_FOUND: &str = "E_LINK_NOT_FOUND";
+pub const E_LINK_PAUSED: &str = "E_LINK_PAUSED";
+pub const E_FEED_SCHEMA_MISMATCH: &str = "E_FEED_SCHEMA_MISMATCH";
+pub const E_FEED_VIEW_MISSING: &str = "E_FEED_VIEW_MISSING";
+pub const E_EXCHANGE_REENTRANT: &str = "E_EXCHANGE_REENTRANT";
 
 /// Structured error returned by native modules to the CapabilityBroker.
 /// Messages MUST NOT leak absolute OS filesystem paths, auth headers, or internal traces.

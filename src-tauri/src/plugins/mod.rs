@@ -1,3 +1,4 @@
+pub mod exchange;
 pub mod files;
 pub mod host;
 pub mod net;

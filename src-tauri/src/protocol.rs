@@ -176,6 +176,7 @@ mod tests {
                 profiles: default_profiles_map(),
                 installed_at: "2026-12-23T00:00:00Z".into(),
                 granted_scopes: GrantedScopes::default(),
+                exchange_feeds: Default::default(),
             },
         );
         store.save(&paths.permissions_path()).unwrap();

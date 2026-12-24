@@ -684,6 +684,7 @@ mod tests {
                     sqlite,
                     ..Default::default()
                 },
+                exchange_feeds: Default::default(),
             },
         );
         store.save(&paths.permissions_path()).unwrap();

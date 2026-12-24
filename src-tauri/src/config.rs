@@ -49,6 +49,14 @@ impl AppPaths {
         self.config_dir().join("permissions.json")
     }
 
+    pub fn exchange_links_path(&self) -> PathBuf {
+        self.config_dir().join("exchange_links.json")
+    }
+
+    pub fn exchange_audit_path(&self) -> PathBuf {
+        self.logs_dir().join("exchange_audit.jsonl")
+    }
+
     pub fn crash_sentinel_path(&self) -> PathBuf {
         self.config_dir().join("running.lock")
     }
@@ -521,6 +529,41 @@ pub struct SidecarScope {
     pub trust_level: SidecarTrustLevel,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExchangeFeedMode {
+    #[default]
+    SqliteView,
+    Python,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExchangeFeedSpec {
+    pub schema: String,
+    #[serde(default)]
+    pub mode: ExchangeFeedMode,
+    #[serde(default)]
+    pub db: Option<String>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub filterable_fields: Vec<String>,
+    #[serde(default)]
+    pub searchable_fields: Vec<String>,
+    pub max_rows: u32,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExchangeScope {
+    #[serde(default)]
+    pub consumes: Vec<String>,
+    pub max_links: u32,
+}
+
 /// Effective permissions granted to `(module_id, profile_id)`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GrantedScopes {
@@ -536,6 +579,8 @@ pub struct GrantedScopes {
     pub folders: Option<FoldersScope>,
     #[serde(default)]
     pub sidecar: Option<SidecarScope>,
+    #[serde(default)]
+    pub exchange: Option<ExchangeScope>,
 }
 
 impl GrantedScopes {
@@ -625,6 +670,15 @@ impl GrantedScopes {
                 "Ejecutar procesos nativos sidecar ({trust}) verificados por SHA-256: {}.",
                 sc.allowed_sidecars.join(", ")
             ));
+        }
+        if let Some(ex) = &self.exchange {
+            if !ex.consumes.is_empty() {
+                out.push(format!(
+                    "Consultar en solo lectura fuentes compatibles con {} que vos conectes manualmente (hasta {} vínculo(s)).",
+                    ex.consumes.join(", "),
+                    ex.max_links
+                ));
+            }
         }
         out
     }
@@ -736,6 +790,18 @@ impl GrantedScopes {
                 }
             }
         }
+        if let Some(ex) = &self.exchange {
+            match &previous.exchange {
+                None if !ex.consumes.is_empty() => return true,
+                Some(prev)
+                    if ex.max_links > prev.max_links
+                        || ex.consumes.iter().any(|s| !prev.consumes.contains(s)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
         false
     }
 }
@@ -820,6 +886,8 @@ pub struct InstalledModuleRecord {
     pub profiles: BTreeMap<String, ProfileRecord>,
     pub installed_at: String,
     pub granted_scopes: GrantedScopes,
+    #[serde(default)]
+    pub exchange_feeds: BTreeMap<String, ExchangeFeedSpec>,
 }
 
 impl InstalledModuleRecord {

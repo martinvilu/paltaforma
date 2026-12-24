@@ -350,6 +350,7 @@ pub fn confirm_install_local_zip(
         profiles = default_profiles_map();
     }
 
+    let exchange_feeds = manifest.validated_exchange_feeds();
     let record = InstalledModuleRecord {
         module_id: manifest.module.id.clone(),
         name: manifest.module.name,
@@ -366,6 +367,7 @@ pub fn confirm_install_local_zip(
         profiles,
         installed_at: chrono::Utc::now().to_rfc3339(),
         granted_scopes: scopes,
+        exchange_feeds,
     };
 
     store
@@ -480,6 +482,7 @@ pub fn install_or_reload_local_dir(
         .map(|d| crate::manifest::extract_package_name(d))
         .collect();
 
+    let exchange_feeds = manifest.validated_exchange_feeds();
     let record = InstalledModuleRecord {
         module_id: manifest.module.id.clone(),
         name: manifest.module.name,
@@ -496,6 +499,7 @@ pub fn install_or_reload_local_dir(
         profiles,
         installed_at: chrono::Utc::now().to_rfc3339(),
         granted_scopes: scopes,
+        exchange_feeds,
     };
 
     store

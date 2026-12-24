@@ -1,9 +1,10 @@
 use crate::config::{AppPaths, PermissionsStore, SqliteMode, DEFAULT_PROFILE_ID};
 use crate::error::{CapabilityRequest, CapabilityResponse, HostError, HostResult};
+use crate::plugins::exchange::ExchangeLimiter;
 use crate::plugins::files::FileHandleStore;
 use crate::plugins::host::UiEventSink;
 use crate::plugins::net::NetLimiter;
-use crate::plugins::{files, host, net, sidecar, sqlite, typst_pdf, DialogProvider};
+use crate::plugins::{exchange, files, host, net, sidecar, sqlite, typst_pdf, DialogProvider};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
@@ -27,6 +28,7 @@ pub enum NativeCapability {
     Files,
     Host,
     Sidecar,
+    Exchange,
 }
 
 impl NativeCapability {
@@ -38,6 +40,7 @@ impl NativeCapability {
             "native.files" => Ok(Self::Files),
             "native.host" => Ok(Self::Host),
             "native.sidecar" => Ok(Self::Sidecar),
+            "native.exchange" => Ok(Self::Exchange),
             _ => Err(HostError::not_found(format!(
                 "Capacidad desconocida: '{s}'."
             ))),
@@ -98,6 +101,7 @@ pub struct CapabilityBroker {
     in_flight: Mutex<HashMap<String, InFlightRequest>>, // request_id -> cancel token
     pub file_handles: Arc<FileHandleStore>,
     pub net_limiter: Arc<NetLimiter>,
+    pub exchange_limiter: Arc<ExchangeLimiter>,
     pub dialogs: Arc<dyn DialogProvider>,
     pub ui_sink: Arc<dyn UiEventSink>,
     offline_mode: AtomicBool,
@@ -132,6 +136,7 @@ impl CapabilityBroker {
             in_flight: Mutex::new(HashMap::new()),
             file_handles: Arc::new(FileHandleStore::new()),
             net_limiter: Arc::new(NetLimiter::new()),
+            exchange_limiter: Arc::new(ExchangeLimiter::new()),
             dialogs,
             ui_sink,
             offline_mode: AtomicBool::new(false),
@@ -681,6 +686,19 @@ impl CapabilityBroker {
                 )
                 .await
             }
+            NativeCapability::Exchange => {
+                exchange::dispatch(
+                    self.paths.clone(),
+                    inst.module_id,
+                    inst.profile_id,
+                    scopes.exchange,
+                    self.exchange_limiter.clone(),
+                    &req.method,
+                    req.params,
+                    cancel,
+                )
+                .await
+            }
         };
 
         self.in_flight.lock().unwrap().remove(&req.request_id);
@@ -756,6 +774,7 @@ mod tests {
                     }),
                     ..Default::default()
                 },
+                exchange_feeds: Default::default(),
             },
         );
         store.save(&paths.permissions_path()).unwrap();
@@ -900,5 +919,146 @@ mod tests {
         assert!(broker
             .resolve_prefix(&launch_default.ephemeral_prefix)
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn dispatches_native_exchange_through_capability_broker() {
+        use crate::config::{ExchangeFeedMode, ExchangeFeedSpec, ExchangeScope};
+        use crate::plugins::exchange::ExchangeLinksStore;
+
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+
+        let mut src_sqlite = BTreeMap::new();
+        src_sqlite.insert(
+            "principal".into(),
+            SqliteScope {
+                mode: SqliteMode::ReadWrite,
+                max_size_mb: 10,
+            },
+        );
+        let mut src_feeds = BTreeMap::new();
+        src_feeds.insert(
+            "gastos".into(),
+            ExchangeFeedSpec {
+                schema: "palta.transaction/v1".into(),
+                mode: ExchangeFeedMode::SqliteView,
+                db: Some("principal".into()),
+                view: Some("v_gastos".into()),
+                columns: vec![
+                    "id".into(),
+                    "date".into(),
+                    "concept".into(),
+                    "amount".into(),
+                    "currency".into(),
+                ],
+                filterable_fields: vec!["currency".into()],
+                searchable_fields: vec!["concept".into()],
+                max_rows: 100,
+                description: None,
+            },
+        );
+
+        let mut store = PermissionsStore::default();
+        store.modules.insert(
+            "org.test.gastos".into(),
+            InstalledModuleRecord {
+                module_id: "org.test.gastos".into(),
+                name: "Gastos".into(),
+                summary: "Gastos".into(),
+                category: None,
+                keywords: vec![],
+                version: "1.0.0".into(),
+                entry: "main.py".into(),
+                ui_mode: "declarative".into(),
+                iframe_entry: None,
+                icon: None,
+                dependencies: vec![],
+                supports_profiles: true,
+                profiles: default_profiles_map(),
+                installed_at: "2026-12-23T00:00:00Z".into(),
+                granted_scopes: GrantedScopes {
+                    sqlite: src_sqlite,
+                    ..Default::default()
+                },
+                exchange_feeds: src_feeds,
+            },
+        );
+        store.modules.insert(
+            "org.test.tablero".into(),
+            InstalledModuleRecord {
+                module_id: "org.test.tablero".into(),
+                name: "Tablero".into(),
+                summary: "Tablero".into(),
+                category: None,
+                keywords: vec![],
+                version: "1.0.0".into(),
+                entry: "main.py".into(),
+                ui_mode: "declarative".into(),
+                iframe_entry: None,
+                icon: None,
+                dependencies: vec![],
+                supports_profiles: true,
+                profiles: default_profiles_map(),
+                installed_at: "2026-12-23T00:00:00Z".into(),
+                granted_scopes: GrantedScopes {
+                    exchange: Some(ExchangeScope {
+                        consumes: vec!["palta.transaction/v1".into()],
+                        max_links: 3,
+                    }),
+                    ..Default::default()
+                },
+                exchange_feeds: BTreeMap::new(),
+            },
+        );
+        store.save(&paths.permissions_path()).unwrap();
+
+        let db_path = paths
+            .profile_db_dir("org.test.gastos", DEFAULT_PROFILE_ID)
+            .join("principal.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE movimientos (id INT, date TEXT, concept TEXT, amount REAL, currency TEXT);
+             INSERT INTO movimientos VALUES (1, '2026-12-23', 'Internet', 42000.0, 'ARS');
+             CREATE VIEW v_gastos AS SELECT id, date, concept, amount, currency FROM movimientos;",
+        )
+        .unwrap();
+
+        let link = ExchangeLinksStore::create_link(
+            &paths,
+            "org.test.gastos",
+            DEFAULT_PROFILE_ID,
+            "gastos",
+            "org.test.tablero",
+            DEFAULT_PROFILE_ID,
+            false,
+        )
+        .unwrap();
+
+        let broker =
+            CapabilityBroker::new(paths.clone(), Arc::new(NoopDialogs), Arc::new(NoopUiSink));
+        // Only consumer is launched (provider worker is NEVER launched!)
+        let launch = broker
+            .launch_instance("org.test.tablero", None, false)
+            .unwrap();
+
+        let resp = broker
+            .handle_call(CapabilityRequest {
+                request_id: "req_ex_1".into(),
+                instance_token: launch.instance_token.clone(),
+                capability: "native.exchange".into(),
+                method: "query_feed".into(),
+                params: json!({
+                    "link_id": link.link_id,
+                    "filters": [{ "field": "currency", "op": "eq", "value": "ARS" }]
+                }),
+            })
+            .await;
+        assert!(resp.ok, "unexpected error: {:?}", resp.error);
+        let data = resp.data.unwrap();
+        assert_eq!(data["total_returned"], 1);
+        assert_eq!(data["rows"][0][2], "Internet");
     }
 }
