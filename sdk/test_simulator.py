@@ -651,6 +651,75 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             )
             self.assertIn("Accesibilidad (#300)", r_a11y.stdout)
 
+    def test_fase7_cli_doctor_migrations_user_guide_multifile_bench(self):
+        """Fase 7 (#346-#350): doctor, SQLite migration check, docs --user-guide, --multi-file & bench."""
+        import json
+        import subprocess
+        import tempfile
+
+        cli = REPO_ROOT / "scripts" / "paltaforma-cli.py"
+
+        # #346: `paltaforma doctor --json`
+        r_doc = subprocess.run(
+            [sys.executable, str(cli), "doctor", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_doc.returncode, 0, r_doc.stderr)
+        doc_json = json.loads(r_doc.stdout)
+        self.assertTrue(doc_json["core_ok"])
+        self.assertTrue(any("Python" in c["name"] for c in doc_json["checks"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # #349: `paltaforma new --multi-file` creates src/*.py and passes check & pack
+            mod_dir = Path(tmp) / "app-multi"
+            r_new = subprocess.run(
+                [sys.executable, str(cli), "new", "App Multi", "--multi-file", "--dir", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_new.returncode, 0, r_new.stderr)
+            self.assertTrue((mod_dir / "src" / "helpers.py").is_file())
+
+            # #347: `paltaforma check` runs in-memory SQLite migration + PRAGMA foreign_key_check
+            r_chk = subprocess.run(
+                [sys.executable, str(cli), "check", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
+
+            # #348: `paltaforma docs --user-guide` generates Rioplatense user guide
+            guide_path = Path(tmp) / "GUIA.md"
+            r_guide = subprocess.run(
+                [sys.executable, str(cli), "docs", str(mod_dir), "--user-guide", "--out", str(guide_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_guide.returncode, 0, r_guide.stderr)
+            guide_txt = guide_path.read_text(encoding="utf-8")
+            self.assertIn("# Guía de uso: App Multi", guide_txt)
+            self.assertIn(".appbackup", guide_txt)
+            self.assertIn("Captura sugerida", guide_txt)
+
+            # #350: `paltaforma bench --iterations 2 --json` measures init/schema/actions
+            r_bench = subprocess.run(
+                [sys.executable, str(cli), "bench", str(mod_dir), "--iterations", "2", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_bench.returncode, 0, r_bench.stderr)
+            bench_json = json.loads(r_bench.stdout)
+            self.assertEqual(bench_json["iterations"], 2)
+            self.assertIn("init", bench_json)
+            self.assertIn("get_ui_schema", bench_json)
+            self.assertIn("listar_notas", bench_json["actions"])
+
 
 if __name__ == "__main__":
     unittest.main()

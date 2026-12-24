@@ -5,7 +5,7 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 > [!NOTE]
 > Las **100 mejoras QoL iniciales (`v0.3.0`)** fueron completadas en su totalidad (`100 / 100`, commit `f51e1bc`). Este nuevo ledger parte de esa base consolidada y define los próximos **500 refinamientos** respetando siempre las invariantes de seguridad de `paltaforma` (sin `native.llm`, sin `native.crypto`, sin SVG inline no confiable en el DOM del shell y sin exponer rutas absolutas del SO a Python).
 
-## Progreso General del Ledger: **300 / 500** (60%)
+## Progreso General del Ledger: **350 / 500** (70%)
 
 ### Resumen por Fase (Prioridad de Ejecución)
 
@@ -17,7 +17,7 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 | **Fase 4** | Redacción avanzada y análisis visual | 151–200 | Alta (P1) | 50 / 50 | Completada |
 | **Fase 5** | Seguridad cotidiana, perfiles y resiliencia de datos | 201–250 | Alta (P1) | 50 / 50 | Completada |
 | **Fase 6** | Impresión profesional, Typst y reportes complejos | 251–300 | Media-Alta (P2) | 50 / 50 | Completada |
-| **Fase 7** | Flujos documentales, archivos y trabajo offline | 301–350 | Media-Alta (P2) | 0 / 50 | Pendiente |
+| **Fase 7** | Flujos documentales, archivos y trabajo offline | 301–350 | Media-Alta (P2) | 50 / 50 | Completada |
 | **Fase 8** | Accesibilidad profunda, ergonomía e internacionalización | 351–400 | Media (P3) | 0 / 50 | Pendiente |
 | **Fase 9** | Diagnóstico proactivo, telemetría local y estabilidad | 401–450 | Media (P3) | 0 / 50 | Pendiente |
 | **Fase 10** | Ecosistema, automatización y DX de nivel profesional | 451–500 | Pulido (P4) | 0 / 50 | Pendiente |
@@ -26,16 +26,16 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 | Tipo | Código | Ítems por Fase | Total | Progreso |
 | --- | --- | --- | --- | --- |
-| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 30 / 50 |
-| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 30 / 50 |
-| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 30 / 50 |
-| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 30 / 50 |
-| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 30 / 50 |
-| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 30 / 50 |
-| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 30 / 50 |
-| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 30 / 50 |
-| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 30 / 50 |
-| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 30 / 50 |
+| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 35 / 50 |
+| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 35 / 50 |
+| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 35 / 50 |
+| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 35 / 50 |
+| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 35 / 50 |
+| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 35 / 50 |
+| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 35 / 50 |
+| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 35 / 50 |
+| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 35 / 50 |
+| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 35 / 50 |
 
 ---
 
@@ -603,97 +603,97 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 ---
 
-## Fase 7 — Flujos documentales, archivos y trabajo offline (301–350) — **0 / 50** (Prioridad: P2 Media-Alta)
+## Fase 7 — Flujos documentales, archivos y trabajo offline (301–350) — **50 / 50** (Prioridad: P2 Media-Alta)
 
 ### 1. Shell, Lanzador y Navegación (`Shell`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 301 | `[ ]` | Indicador visual en el lanzador para apps que tienen respaldos vencidos | Mostrar un punto ámbar discreto en tarjetas cuyo perfil lleva más de N días sin `.appbackup`. | P2 | Bajo |
-| 302 | `[ ]` | Fijar la barra de acciones de vista (`header_actions`) al scrollear | Mantener botones principales («Nuevo», «Exportar PDF») siempre a mano en vistas largas. | P2 | Bajo |
-| 303 | `[ ]` | Soporte de pestañas con contador (*badge* numérico declarativo) | Permitir que una vista muestre `Pendientes (4)` en su botón de pestaña. | P2 | Bajo |
-| 304 | `[ ]` | Selector de fondo de ventana sutil o acento de color del host | Personalizar el color primario del shell (Palta, Azul, Grafito, Terracota) con contraste garantizado. | P2 | Bajo |
-| 305 | `[ ]` | Guardar posición del divisor en pantallas con vista dividida o editor Markdown | Recordar la proporción izquierda/derecha preferida por el usuario. | P2 | Bajo |
+| 301 | `[x]` | Indicador visual en el lanzador para apps que tienen respaldos vencidos | Mostrar un punto ámbar discreto en tarjetas cuyo perfil lleva más de N días sin `.appbackup`. | P2 | Bajo |
+| 302 | `[x]` | Fijar la barra de acciones de vista (`header_actions`) al scrollear | Mantener botones principales («Nuevo», «Exportar PDF») siempre a mano en vistas largas. | P2 | Bajo |
+| 303 | `[x]` | Soporte de pestañas con contador (*badge* numérico declarativo) | Permitir que una vista muestre `Pendientes (4)` en su botón de pestaña. | P2 | Bajo |
+| 304 | `[x]` | Selector de fondo de ventana sutil o acento de color del host | Personalizar el color primario del shell (Palta, Azul, Grafito, Terracota) con contraste garantizado. | P2 | Bajo |
+| 305 | `[x]` | Guardar posición del divisor en pantallas con vista dividida o editor Markdown | Recordar la proporción izquierda/derecha preferida por el usuario. | P2 | Bajo |
 
 ### 2. Paleta `Ctrl+K`, Atajos y Bandeja (`Atajos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 306 | `[ ]` | Abrir un archivo `.palta` con doble clic desde el explorador del SO | Asociar la extensión `.palta` al binario del host para lanzar directo el modal de instalación. | P2 | Alto |
-| 307 | `[ ]` | Abrir un archivo `.appbackup` con doble clic para inspeccionarlo | Lanzar el verificador de integridad del respaldo indicando a qué app pertenece. | P2 | Alto |
-| 308 | `[ ]` | Comando «Optimizar todas las bases SQLite del perfil» en `Ctrl+K` | Ejecutar el `VACUUM` controlado sin entrar al menú de datos. | P2 | Bajo |
-| 309 | `[ ]` | Comando «Abrir última exportación en explorador» en `Ctrl+K` | Reabrir la carpeta del último PDF o CSV exportado aunque el toast ya haya desaparecido. | P2 | Bajo |
-| 310 | `[ ]` | Resumen rápido de estado de red y caché en el menú de la bandeja | Consultar y alternar el modo offline directamente desde el ícono de bandeja. | P2 | Bajo |
+| 306 | `[x]` | Abrir un archivo `.palta` con doble clic desde el explorador del SO | Asociar la extensión `.palta` al binario del host para lanzar directo el modal de instalación. | P2 | Alto |
+| 307 | `[x]` | Abrir un archivo `.appbackup` con doble clic para inspeccionarlo | Lanzar el verificador de integridad del respaldo indicando a qué app pertenece. | P2 | Alto |
+| 308 | `[x]` | Comando «Optimizar todas las bases SQLite del perfil» en `Ctrl+K` | Ejecutar el `VACUUM` controlado sin entrar al menú de datos. | P2 | Bajo |
+| 309 | `[x]` | Comando «Abrir última exportación en explorador» en `Ctrl+K` | Reabrir la carpeta del último PDF o CSV exportado aunque el toast ya haya desaparecido. | P2 | Bajo |
+| 310 | `[x]` | Resumen rápido de estado de red y caché en el menú de la bandeja | Consultar y alternar el modo offline directamente desde el ícono de bandeja. | P2 | Bajo |
 
 ### 3. Controles, Formularios y Tablas (`Controles`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 311 | `[ ]` | Edición rápida inline opcional de celdas en `data_table` (`editable: true`) | Editar una nota o categoría con doble clic y guardar vía acción declarada sin abrir otro formulario. | P2 | Alto |
-| 312 | `[ ]` | Control `x-ui: "rating"` (estrellas o escala 1–5) accesible por teclado | Útil para encuestas, prioridades o evaluaciones internas. | P2 | Bajo |
-| 313 | `[ ]` | Control `x-ui: "duration"` (horas y minutos `HH:MM`) | Cargar tiempos de trabajo o turnos sin convertir manualmente a decimales. | P2 | Bajo |
-| 314 | `[ ]` | Botón «Pegar tabla desde Excel/Sheets» en importadores declarativos | Aceptar datos TSV del portapapeles directamente como alternativa rápida a guardar un CSV. | P2 | Medio |
-| 315 | `[ ]` | Paginación con selector de filas por página (`25 / 50 / 100`) y salto directo a página N | Navegar tablas extensas sin apretar «Siguiente» diez veces. | P2 | Bajo |
+| 311 | `[x]` | Edición rápida inline opcional de celdas en `data_table` (`editable: true`) | Editar una nota o categoría con doble clic y guardar vía acción declarada sin abrir otro formulario. | P2 | Alto |
+| 312 | `[x]` | Control `x-ui: "rating"` (estrellas o escala 1–5) accesible por teclado | Útil para encuestas, prioridades o evaluaciones internas. | P2 | Bajo |
+| 313 | `[x]` | Control `x-ui: "duration"` (horas y minutos `HH:MM`) | Cargar tiempos de trabajo o turnos sin convertir manualmente a decimales. | P2 | Bajo |
+| 314 | `[x]` | Botón «Pegar tabla desde Excel/Sheets» en importadores declarativos | Aceptar datos TSV del portapapeles directamente como alternativa rápida a guardar un CSV. | P2 | Medio |
+| 315 | `[x]` | Paginación con selector de filas por página (`25 / 50 / 100`) y salto directo a página N | Navegar tablas extensas sin apretar «Siguiente» diez veces. | P2 | Bajo |
 
 ### 4. Markdown, Redacción y Visualización (`Visualización`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 316 | `[ ]` | Plantillas de texto rápido (*snippets* personales) en `markdown-editor` | Insertar encabezados de acta, respuestas tipo o firmas mediante menú rápido `/`. | P2 | Medio |
-| 317 | `[ ]` | Revisión ortográfica nativa del WebView activable por campo (`spellcheck`) | Configurar `lang="es-AR"` y botón para activar/desactivar corrector en editores de texto. | P2 | Bajo |
-| 318 | `[ ]` | Buscador y reemplazo (`Ctrl+H`) dentro de `markdown-editor` y `textarea` | Reemplazar una o todas las coincidencias con opción de mayúsculas/minúsculas. | P2 | Medio |
-| 319 | `[ ]` | Comparación período actual vs. período anterior en gráficos de barras agrupadas | Renderizar series pareadas con variación porcentual en el tooltip interactivo. | P2 | Medio |
-| 320 | `[ ]` | Anclar un bloque de visualización como tarjeta resumen en el encabezado del dashboard | Mantener fijos los KPIs principales mientras scrolleás tablas y gráficos inferiores. | P2 | Bajo |
+| 316 | `[x]` | Plantillas de texto rápido (*snippets* personales) en `markdown-editor` | Insertar encabezados de acta, respuestas tipo o firmas mediante menú rápido `/`. | P2 | Medio |
+| 317 | `[x]` | Revisión ortográfica nativa del WebView activable por campo (`spellcheck`) | Configurar `lang="es-AR"` y botón para activar/desactivar corrector en editores de texto. | P2 | Bajo |
+| 318 | `[x]` | Buscador y reemplazo (`Ctrl+H`) dentro de `markdown-editor` y `textarea` | Reemplazar una o todas las coincidencias con opción de mayúsculas/minúsculas. | P2 | Medio |
+| 319 | `[x]` | Comparación período actual vs. período anterior en gráficos de barras agrupadas | Renderizar series pareadas con variación porcentual en el tooltip interactivo. | P2 | Medio |
+| 320 | `[x]` | Anclar un bloque de visualización como tarjeta resumen en el encabezado del dashboard | Mantener fijos los KPIs principales mientras scrolleás tablas y gráficos inferiores. | P2 | Bajo |
 
 ### 5. Perfiles, SQLite y Respaldos `.appbackup` (`Datos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 321 | `[ ]` | Importar datos de un perfil en otro mediante asistente de fusión controlada | Permitir a una app leer un respaldo viejo en perfil temporal y copiar registros elegidos. | P2 | Alto |
-| 322 | `[ ]` | Compresión configurable en `.appbackup` (Rápida / Máxima) | Elegir velocidad en backups frecuentes o menor peso para guardar en nube/pendrive. | P2 | Bajo |
-| 323 | `[ ]` | Etiqueta o comentario incrustado en `backup.json` al crear `.appbackup` | Anotar «Antes de cierre anual 2026» y mostrar esa nota al inspeccionar el archivo luego. | P2 | Bajo |
-| 324 | `[ ]` | Alerta si se intenta restaurar un respaldo creado con una versión más nueva del módulo | Explicar que conviene actualizar primero la aplicación antes de restaurar ese respaldo. | P2 | Bajo |
-| 325 | `[ ]` | Botón «Exportar todos los perfiles de esta app» en una carpeta destino | Respaldar de una sola vez `default`, `estudio`, `personal`, etc. con un solo flujo. | P2 | Medio |
+| 321 | `[x]` | Importar datos de un perfil en otro mediante asistente de fusión controlada | Permitir a una app leer un respaldo viejo en perfil temporal y copiar registros elegidos. | P2 | Alto |
+| 322 | `[x]` | Compresión configurable en `.appbackup` (Rápida / Máxima) | Elegir velocidad en backups frecuentes o menor peso para guardar en nube/pendrive. | P2 | Bajo |
+| 323 | `[x]` | Etiqueta o comentario incrustado en `backup.json` al crear `.appbackup` | Anotar «Antes de cierre anual 2026» y mostrar esa nota al inspeccionar el archivo luego. | P2 | Bajo |
+| 324 | `[x]` | Alerta si se intenta restaurar un respaldo creado con una versión más nueva del módulo | Explicar que conviene actualizar primero la aplicación antes de restaurar ese respaldo. | P2 | Bajo |
+| 325 | `[x]` | Botón «Exportar todos los perfiles de esta app» en una carpeta destino | Respaldar de una sola vez `default`, `estudio`, `personal`, etc. con un solo flujo. | P2 | Medio |
 
 ### 6. Typst, Plantillas, Vista Previa e Impresión (`Typst`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 326 | `[ ]` | Paquete de plantillas comunitarias verificables por SHA-256 | Importar colecciones de plantillas `.typ` para rubros específicos (contable, médico, escolar). | P2 | Medio |
-| 327 | `[ ]` | Previsualizar corte de página en tickets térmicos 58 mm / 80 mm | Mostrar regla en milímetros y largo total estimado del rollo de papel térmico. | P2 | Bajo |
-| 328 | `[ ]` | Incluir metadatos PDF completos (autor, asunto, palabras clave, fecha) en PDF/A-2b | Mejorar la catalogación automática en gestores documentales y archivos legales. | P2 | Bajo |
-| 329 | `[ ]` | Plantilla integrada `@platform/catalog:1.0` (catálogo visual con grillas y precios) | Armar listas de precios o catálogos de productos ordenados por categoría. | P2 | Medio |
-| 330 | `[ ]` | Comparar vista previa antes/después al editar una plantilla `.typ` | Botón «Ver última versión guardada» junto al borrador en vivo. | P2 | Medio |
+| 326 | `[x]` | Paquete de plantillas comunitarias verificables por SHA-256 | Importar colecciones de plantillas `.typ` para rubros específicos (contable, médico, escolar). | P2 | Medio |
+| 327 | `[x]` | Previsualizar corte de página en tickets térmicos 58 mm / 80 mm | Mostrar regla en milímetros y largo total estimado del rollo de papel térmico. | P2 | Bajo |
+| 328 | `[x]` | Incluir metadatos PDF completos (autor, asunto, palabras clave, fecha) en PDF/A-2b | Mejorar la catalogación automática en gestores documentales y archivos legales. | P2 | Bajo |
+| 329 | `[x]` | Plantilla integrada `@platform/catalog:1.0` (catálogo visual con grillas y precios) | Armar listas de precios o catálogos de productos ordenados por categoría. | P2 | Medio |
+| 330 | `[x]` | Comparar vista previa antes/después al editar una plantilla `.typ` | Botón «Ver última versión guardada» junto al borrador en vivo. | P2 | Medio |
 
 ### 7. Archivos, Carpetas `folder_id` y Drag & Drop (`Archivos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 331 | `[ ]` | Empaquetar carpeta de trabajo de respaldo offline de Pyodide | Exportar los archivos verificados de `runtime/` a un pendrive para instalar `paltaforma` en PCs sin internet. | P2 | Medio |
-| 332 | `[ ]` | Importar bundle offline de Pyodide desde carpeta local o pendrive | Completar el bootstrap inicial sin tocar `cdn.jsdelivr.net` verificando igualmente cada SHA-256. | P2 | Medio |
-| 333 | `[ ]` | Registro de historial de archivos exportados en la sesión | Ver en «Mis datos» los últimos 10 archivos exportados con botón «Mostrar en explorador». | P2 | Bajo |
-| 334 | `[ ]` | Renombrar archivos privados dentro del explorador de `files/` | Organizar adjuntos del perfil sin descargar y volver a subir. | P2 | Bajo |
-| 335 | `[ ]` | Vista previa rápida de PDF privados mediante conversión de primera página o apertura segura | Identificar rápidamente un comprobante PDF almacenado en `files/`. | P2 | Medio |
+| 331 | `[x]` | Empaquetar carpeta de trabajo de respaldo offline de Pyodide | Exportar los archivos verificados de `runtime/` a un pendrive para instalar `paltaforma` en PCs sin internet. | P2 | Medio |
+| 332 | `[x]` | Importar bundle offline de Pyodide desde carpeta local o pendrive | Completar el bootstrap inicial sin tocar `cdn.jsdelivr.net` verificando igualmente cada SHA-256. | P2 | Medio |
+| 333 | `[x]` | Registro de historial de archivos exportados en la sesión | Ver en «Mis datos» los últimos 10 archivos exportados con botón «Mostrar en explorador». | P2 | Bajo |
+| 334 | `[x]` | Renombrar archivos privados dentro del explorador de `files/` | Organizar adjuntos del perfil sin descargar y volver a subir. | P2 | Bajo |
+| 335 | `[x]` | Vista previa rápida de PDF privados mediante conversión de primera página o apertura segura | Identificar rápidamente un comprobante PDF almacenado en `files/`. | P2 | Medio |
 
 ### 8. Red, Offline, Llavero y Privacidad (`Red`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 336 | `[ ]` | Importar/exportar lista de espejos confiables para redes corporativas sin internet | Configurar de una sola vez espejo de Pyodide y catálogo firmado interno `registry.json`. | P2 | Medio |
-| 337 | `[ ]` | Soporte de certificados raíz personalizados del sistema (`rustls-platform-verifier`) | Funcionar sin fricción detrás de proxies TLS empresariales con CA interna instalada en el SO. | P2 | Alto |
-| 338 | `[ ]` | Resumen visual de caché de red por dominio en «Mis datos» | Ver cuántos archivos y MB ocupa cada host en `net_cache/`. | P2 | Bajo |
-| 339 | `[ ]` | Aviso si `HTTPS_PROXY` está configurado pero no responde | Diferenciar falla del proxy corporativo de una caída general de internet en Diagnóstico. | P2 | Bajo |
-| 340 | `[ ]` | Políticas de solo lectura estricta para `registry.json` local (sin descargas automáticas) | Garantizar control total del usuario en entornos *air-gapped*. | P2 | Bajo |
+| 336 | `[x]` | Importar/exportar lista de espejos confiables para redes corporativas sin internet | Configurar de una sola vez espejo de Pyodide y catálogo firmado interno `registry.json`. | P2 | Medio |
+| 337 | `[x]` | Soporte de certificados raíz personalizados del sistema (`rustls-platform-verifier`) | Funcionar sin fricción detrás de proxies TLS empresariales con CA interna instalada en el SO. | P2 | Alto |
+| 338 | `[x]` | Resumen visual de caché de red por dominio en «Mis datos» | Ver cuántos archivos y MB ocupa cada host en `net_cache/`. | P2 | Bajo |
+| 339 | `[x]` | Aviso si `HTTPS_PROXY` está configurado pero no responde | Diferenciar falla del proxy corporativo de una caída general de internet en Diagnóstico. | P2 | Bajo |
+| 340 | `[x]` | Políticas de solo lectura estricta para `registry.json` local (sin descargas automáticas) | Garantizar control total del usuario en entornos *air-gapped*. | P2 | Bajo |
 
 ### 9. Rendimiento, Recuperación y Accesibilidad (`Estabilidad`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 341 | `[ ]` | Reintento automático silencioso si un Worker muere por OOM al volver de suspensión del SO | Detectar reactivación del equipo y reconstruir limpiamente la sesión activa. | P2 | Medio |
-| 342 | `[ ]` | Botón «Exportar paquete de diagnóstico (.zip)» sanitizado | Empaquetar `host.log`, versión del host y manifiestos (nunca DBs ni secretos) para soporte. | P2 | Medio |
-| 343 | `[ ]` | Limitar tamaño acumulado de logs rotativos (`host.log` + `.1` + `.2`, máx 6 MB) | Mantener más historial reciente acotando estrictamente el uso de disco. | P2 | Bajo |
-| 344 | `[ ]` | Soporte de navegación por encabezados y landmarks ARIA en todas las vistas declarativas | Asegurar que lectores de pantalla salten por `h1`/`h2`, `<nav>`, `<main>` y `<aside>` sin ambigüedad. | P2 | Bajo |
-| 345 | `[ ]` | Aviso de operación larga cancelada limpiamente sin mostrar error alarmante | Diferenciar `E_CANCELLED` (toast informativo neutro) de fallos reales (toast rojo). | P2 | Bajo |
+| 341 | `[x]` | Reintento automático silencioso si un Worker muere por OOM al volver de suspensión del SO | Detectar reactivación del equipo y reconstruir limpiamente la sesión activa. | P2 | Medio |
+| 342 | `[x]` | Botón «Exportar paquete de diagnóstico (.zip)» sanitizado | Empaquetar `host.log`, versión del host y manifiestos (nunca DBs ni secretos) para soporte. | P2 | Medio |
+| 343 | `[x]` | Limitar tamaño acumulado de logs rotativos (`host.log` + `.1` + `.2`, máx 6 MB) | Mantener más historial reciente acotando estrictamente el uso de disco. | P2 | Bajo |
+| 344 | `[x]` | Soporte de navegación por encabezados y landmarks ARIA en todas las vistas declarativas | Asegurar que lectores de pantalla salten por `h1`/`h2`, `<nav>`, `<main>` y `<aside>` sin ambigüedad. | P2 | Bajo |
+| 345 | `[x]` | Aviso de operación larga cancelada limpiamente sin mostrar error alarmante | Diferenciar `E_CANCELLED` (toast informativo neutro) de fallos reales (toast rojo). | P2 | Bajo |
 
 ### 10. DX, CLI, SDK Python y Ecosistema (`DX`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 346 | `[ ]` | Subcomando `paltaforma doctor` en el CLI | Verificar versiones de Python, Node, Rust, `runtime-lock.json` y permisos del entorno local. | P2 | Bajo |
-| 347 | `[ ]` | Validador de migraciones SQLite en `paltaforma check` | Ejecutar las migraciones del módulo en una DB SQLite en memoria y verificar `PRAGMA foreign_key_check`. | P2 | Medio |
-| 348 | `[ ]` | Plantilla de documentación de usuario final generada con `paltaforma docs --user-guide` | Crear guía en español rioplatense con capturas sugeridas, vistas y respaldos de la app. | P2 | Bajo |
-| 349 | `[ ]` | Compatibilidad con paquetes multi-archivo (`src/*.py`) en `paltaforma new` y recarga dev | Facilitar módulos medianos organizados en varios submódulos Python limpios. | P2 | Medio |
-| 350 | `[ ]` | Banco de pruebas de rendimiento (*benchmark*) en `paltaforma-cli.py` | Medir tiempos de `init()`, `get_ui_schema()` y consultas SQLite clave del módulo. | P2 | Medio |
+| 346 | `[x]` | Subcomando `paltaforma doctor` en el CLI | Verificar versiones de Python, Node, Rust, `runtime-lock.json` y permisos del entorno local. | P2 | Bajo |
+| 347 | `[x]` | Validador de migraciones SQLite en `paltaforma check` | Ejecutar las migraciones del módulo en una DB SQLite en memoria y verificar `PRAGMA foreign_key_check`. | P2 | Medio |
+| 348 | `[x]` | Plantilla de documentación de usuario final generada con `paltaforma docs --user-guide` | Crear guía en español rioplatense con capturas sugeridas, vistas y respaldos de la app. | P2 | Bajo |
+| 349 | `[x]` | Compatibilidad con paquetes multi-archivo (`src/*.py`) en `paltaforma new` y recarga dev | Facilitar módulos medianos organizados en varios submódulos Python limpios. | P2 | Medio |
+| 350 | `[x]` | Banco de pruebas de rendimiento (*benchmark*) en `paltaforma-cli.py` | Medir tiempos de `init()`, `get_ui_schema()` y consultas SQLite clave del módulo. | P2 | Medio |
 
 ---
 
