@@ -58,16 +58,46 @@ export function createMessageHistory(maxEntries: number = MAX_HISTORY_ENTRIES) {
   return { add, list, count, clear };
 }
 
+export interface HistoryFilterOptions {
+  query?: string;
+  level?: MessageLevel | "all";
+  source?: string | "all";
+}
+
+/** Fase 8 #393: Filters message history by search text, severity level, and source app. */
+export function filterHistoryEntries(
+  entries: HistoryEntry[],
+  opts: HistoryFilterOptions
+): HistoryEntry[] {
+  const q = (opts.query ?? "").trim().toLowerCase();
+  const lvl = opts.level && opts.level !== "all" ? opts.level : null;
+  const src = opts.source && opts.source !== "all" ? opts.source : null;
+  return entries.filter((item) => {
+    if (lvl && item.level !== lvl) return false;
+    if (src && item.source !== src) return false;
+    if (q) {
+      const hay = `${item.message} ${item.source} ${item.level} ${item.timestamp}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
 export function renderHistoryList(
   doc: Document,
   container: HTMLElement,
-  entries: HistoryEntry[]
+  entries: HistoryEntry[],
+  filterOpts?: HistoryFilterOptions
 ): void {
+  const shown = filterOpts ? filterHistoryEntries(entries, filterOpts) : entries;
   container.replaceChildren();
-  if (entries.length === 0) {
+  if (shown.length === 0) {
     const empty = doc.createElement("p");
     empty.className = "muted";
-    empty.textContent = "Todavía no hay mensajes registrados en esta sesión.";
+    empty.textContent =
+      entries.length === 0
+        ? "Todavía no hay mensajes registrados en esta sesión."
+        : "Ningún mensaje coincide con los filtros aplicados.";
     container.appendChild(empty);
     return;
   }
@@ -75,7 +105,7 @@ export function renderHistoryList(
   const ul = doc.createElement("ul");
   ul.className = "history-list";
 
-  for (const item of entries) {
+  for (const item of shown) {
     const li = doc.createElement("li");
     li.className = `history-item history-${item.level}`;
 

@@ -13,6 +13,8 @@ export interface PaletteCommand {
   label: string;
   category: string;
   subtitle?: string;
+  /** Fase 8 #359: Full contextual description displayed in the palette footer when highlighted */
+  description?: string;
   shortcut?: string;
   keywords?: string[];
   /** Fase 6 #257: Optional short action token supporting `> token argumento` quick execution */
@@ -293,6 +295,40 @@ export function bindCommandPalette(
   // Fase 6 #258: Sub-menu drill-down state (ArrowRight expands an app's profiles; ArrowLeft returns)
   let activeSubScope: { title: string; commands: PaletteCommand[] } | null = null;
 
+  // Fase 8 #356: Accessible aria-live status announcing filtered result count to screen readers
+  let liveRegion = dialog.querySelector<HTMLElement>(".palette-aria-live");
+  if (!liveRegion) {
+    liveRegion = doc.createElement("div");
+    liveRegion.className = "sr-only palette-aria-live";
+    liveRegion.setAttribute("role", "status");
+    liveRegion.setAttribute("aria-live", "polite");
+    liveRegion.setAttribute("aria-atomic", "true");
+    dialog.appendChild(liveRegion);
+  }
+
+  // Fase 8 #359: Footer preview displaying full description of the currently highlighted command
+  let previewFooter = dialog.querySelector<HTMLElement>(".palette-preview-footer");
+  if (!previewFooter) {
+    previewFooter = doc.createElement("div");
+    previewFooter.className = "palette-preview-footer muted";
+    previewFooter.setAttribute("aria-live", "polite");
+    dialog.appendChild(previewFooter);
+  }
+
+  function updateFooterPreview() {
+    if (!previewFooter) return;
+    const active = filtered[selectedIdx];
+    if (!active) {
+      previewFooter.textContent = "Sin comando seleccionado.";
+      return;
+    }
+    const detail =
+      active.description ??
+      active.subtitle ??
+      `Categoría: ${active.category}${active.shortcut ? ` · Atajo: ${active.shortcut}` : ""}`;
+    previewFooter.textContent = `${active.label} — ${detail}`;
+  }
+
   function render() {
     const sourceCommands = activeSubScope ? activeSubScope.commands : getCommands();
     filtered = filterPaletteCommands(sourceCommands, input.value, activeSubScope ? undefined : tracker);
@@ -300,6 +336,13 @@ export function bindCommandPalette(
       selectedIdx = Math.max(0, filtered.length - 1);
     }
     listEl.replaceChildren();
+
+    if (liveRegion) {
+      liveRegion.textContent =
+        filtered.length === 0
+          ? "0 resultados encontrados."
+          : `${filtered.length} resultado${filtered.length === 1 ? "" : "s"} disponible${filtered.length === 1 ? "" : "s"}.`;
+    }
 
     if (activeSubScope) {
       const backHdr = doc.createElement("div");
@@ -319,6 +362,7 @@ export function bindCommandPalette(
       li.className = "palette-empty muted";
       li.textContent = "No encontramos resultados para tu búsqueda.";
       listEl.appendChild(li);
+      updateFooterPreview();
       return;
     }
 
@@ -408,6 +452,7 @@ export function bindCommandPalette(
       });
       listEl.appendChild(li);
     });
+    updateFooterPreview();
   }
 
   async function executeIndex(idx: number, secondary = false) {
