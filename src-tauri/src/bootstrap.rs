@@ -106,6 +106,97 @@ pub fn check_bootstrap_status(paths: &AppPaths, lock: &RuntimeLock) -> Bootstrap
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeArtifactCheck {
+    pub id: String,
+    pub relative_path: String,
+    pub status: String, // "ok" | "missing" | "corrupted"
+    pub expected_sha256: String,
+    pub actual_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeIntegrityReport {
+    pub pyodide_version: String,
+    pub all_ok: bool,
+    pub ok_count: usize,
+    pub missing_count: usize,
+    pub corrupted_count: usize,
+    pub artifacts: Vec<RuntimeArtifactCheck>,
+}
+
+/// Fase 5 #245: On-demand SHA-256 verification of all pinned Pyodide runtime artifacts.
+/// Optionally removes corrupted files so the user can repair only damaged files in 1 click.
+pub fn verify_runtime_integrity(
+    paths: &AppPaths,
+    lock: &RuntimeLock,
+    purge_corrupted: bool,
+) -> RuntimeIntegrityReport {
+    let mut artifacts = Vec::with_capacity(lock.artifacts.len());
+    let mut ok_count = 0usize;
+    let mut missing_count = 0usize;
+    let mut corrupted_count = 0usize;
+
+    for art in &lock.artifacts {
+        let dest = paths.runtime_dir().join(&art.relative_path);
+        if !dest.exists() {
+            missing_count += 1;
+            artifacts.push(RuntimeArtifactCheck {
+                id: art.id.clone(),
+                relative_path: art.relative_path.clone(),
+                status: "missing".to_string(),
+                expected_sha256: art.sha256.clone(),
+                actual_sha256: None,
+            });
+            continue;
+        }
+        match sha256_file_hex(&dest) {
+            Ok(actual) if actual.eq_ignore_ascii_case(&art.sha256) => {
+                ok_count += 1;
+                artifacts.push(RuntimeArtifactCheck {
+                    id: art.id.clone(),
+                    relative_path: art.relative_path.clone(),
+                    status: "ok".to_string(),
+                    expected_sha256: art.sha256.clone(),
+                    actual_sha256: Some(actual),
+                });
+            }
+            Ok(actual) => {
+                corrupted_count += 1;
+                if purge_corrupted {
+                    let _ = fs::remove_file(&dest);
+                }
+                artifacts.push(RuntimeArtifactCheck {
+                    id: art.id.clone(),
+                    relative_path: art.relative_path.clone(),
+                    status: "corrupted".to_string(),
+                    expected_sha256: art.sha256.clone(),
+                    actual_sha256: Some(actual),
+                });
+            }
+            Err(_) => {
+                corrupted_count += 1;
+                artifacts.push(RuntimeArtifactCheck {
+                    id: art.id.clone(),
+                    relative_path: art.relative_path.clone(),
+                    status: "corrupted".to_string(),
+                    expected_sha256: art.sha256.clone(),
+                    actual_sha256: None,
+                });
+            }
+        }
+    }
+
+    RuntimeIntegrityReport {
+        pyodide_version: lock.pyodide_version.clone(),
+        all_ok: missing_count == 0 && corrupted_count == 0,
+        ok_count,
+        missing_count,
+        corrupted_count,
+        artifacts,
+    }
+}
+
 /// Rewrites the default `cdn.jsdelivr.net/pyodide/...` URL when the user configures a custom mirror (QoL #88).
 pub fn resolve_artifact_url(default_url: &str, mirror_base_url: Option<&str>) -> String {
     let Some(mirror) = mirror_base_url.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -424,5 +515,16 @@ mod tests {
             ),
             "https://mirror.miempresa.ar/static/pyodide/v0.27.5/full/pyodide.js"
         );
+
+        // Fase 5 #245: On-demand runtime integrity verification detects tampered artifact & purges on request
+        let ok_rep = verify_runtime_integrity(&paths, &lock, false);
+        assert!(ok_rep.all_ok);
+        assert_eq!(ok_rep.ok_count, 2);
+
+        fs::write(paths.pyodide_dir().join("a2.js"), b"CORRUPT").unwrap();
+        let bad_rep = verify_runtime_integrity(&paths, &lock, true);
+        assert!(!bad_rep.all_ok);
+        assert_eq!(bad_rep.corrupted_count, 1);
+        assert!(!paths.pyodide_dir().join("a2.js").exists());
     }
 }

@@ -16,6 +16,7 @@ pub struct ParsedDeepLink {
     pub profile_id: String,
     pub tab: Option<String>,
     pub action: Option<String>,
+    pub safe_mode: bool,
     pub params: BTreeMap<String, String>,
     pub raw_uri: String,
     pub tainted: bool,
@@ -50,6 +51,7 @@ pub fn parse_paltaforma_uri(raw: &str) -> HostResult<ParsedDeepLink> {
     let mut profile_id = DEFAULT_PROFILE_ID.to_string();
     let mut tab: Option<String> = None;
     let mut action: Option<String> = None;
+    let mut safe_mode = false;
     let mut params = BTreeMap::new();
 
     for (k, v) in url.query_pairs() {
@@ -91,6 +93,12 @@ pub fn parse_paltaforma_uri(raw: &str) -> HostResult<ParsedDeepLink> {
                 }
                 action = Some(val.to_string());
             }
+            "safe" | "safe_mode" => {
+                safe_mode = matches!(
+                    val.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "si"
+                );
+            }
             other => {
                 if params.len() >= MAX_DEEPLINK_PARAMS {
                     return Err(HostError::invalid_params(
@@ -107,6 +115,7 @@ pub fn parse_paltaforma_uri(raw: &str) -> HostResult<ParsedDeepLink> {
         profile_id,
         tab,
         action,
+        safe_mode,
         params,
         raw_uri: trimmed.to_string(),
         tainted: true,
@@ -162,7 +171,7 @@ pub fn register_os_scheme_handler() -> HostResult<String> {
 }
 
 /// Creates a desktop shortcut that opens `(module_id, profile_id)` directly via `paltaforma://`,
-/// embedding the app's custom PNG icon when available (QoL #20).
+/// embedding the app's custom PNG icon when available (QoL #20) and optional read-only Safe Mode (Fase 5 #209).
 pub fn create_app_shortcut(
     target_dir: &Path,
     module_id: &str,
@@ -171,11 +180,40 @@ pub fn create_app_shortcut(
     profile_label: &str,
     icon_path: Option<&Path>,
 ) -> HostResult<PathBuf> {
+    create_app_shortcut_with_mode(
+        target_dir,
+        module_id,
+        module_name,
+        profile_id,
+        profile_label,
+        icon_path,
+        false,
+    )
+}
+
+/// Fase 5 #209: Creates a desktop shortcut optionally launching the target app in read-only Safe Mode.
+pub fn create_app_shortcut_with_mode(
+    target_dir: &Path,
+    module_id: &str,
+    module_name: &str,
+    profile_id: &str,
+    profile_label: &str,
+    icon_path: Option<&Path>,
+    safe_mode: bool,
+) -> HostResult<PathBuf> {
     validate_module_id(module_id)?;
     validate_profile_id(profile_id)?;
-    let uri = format!("paltaforma://open/{module_id}?profile={profile_id}");
+    let uri = if safe_mode {
+        format!("paltaforma://open/{module_id}?profile={profile_id}&safe=1")
+    } else {
+        format!("paltaforma://open/{module_id}?profile={profile_id}")
+    };
     let safe_base = sanitize_suggested_name(
-        &format!("paltaforma-{module_id}-{profile_id}"),
+        &if safe_mode {
+            format!("paltaforma-{module_id}-{profile_id}-seguro")
+        } else {
+            format!("paltaforma-{module_id}-{profile_id}")
+        },
         "paltaforma-app",
     );
 
@@ -207,7 +245,11 @@ pub fn create_app_shortcut(
                     .map(|p| p.to_string_lossy().to_string())
             })
             .unwrap_or_else(|| "paltaforma".to_string());
-        let label = format!("{module_name} ({profile_label})");
+        let label = if safe_mode {
+            format!("{module_name} ({profile_label} · Modo seguro)")
+        } else {
+            format!("{module_name} ({profile_label})")
+        };
         let icon_line = icon_path
             .map(|p| format!("Icon={}\n", p.display()))
             .unwrap_or_default();
@@ -273,5 +315,24 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("paltaforma://open/org.ejemplo.gestor-gastos?profile=default"));
         assert!(text.contains("icon.png"));
+
+        // Fase 5 #209: Safe-mode desktop shortcut & URI parsing
+        let safe_path = create_app_shortcut_with_mode(
+            dir.path(),
+            "org.ejemplo.gestor-gastos",
+            "Gestor de Gastos",
+            "default",
+            "Principal",
+            None,
+            true,
+        )
+        .unwrap();
+        let safe_txt = std::fs::read_to_string(&safe_path).unwrap();
+        assert!(safe_txt.contains("&safe=1"));
+        let parsed = parse_paltaforma_uri(
+            "paltaforma://open/org.ejemplo.gestor-gastos?profile=default&safe=1",
+        )
+        .unwrap();
+        assert!(parsed.safe_mode);
     }
 }

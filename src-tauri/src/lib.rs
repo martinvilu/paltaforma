@@ -12,29 +12,34 @@ pub mod protocol;
 pub mod registry;
 
 use crate::backup::{
-    attach_live_row_counts, create_appbackup_for_profile, inspect_appbackup,
-    restore_appbackup_for_profile, restore_appbackup_selective, write_sha256_sidecar,
-    BackupInspection, BackupMetadata, RestoreSelection,
+    attach_live_row_counts, check_latest_auto_backup_health, create_appbackup_for_profile,
+    delete_auto_backup_passphrase, get_auto_backup_passphrase, inspect_appbackup, rekey_appbackup,
+    restore_appbackup_for_profile, restore_appbackup_selective, set_auto_backup_passphrase,
+    write_sha256_sidecar, BackupInspection, BackupMetadata, RestoreSelection,
 };
-use crate::bootstrap::{check_bootstrap_status, run_bootstrap, BootstrapStatus, RuntimeLock};
+use crate::bootstrap::{
+    check_bootstrap_status, run_bootstrap, verify_runtime_integrity, BootstrapStatus,
+    RuntimeIntegrityReport, RuntimeLock,
+};
 use crate::broker::{CapabilityBroker, LaunchInfo};
 use crate::config::{
-    cleanup_stale_temp_files, clear_profile_net_cache, compare_module_profiles_storage,
-    compute_profile_storage_stats, create_profile, delete_profile, duplicate_profile,
-    get_disk_free_bytes, mark_profile_backup_now, rename_profile, set_profile_archived,
-    set_profile_offline, update_profile_color, update_profile_meta, AppPaths, GlobalSettings,
-    InstalledModuleRecord, PermissionsStore, PrintProfile, ProfileRecord, ProfileStorageComparison,
-    ProfileStorageStats, SidecarTrustLevel, WindowState, DEFAULT_PROFILE_ID, HOST_VERSION,
+    build_profiles_inventory_json, cleanup_stale_temp_files, clear_profile_net_cache,
+    compare_module_profiles_storage, compute_profile_storage_stats, create_profile, delete_profile,
+    duplicate_profile_with_options, get_disk_free_bytes, mark_profile_backup_now, rename_profile,
+    set_profile_archived, set_profile_offline, update_profile_color, update_profile_meta, AppPaths,
+    GlobalSettings, InstalledModuleRecord, PermissionsStore, PrintProfile, ProfileRecord,
+    ProfileStorageComparison, ProfileStorageStats, SidecarTrustLevel, WindowState,
+    DEFAULT_PROFILE_ID, HOST_VERSION,
 };
 use crate::deeplink::{
-    create_app_shortcut, parse_paltaforma_uri, register_os_scheme_handler, ParsedDeepLink,
+    create_app_shortcut_with_mode, parse_paltaforma_uri, register_os_scheme_handler, ParsedDeepLink,
 };
 use crate::error::{CapabilityRequest, CapabilityResponse, HostError};
 use crate::installer::{
     confirm_install_local_zip, inspect_local_zip, install_or_reload_local_dir, uninstall_module,
     InstallInspection,
 };
-use crate::logger::log_event;
+use crate::logger::{log_event, read_host_log_tail};
 use crate::manifest::ModuleManifest;
 use crate::plugins::exchange::{
     clear_exchange_audit, list_all_links_enriched, list_providers_for_schema, read_exchange_audit,
@@ -42,20 +47,23 @@ use crate::plugins::exchange::{
     ExchangeLinksStore, ExchangeProviderCandidate,
 };
 use crate::plugins::files::{
-    delete_private_file_for_profile, delete_private_files_batch_for_profile,
-    export_private_files_zip_for_profile, list_granted_folders_for_profile,
-    list_private_files_for_profile, read_private_file_for_profile,
-    read_private_file_preview_for_profile, read_private_image_preview_for_profile,
-    rename_granted_folder_for_profile, resolve_granted_folder_path,
-    revoke_granted_folder_for_profile, PersistentFolderStatus, PrivateFileInfo,
+    compute_private_file_sha256_for_profile, delete_private_file_for_profile,
+    delete_private_files_batch_for_profile, export_private_files_zip_for_profile,
+    list_granted_folders_for_profile, list_private_files_for_profile,
+    read_private_file_for_profile, read_private_file_preview_for_profile,
+    read_private_image_preview_for_profile, rename_granted_folder_for_profile,
+    resolve_granted_folder_path, revoke_granted_folder_for_profile, PersistentFolderStatus,
+    PrivateFileInfo,
 };
 use crate::plugins::host::UiEventSink;
 use crate::plugins::net::{
-    check_auth_secret_configured, check_local_hosts_reachability, delete_auth_secret,
-    invalidate_net_cache_for_host, network_diagnostics, store_auth_secret, HostNetStats,
-    NetAuditEntry,
+    check_auth_secret_configured, check_keychain_health, check_local_hosts_reachability,
+    delete_auth_secret, invalidate_net_cache_for_host, network_diagnostics, store_auth_secret,
+    HostNetStats, NetAuditEntry,
 };
-use crate::plugins::sidecar::{sha256_file_hex, SidecarRegistry, SidecarRegistryEntry};
+use crate::plugins::sidecar::{
+    ping_registered_sidecar, sha256_file_hex, SidecarRegistry, SidecarRegistryEntry,
+};
 use crate::plugins::sqlite::{
     list_db_backups, optimize_profile_databases, quick_check_profile_dbs, restore_db_backup,
     DbBackupEntry,
@@ -515,15 +523,18 @@ async fn duplicate_app_profile(
     src_profile_id: String,
     dst_profile_id: String,
     dst_label: String,
+    schema_only: Option<bool>,
 ) -> Result<ProfileRecord, HostError> {
     let paths = state.broker.paths.clone();
+    let only_schema = schema_only.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
-        duplicate_profile(
+        duplicate_profile_with_options(
             &paths,
             &module_id,
             &src_profile_id,
             &dst_profile_id,
             &dst_label,
+            only_schema,
         )
     })
     .await
@@ -841,6 +852,7 @@ async fn create_desktop_shortcut(
     state: State<'_, HostState>,
     module_id: String,
     profile_id: Option<String>,
+    safe_mode: Option<bool>,
 ) -> Result<String, HostError> {
     let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
     let store = PermissionsStore::load(&state.broker.paths.permissions_path())?;
@@ -869,14 +881,16 @@ async fn create_desktop_shortcut(
             .join(rel);
         p.is_file().then_some(p)
     });
+    let safe = safe_mode.unwrap_or(false);
     let created = tokio::task::spawn_blocking(move || {
-        create_app_shortcut(
+        create_app_shortcut_with_mode(
             &target_dir,
             &module_id,
             &name,
             &pid,
             &prof_label,
             icon_path.as_deref(),
+            safe,
         )
     })
     .await
@@ -886,15 +900,28 @@ async fn create_desktop_shortcut(
 
 #[tauri::command]
 async fn set_auth_profile_secret(
+    state: State<'_, HostState>,
     module_id: String,
     profile_id: Option<String>,
     auth_profile: String,
     secret: String,
 ) -> Result<(), HostError> {
     let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
-    tokio::task::spawn_blocking(move || store_auth_secret(&module_id, &pid, &auth_profile, &secret))
+    let mod_c = module_id.clone();
+    let pid_c = pid.clone();
+    let ap_c = auth_profile.clone();
+    tokio::task::spawn_blocking(move || store_auth_secret(&mod_c, &pid_c, &ap_c, &secret))
         .await
-        .map_err(|_| HostError::backend("Error al guardar secreto."))?
+        .map_err(|_| HostError::backend("Error al guardar secreto."))??;
+    // Fase 5 #237: Persist ONLY rotation timestamp (never the secret!) for guided credential rotation
+    let spath = state.broker.paths.settings_path();
+    let mut s = GlobalSettings::load_or_default(&spath);
+    s.credential_updated_at.insert(
+        format!("{module_id}::{pid}::{auth_profile}"),
+        chrono::Utc::now().to_rfc3339(),
+    );
+    let _ = s.save(&spath);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1572,7 +1599,14 @@ async fn run_auto_backup_now(
         std::fs::create_dir_all(&target_dir).map_err(|_| {
             HostError::backend("No se pudo crear carpeta de respaldos automáticos.")
         })?;
-        let m = create_appbackup_for_profile(&paths, &mod_c, &pid_c, &dest_c, None)?;
+        // Fase 5 #221: Encrypt rotating auto-backup using OS keychain passphrase when enabled
+        let auto_pass = if settings.auto_backup_encrypt {
+            get_auto_backup_passphrase()
+        } else {
+            None
+        };
+        let m =
+            create_appbackup_for_profile(&paths, &mod_c, &pid_c, &dest_c, auto_pass.as_deref())?;
         let _ = mark_profile_backup_now(&paths, &mod_c, &pid_c);
         // Rotate: keep last 4 auto backups for this (module, profile)
         let prefix = format!("{mod_c}-{pid_c}-auto-");
@@ -1816,6 +1850,7 @@ async fn inspect_zip_path(
 
 #[tauri::command]
 fn set_offline_mode(
+    app: AppHandle,
     state: State<'_, HostState>,
     offline: bool,
 ) -> Result<GlobalSettings, HostError> {
@@ -1824,6 +1859,7 @@ fn set_offline_mode(
     let mut s = GlobalSettings::load_or_default(&path);
     s.offline_mode = offline;
     s.save(&path)?;
+    rebuild_tray_menu(&app);
     log_event(
         &state.broker.paths,
         "info",
@@ -2351,6 +2387,343 @@ fn check_disk_space_mb(state: State<'_, HostState>) -> Value {
     })
 }
 
+// ===== Fase 5 QoL (#201-#250) Host Commands =====
+
+#[tauri::command]
+async fn set_auto_backup_passphrase_cmd(
+    state: State<'_, HostState>,
+    passphrase: String,
+) -> Result<GlobalSettings, HostError> {
+    tokio::task::spawn_blocking(move || set_auto_backup_passphrase(&passphrase))
+        .await
+        .map_err(|_| HostError::backend("Error al guardar clave de auto-respaldo."))??;
+    let spath = state.broker.paths.settings_path();
+    let mut s = GlobalSettings::load_or_default(&spath);
+    s.auto_backup_encrypt = true;
+    s.save(&spath)?;
+    Ok(s)
+}
+
+#[tauri::command]
+async fn delete_auto_backup_passphrase_cmd(
+    state: State<'_, HostState>,
+) -> Result<GlobalSettings, HostError> {
+    tokio::task::spawn_blocking(delete_auto_backup_passphrase)
+        .await
+        .map_err(|_| HostError::backend("Error al borrar clave de auto-respaldo."))??;
+    let spath = state.broker.paths.settings_path();
+    let mut s = GlobalSettings::load_or_default(&spath);
+    s.auto_backup_encrypt = false;
+    s.save(&spath)?;
+    Ok(s)
+}
+
+#[tauri::command]
+async fn has_auto_backup_passphrase_cmd() -> Result<bool, HostError> {
+    tokio::task::spawn_blocking(|| get_auto_backup_passphrase().is_some())
+        .await
+        .map_err(|_| HostError::backend("Error al consultar llavero."))
+}
+
+#[tauri::command]
+async fn check_latest_auto_backup_health_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Value, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let settings = GlobalSettings::load_or_default(&state.broker.paths.settings_path());
+    let Some(dir_str) = settings.auto_backup_dir else {
+        return Ok(json!({
+            "found": false,
+            "integrity_ok": false,
+            "message": "Sin carpeta de respaldos automáticos configurada."
+        }));
+    };
+    let dir = PathBuf::from(dir_str);
+    tokio::task::spawn_blocking(move || {
+        check_latest_auto_backup_health(&dir, &module_id, &pid, None)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al verificar salud del respaldo automático."))
+}
+
+#[tauri::command]
+async fn rekey_backup_dialog(
+    app: AppHandle,
+    old_passphrase: Option<String>,
+    new_passphrase: Option<String>,
+) -> Result<Option<Value>, HostError> {
+    let (tx1, rx1) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí el respaldo .appbackup a recifrar")
+        .add_filter("Respaldo paltaforma", &["appbackup"])
+        .pick_file(move |fp| {
+            let _ = tx1.send(fp);
+        });
+    let Some(src_fp) = rx1.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let src_path = file_path_to_pathbuf(src_fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de respaldo origen inválida."))?;
+
+    let suggested = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.replace(".appbackup", "-nueva-clave.appbackup"))
+        .unwrap_or_else(|| "respaldo-recifrado.appbackup".to_string());
+    let (tx2, rx2) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Guardar respaldo recifrado (.appbackup)")
+        .set_file_name(&suggested)
+        .add_filter("Respaldo paltaforma", &["appbackup"])
+        .save_file(move |fp| {
+            let _ = tx2.send(fp);
+        });
+    let Some(dst_fp) = rx2.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let dst_path = file_path_to_pathbuf(dst_fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta destino inválida."))?;
+
+    let res = tokio::task::spawn_blocking(move || {
+        rekey_appbackup(
+            &src_path,
+            old_passphrase.as_deref(),
+            new_passphrase.as_deref(),
+            &dst_path,
+        )
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al recifrar respaldo."))??;
+    Ok(Some(res))
+}
+
+#[tauri::command]
+async fn export_profiles_inventory_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+) -> Result<bool, HostError> {
+    let paths = state.broker.paths.clone();
+    let inventory = tokio::task::spawn_blocking(move || build_profiles_inventory_json(&paths))
+        .await
+        .map_err(|_| HostError::backend("Error al construir inventario de perfiles."))??;
+    let stamp = chrono::Utc::now().format("%Y%m%d");
+    let suggested = format!("paltaforma-inventario-perfiles-{stamp}.json");
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Exportar inventario de perfiles y cuotas (JSON)")
+        .set_file_name(&suggested)
+        .add_filter("JSON", &["json"])
+        .save_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(false);
+    };
+    let dest = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta destino inválida."))?;
+    let bytes = serde_json::to_vec_pretty(&inventory)
+        .map_err(|_| HostError::backend("Error al serializar inventario JSON."))?;
+    crate::plugins::write_file_atomic(&dest, &bytes)?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn pick_and_set_profile_signature(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Option<PrintProfile>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí una imagen de firma gráfica (PNG, JPG o SVG)")
+        .add_filter("Firma gráfica", &["png", "jpg", "jpeg", "svg"])
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let src_path = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de firma inválida."))?;
+    let paths = state.broker.paths.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        let ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), ".png" | ".jpg" | ".jpeg" | ".svg") {
+            return Err(HostError::invalid_params(
+                "La firma debe ser .png, .jpg, .jpeg o .svg.",
+            ));
+        }
+        crate::plugins::files::validate_file_signature(&src_path, &ext)?;
+        let raw = std::fs::read(&src_path)
+            .map_err(|_| HostError::backend("No se pudo leer la imagen de firma."))?;
+        if (raw.len() as u64) > crate::plugins::files::MAX_ASSET_BYTES {
+            return Err(HostError::quota_exceeded(
+                "La firma supera el límite de 2 MB.",
+            ));
+        }
+        let out_bytes = if ext == ".svg" {
+            let s = String::from_utf8(raw)
+                .map_err(|_| HostError::invalid_params("El SVG no es UTF-8 válido."))?;
+            crate::plugins::files::sanitize_svg_allowlist(&s)?.into_bytes()
+        } else {
+            raw
+        };
+        let assets_dir = paths.profile_assets_dir(&module_id, &pid);
+        std::fs::create_dir_all(&assets_dir)
+            .map_err(|_| HostError::backend("No se pudo crear directorio de assets."))?;
+        for old_ext in [".png", ".jpg", ".jpeg", ".svg"] {
+            let old = assets_dir.join(format!("signature{old_ext}"));
+            if old.is_file() {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        crate::plugins::write_file_atomic(&assets_dir.join(format!("signature{ext}")), &out_bytes)?;
+        let pp_path = paths.profile_print_profile_path(&module_id, &pid);
+        let mut pp = PrintProfile::load_or_default(&pp_path);
+        pp.signature_slot = Some("signature".to_string());
+        pp.include_branding = true;
+        pp.save(&pp_path)?;
+        Ok::<PrintProfile, HostError>(pp)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al guardar firma del perfil."))??;
+    Ok(Some(updated))
+}
+
+#[tauri::command]
+fn read_profile_signature(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Value, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    let pp = PrintProfile::load_or_default(
+        &state
+            .broker
+            .paths
+            .profile_print_profile_path(&module_id, pid),
+    );
+    let slot = pp
+        .signature_slot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("signature");
+    if slot.contains("..") || slot.contains('/') || slot.contains('\\') {
+        return Err(HostError::invalid_params("Slot de firma inválido."));
+    }
+    let assets_dir = state.broker.paths.profile_assets_dir(&module_id, pid);
+    for (ext, mime) in [
+        (".png", "image/png"),
+        (".jpg", "image/jpeg"),
+        (".jpeg", "image/jpeg"),
+        (".svg", "image/svg+xml"),
+    ] {
+        let candidate = assets_dir.join(format!("{slot}{ext}"));
+        if candidate.is_file() {
+            let bytes = std::fs::read(&candidate)
+                .map_err(|_| HostError::backend("No se pudo leer la firma del perfil."))?;
+            let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+            return Ok(json!({ "present": true, "mime": mime, "data_base64": b64 }));
+        }
+    }
+    Ok(json!({ "present": false }))
+}
+
+#[tauri::command]
+fn remove_profile_signature(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<PrintProfile, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    let pp_path = state
+        .broker
+        .paths
+        .profile_print_profile_path(&module_id, pid);
+    let mut pp = PrintProfile::load_or_default(&pp_path);
+    let slot = pp
+        .signature_slot
+        .clone()
+        .unwrap_or_else(|| "signature".to_string());
+    if !slot.contains("..") && !slot.contains('/') && !slot.contains('\\') {
+        let assets_dir = state.broker.paths.profile_assets_dir(&module_id, pid);
+        for ext in [".png", ".jpg", ".jpeg", ".svg"] {
+            let old = assets_dir.join(format!("{slot}{ext}"));
+            if old.is_file() {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+    pp.signature_slot = None;
+    pp.save(&pp_path)?;
+    Ok(pp)
+}
+
+#[tauri::command]
+fn get_private_file_sha256(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    key: String,
+) -> Result<Value, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    compute_private_file_sha256_for_profile(&state.broker.paths, &module_id, pid, &key)
+}
+
+#[tauri::command]
+async fn check_keychain_health_cmd() -> Result<Value, HostError> {
+    tokio::task::spawn_blocking(check_keychain_health)
+        .await
+        .map_err(|_| HostError::backend("Error al diagnosticar llavero del sistema."))
+}
+
+#[tauri::command]
+fn read_host_log_tail_cmd(
+    state: State<'_, HostState>,
+    max_lines: Option<usize>,
+    level_filter: Option<String>,
+) -> Vec<Value> {
+    read_host_log_tail(
+        &state.broker.paths,
+        max_lines.unwrap_or(200),
+        level_filter.as_deref(),
+    )
+}
+
+#[tauri::command]
+async fn verify_pyodide_integrity_cmd(
+    state: State<'_, HostState>,
+    purge_corrupted: Option<bool>,
+) -> Result<RuntimeIntegrityReport, HostError> {
+    let paths = state.broker.paths.clone();
+    let lock = state.runtime_lock.clone();
+    let purge = purge_corrupted.unwrap_or(false);
+    tokio::task::spawn_blocking(move || verify_runtime_integrity(&paths, &lock, purge))
+        .await
+        .map_err(|_| HostError::backend("Error al comprobar integridad de Pyodide."))
+}
+
+#[tauri::command]
+async fn ping_sidecar_cmd(
+    state: State<'_, HostState>,
+    sidecar_name: String,
+) -> Result<Value, HostError> {
+    ping_registered_sidecar(&state.broker.paths, &sidecar_name).await
+}
+
 // ===== QoL Category 9 & 10: Logs, Dev Hot Reload, Signed Registry, Sidecar Assistant, Host Update (#90, #92, #97-#99) =====
 
 #[tauri::command]
@@ -2530,7 +2903,14 @@ fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
     let palette_item = MenuItemBuilder::with_id("palette", "Paleta rápida (Ctrl+K)")
         .build(app)
         .ok()?;
-    builder = builder.item(&show_item).item(&palette_item);
+    // Fase 5 #208: Quick privacy lock directly from the System Tray menu
+    let lock_item = MenuItemBuilder::with_id("lock_screen", "Bloquear pantalla (Ctrl+L)")
+        .build(app)
+        .ok()?;
+    builder = builder
+        .item(&show_item)
+        .item(&palette_item)
+        .item(&lock_item);
 
     // QoL #16, Fase 2 #60 & #91: Dynamic list of active app instances + Recent sessions in System Tray
     if let Some(state) = app.try_state::<HostState>() {
@@ -2585,8 +2965,14 @@ fn rebuild_tray_menu(app: &AppHandle) {
         if let Some(state) = app.try_state::<HostState>() {
             let active_count = state.broker.list_active_instances().len();
             let s = GlobalSettings::load_or_default(&state.broker.paths.settings_path());
+            // Fase 5 #210: Clearly flag (Offline) in tray tooltip when global offline mode is active
+            let offline_tag = if state.broker.is_offline_mode() {
+                " (Offline)"
+            } else {
+                ""
+            };
             let tip = format!(
-                "paltaforma · Workers tibios: {}/{}",
+                "paltaforma{offline_tag} · Workers tibios: {}/{}",
                 active_count, s.max_warm_workers
             );
             let _ = tray.set_tooltip(Some(&tip));
@@ -2610,12 +2996,17 @@ fn setup_system_tray(app: &AppHandle) {
                     focus_main_window(app);
                     let _ = app.emit("paltaforma://open-palette", json!({}));
                 }
+                "lock_screen" => {
+                    let _ = app.emit("paltaforma://lock-screen", json!({}));
+                }
                 "close_all" => {
                     let _ = app.emit("paltaforma://tray-close-all", json!({}));
                 }
                 "quit" => {
                     if let Some(st) = app.try_state::<HostState>() {
                         let _ = std::fs::remove_file(st.broker.paths.crash_sentinel_path());
+                        // Fase 5 #234: Purge temporary print/export PDFs on clean exit
+                        st.broker.paths.clear_temp_files();
                     }
                     app.exit(0);
                 }
@@ -2836,8 +3227,9 @@ pub fn run() {
                         }),
                     );
                 } else {
-                    // Clean shutdown: remove crash sentinel
+                    // Clean shutdown: remove crash sentinel and purge temporary export PDFs (#234)
                     let _ = std::fs::remove_file(state.broker.paths.crash_sentinel_path());
+                    state.broker.paths.clear_temp_files();
                 }
             }
         })
@@ -2959,6 +3351,20 @@ pub fn run() {
             read_private_image_preview,
             set_tray_unread_count,
             check_disk_space_mb,
+            set_auto_backup_passphrase_cmd,
+            delete_auto_backup_passphrase_cmd,
+            has_auto_backup_passphrase_cmd,
+            check_latest_auto_backup_health_cmd,
+            rekey_backup_dialog,
+            export_profiles_inventory_dialog,
+            pick_and_set_profile_signature,
+            read_profile_signature,
+            remove_profile_signature,
+            get_private_file_sha256,
+            check_keychain_health_cmd,
+            read_host_log_tail_cmd,
+            verify_pyodide_integrity_cmd,
+            ping_sidecar_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar paltaforma");

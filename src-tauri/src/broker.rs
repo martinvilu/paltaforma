@@ -659,13 +659,18 @@ impl CapabilityBroker {
                 .await
             }
             NativeCapability::Net => {
+                // Fase 5 #239: Also honor per-application offline block in GlobalSettings.offline_modules
+                let app_offline =
+                    crate::config::GlobalSettings::load_or_default(&self.paths.settings_path())
+                        .offline_modules
+                        .contains(&inst.module_id);
                 net::dispatch(
                     self.paths.clone(),
                     inst.module_id,
                     inst.profile_id,
                     scopes.net,
                     effective_safe_mode,
-                    self.is_offline_mode() || profile_offline,
+                    self.is_offline_mode() || profile_offline || app_offline,
                     self.net_limiter.clone(),
                     self.dialogs.clone(),
                     self.ui_sink.clone(),
@@ -1196,5 +1201,22 @@ mod tests {
             .await;
         assert!(!net_call.ok);
         assert_eq!(net_call.error.unwrap().code, crate::error::E_OFFLINE);
+
+        // Fase 5 #239: Per-application offline block in GlobalSettings.offline_modules
+        set_profile_offline(&paths, "org.test.arch", "default", false).unwrap();
+        let mut gs = crate::config::GlobalSettings::load_or_default(&paths.settings_path());
+        gs.offline_modules.push("org.test.arch".into());
+        gs.save(&paths.settings_path()).unwrap();
+        let net_app_off = broker
+            .handle_call(CapabilityRequest {
+                request_id: "app_off".into(),
+                instance_token: launch.instance_token.clone(),
+                capability: "native.net".into(),
+                method: "request".into(),
+                params: json!({"method": "GET", "url": "https://api.ejemplo.org/ping"}),
+            })
+            .await;
+        assert!(!net_app_off.ok);
+        assert_eq!(net_app_off.error.unwrap().code, crate::error::E_OFFLINE);
     }
 }

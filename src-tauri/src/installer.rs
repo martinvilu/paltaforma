@@ -30,6 +30,9 @@ pub struct InstallInspection {
     pub requires_reconsent: bool,
     pub unsigned_local_warning: bool,
     pub permissions_summary: Vec<String>,
+    pub high_impact_permissions: Vec<String>,
+    pub added_permissions: Vec<String>,
+    pub removed_permissions: Vec<String>,
 }
 
 /// Validates a relative path inside a ZIP archive (rejects `..`, root, prefixes, backslashes).
@@ -209,6 +212,43 @@ pub fn inspect_local_zip(
     let mut previous_version = None;
     let mut requires_reconsent = true;
 
+    let new_summaries = scopes.human_readable_summaries();
+    let mut high_impact_permissions = Vec::new();
+    if let Some(ref sc) = scopes.sidecar {
+        high_impact_permissions.push(format!(
+            "Sidecar nativo ({:?}): {}",
+            sc.trust_level,
+            sc.allowed_sidecars.join(", ")
+        ));
+    }
+    if let Some(ref net) = scopes.net {
+        if net.allow_local_http || !net.allowed_local_hosts.is_empty() {
+            high_impact_permissions.push(format!(
+                "Acceso a red local/LAN ({}): {}",
+                if net.allow_local_http {
+                    "HTTP sin cifrar habilitado"
+                } else {
+                    "solo HTTPS local"
+                },
+                if net.allowed_local_hosts.is_empty() {
+                    "hosts locales".to_string()
+                } else {
+                    net.allowed_local_hosts.join(", ")
+                }
+            ));
+        }
+    }
+    if let Some(ref fl) = scopes.folders {
+        if !fl.read_only {
+            high_impact_permissions.push(
+                "Carpetas persistentes con escritura en disco fuera del sandbox.".to_string(),
+            );
+        }
+    }
+
+    let mut added_permissions = Vec::new();
+    let mut removed_permissions = Vec::new();
+
     if let Some(existing) = store.modules.get(&manifest.module.id) {
         let old_ver = Version::parse(&existing.version).unwrap_or_else(|_| Version::new(0, 0, 0));
         let new_ver = Version::parse(&manifest.module.version).expect("validated semver");
@@ -220,6 +260,19 @@ pub fn inspect_local_zip(
         is_upgrade = new_ver > old_ver;
         previous_version = Some(existing.version.clone());
         requires_reconsent = scopes.expands_over(&existing.granted_scopes);
+
+        // Fase 5 #203: Compute added/removed permissions diff vs currently installed version
+        let old_summaries = existing.granted_scopes.human_readable_summaries();
+        for s in &new_summaries {
+            if !old_summaries.contains(s) {
+                added_permissions.push(s.clone());
+            }
+        }
+        for s in &old_summaries {
+            if !new_summaries.contains(s) {
+                removed_permissions.push(s.clone());
+            }
+        }
     }
 
     Ok(InstallInspection {
@@ -231,7 +284,10 @@ pub fn inspect_local_zip(
         previous_version,
         requires_reconsent,
         unsigned_local_warning: true,
-        permissions_summary: scopes.human_readable_summaries(),
+        permissions_summary: new_summaries,
+        high_impact_permissions,
+        added_permissions,
+        removed_permissions,
     })
 }
 

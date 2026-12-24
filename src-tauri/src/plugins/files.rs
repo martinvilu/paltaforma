@@ -1185,6 +1185,85 @@ pub fn parse_xlsx_preview(bytes: &[u8]) -> HostResult<Value> {
     }))
 }
 
+/// Fase 5 #232: Tracks per-folder write timestamps in a 60-second sliding window and alerts on bursts (> `max_per_min`).
+pub fn record_folder_write_and_check_burst(
+    module_id: &str,
+    profile_id: &str,
+    folder_id: &str,
+    max_per_min: usize,
+) -> bool {
+    use std::sync::OnceLock;
+    static TRACKER: OnceLock<Mutex<HashMap<String, Vec<Instant>>>> = OnceLock::new();
+    let map = TRACKER.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let key = format!("{module_id}::{profile_id}::{folder_id}");
+    let now = Instant::now();
+    let window = Duration::from_secs(60);
+    let list = guard.entry(key).or_default();
+    list.retain(|t| now.duration_since(*t) <= window);
+    list.push(now);
+    list.len() > max_per_min
+}
+
+/// Fase 5 #233: Computes SHA-256 checksum of a private file in `profiles/<id>/files/` for "Mis datos".
+pub fn compute_private_file_sha256_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    key: &str,
+) -> HostResult<Value> {
+    use sha2::{Digest, Sha256};
+    let bytes = read_private_file_for_profile(paths, module_id, profile_id, key)?;
+    let hash = hex::encode(Sha256::digest(&bytes));
+    Ok(json!({
+        "key": key,
+        "sha256": hash,
+        "size_bytes": bytes.len(),
+    }))
+}
+
+/// Fase 5 #235: Bounded `.zip` internal structure preview (lists up to 500 entries and flags traversal).
+pub fn parse_zip_preview(bytes: &[u8]) -> HostResult<Value> {
+    use std::io::Cursor;
+    use zip::ZipArchive;
+
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|_| {
+        HostError::invalid_params("El archivo .zip no es un contenedor ZIP válido.")
+    })?;
+    let total_entries = archive.len();
+    let max_preview = total_entries.min(500);
+    let mut entries = Vec::with_capacity(max_preview);
+    let mut total_uncompressed = 0u64;
+    let mut suspicious_paths = 0usize;
+
+    for i in 0..max_preview {
+        let entry = archive
+            .by_index(i)
+            .map_err(|_| HostError::backend("Error al inspeccionar entrada de .zip."))?;
+        let name = entry.name().to_string();
+        let is_suspicious = name.starts_with('/') || name.contains("..") || name.contains('\\');
+        if is_suspicious {
+            suspicious_paths += 1;
+        }
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        entries.push(json!({
+            "name": name,
+            "is_dir": entry.is_dir(),
+            "compressed_bytes": entry.compressed_size(),
+            "uncompressed_bytes": entry.size(),
+            "suspicious": is_suspicious,
+        }));
+    }
+
+    Ok(json!({
+        "entry_count": total_entries,
+        "truncated": total_entries > max_preview,
+        "total_uncompressed_bytes": total_uncompressed,
+        "suspicious_paths": suspicious_paths,
+        "entries": entries,
+    }))
+}
+
 /// Fase 2 #82: Deletes multiple private files in a single batch operation.
 pub fn delete_private_files_batch_for_profile(
     paths: &AppPaths,
@@ -1761,8 +1840,41 @@ pub async fn dispatch(
                             "El contenido supera max_file_size_mb de la carpeta.",
                         ));
                     }
+                    // Fase 5 #231: Track overwrite explicitly and notify UI
+                    let overwrote = dest_path.exists();
                     write_file_atomic(&dest_path, p.text.as_bytes())?;
-                    Ok(json!({ "written_bytes": p.text.len() }))
+                    if overwrote {
+                        ui_sink.emit_notify(
+                            &module_id,
+                            "info",
+                            &format!(
+                                "Se sobrescribió '{}' dentro de la carpeta '{}'.",
+                                p.rel_path, rec.display_name
+                            ),
+                        );
+                    }
+                    // Fase 5 #232: Mass-write rate alert (> 50 files/min per persistent folder)
+                    let mass_write_alert = record_folder_write_and_check_burst(
+                        &module_id,
+                        &profile_id,
+                        &p.folder_id,
+                        50,
+                    );
+                    if mass_write_alert {
+                        ui_sink.emit_notify(
+                            &module_id,
+                            "warning",
+                            &format!(
+                                "Alerta de escritura masiva: se escribieron más de 50 archivos en 1 minuto en '{}'.",
+                                rec.display_name
+                            ),
+                        );
+                    }
+                    Ok(json!({
+                        "written_bytes": p.text.len(),
+                        "overwrote": overwrote,
+                        "mass_write_alert": mass_write_alert,
+                    }))
                 }
                 "folder_revoke" => {
                     let p: FolderIdParams = serde_json::from_value(params).map_err(|_| {
@@ -2280,6 +2392,31 @@ pub async fn dispatch(
                 "file_name": file_name,
                 "size_bytes": out_bytes.len(),
             }))
+        }
+        "preview_zip" => {
+            // Fase 5 #235: Bounded .zip internal listing preview
+            let p: HandleOnlyParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.preview_zip.")
+            })?;
+            let entry = store.get_and_renew(&module_id, &profile_id, &p.file_handle)?;
+            if entry.extension != ".zip" {
+                return Err(HostError::new(
+                    E_FILE_TYPE_NOT_ALLOWED,
+                    "preview_zip requiere un archivo .zip.",
+                    false,
+                ));
+            }
+            let f = open_nofollow(&entry.path)
+                .map_err(|_| HostError::backend("No se pudo abrir el archivo .zip."))?;
+            let mut buf = Vec::new();
+            f.take(25 * 1024 * 1024)
+                .read_to_end(&mut buf)
+                .map_err(|_| HostError::backend("No se pudo leer el archivo .zip."))?;
+            let mut preview = parse_zip_preview(&buf)?;
+            if let Some(obj) = preview.as_object_mut() {
+                obj.insert("display_name".into(), json!(entry.display_name));
+            }
+            Ok(preview)
         }
         "release" => {
             let p: HandleOnlyParams = serde_json::from_value(params).map_err(|_| {
@@ -2850,5 +2987,28 @@ mod tests {
                 .unwrap();
         assert_eq!(count, 2);
         assert!(zip_out.is_file());
+
+        // Fase 5 #233: Private file SHA-256
+        let sha_res =
+            compute_private_file_sha256_for_profile(&paths, "org.test.app", "default", "nota.txt")
+                .unwrap();
+        assert_eq!(sha_res["sha256"].as_str().unwrap().len(), 64);
+
+        // Fase 5 #235: Bounded .zip internal structure preview
+        let zip_bytes = fs::read(&zip_out).unwrap();
+        let zprev = parse_zip_preview(&zip_bytes).unwrap();
+        assert_eq!(zprev["entry_count"], 2);
+        assert_eq!(zprev["suspicious_paths"], 0);
+
+        // Fase 5 #232: Mass-write burst alert triggers when > 3 writes in 60s
+        assert!(!record_folder_write_and_check_burst(
+            "org.b", "default", "fld_b", 2
+        ));
+        assert!(!record_folder_write_and_check_burst(
+            "org.b", "default", "fld_b", 2
+        ));
+        assert!(record_folder_write_and_check_burst(
+            "org.b", "default", "fld_b", 2
+        ));
     }
 }

@@ -589,12 +589,32 @@ const PAGE_PREAMBLE: &str = r##"
 #let brand_sub = branding.at("subtitle", default: "")
 #let brand_footer = branding.at("footer", default: "")
 #let brand_logo = branding.at("logo_file", default: none)
+#let brand_signature = branding.at("signature_file", default: none)
 #let brand_font_key = branding.at("font_family", default: "sans")
 #let brand_accent_hex = branding.at("accent_color", default: "#2d6a4f")
 #let brand_accent = rgb(brand_accent_hex)
 #let wm_text = meta.at("watermark", default: none)
+#let wm_opacity = meta.at("watermark_opacity", default: 0.15)
+#let show_page_numbers = meta.at("show_page_numbers", default: true)
 #let qr_rows = meta.at("qr_rows", default: none)
 #let qr_caption = meta.at("qr_caption", default: none)
+
+#let render_signature_block() = {
+  if show_brand and brand_signature != none {
+    v(6mm)
+    align(right)[
+      #box[
+        #image("/_assets/" + brand_signature, height: 14mm)
+        #v(1.5mm)
+        #line(length: 44mm, stroke: 0.5pt + luma(140))
+        #if brand_org != "" [
+          #v(1mm)
+          #text(size: 8pt, fill: luma(90))[#brand_org]
+        ]
+      ]
+    ]
+  }
+}
 
 #set text(
   font: if brand_font_key == "serif" { ("Linux Libertine", "New Computer Modern", "DejaVu Serif") }
@@ -640,7 +660,8 @@ const PAGE_PREAMBLE: &str = r##"
 
 #set page(
   background: if wm_text != none and wm_text != "" {
-    place(center + horizon, rotate(-35deg, text(size: 52pt, weight: "bold", fill: luma(222))[#wm_text]))
+    let wm_gray = calc.clamp(int(255 - wm_opacity * 190), 80, 245)
+    place(center + horizon, rotate(-35deg, text(size: 52pt, weight: "bold", fill: luma(wm_gray))[#wm_text]))
   } else { none }
 )
 
@@ -661,7 +682,7 @@ const TEMPLATE_TABLE_1_0: &str = r#"
   footer: context [
     #set text(size: 8pt, fill: luma(110))
     #if show_brand and brand_footer != "" [#brand_footer] else [#meta.title]
-    #h(1fr) Página #counter(page).display("1 de 1", both: true)
+    #if show_page_numbers [#h(1fr) Página #counter(page).display("1 de 1", both: true)]
   ],
 )
 #set text(size: 9.5pt)
@@ -707,6 +728,7 @@ const TEMPLATE_TABLE_1_0: &str = r#"
 } else {
   [Sin datos para mostrar.]
 }
+#render_signature_block()
 #render_qr_block()
 "#;
 
@@ -718,7 +740,7 @@ const TEMPLATE_REPORT_1_0: &str = r#"
   footer: context [
     #set text(size: 8pt, fill: luma(110))
     #if show_brand and brand_footer != "" [#brand_footer] else [#meta.title]
-    #h(1fr) Página #counter(page).display("1 de 1", both: true)
+    #if show_page_numbers [#h(1fr) Página #counter(page).display("1 de 1", both: true)]
   ],
 )
 #set text(size: 10pt)
@@ -789,6 +811,7 @@ const TEMPLATE_REPORT_1_0: &str = r#"
   }
   v(3mm)
 }
+#render_signature_block()
 #render_qr_block()
 "#;
 
@@ -857,6 +880,7 @@ const TEMPLATE_RECEIPT_1_0: &str = r#"
 #v(3mm)
 #let notes = data.at("footer", default: if show_brand and brand_footer != "" { brand_footer } else { "Documento no válido como factura." })
 #align(center)[#text(size: 7.5pt, fill: luma(100))[#fmt_cell(notes)]]
+#render_signature_block()
 #render_qr_block()
 "#;
 
@@ -868,7 +892,7 @@ const TEMPLATE_LETTER_1_0: &str = r#"
   footer: context [
     #set text(size: 8pt, fill: luma(110))
     #if show_brand and brand_footer != "" [#brand_footer] else [#meta.title]
-    #h(1fr) Página #counter(page).display("1 de 1", both: true)
+    #if show_page_numbers [#h(1fr) Página #counter(page).display("1 de 1", both: true)]
   ],
 )
 #set text(size: 10.5pt)
@@ -925,6 +949,7 @@ const TEMPLATE_LETTER_1_0: &str = r#"
   #v(10mm)
   *#fmt_cell(data.signature)*
 ]
+#render_signature_block()
 #render_qr_block()
 "#;
 
@@ -937,7 +962,7 @@ const TEMPLATE_INVOICE_1_0: &str = r#"
   footer: context [
     #set text(size: 8pt, fill: luma(110))
     #if show_brand and brand_footer != "" [#brand_footer] else [#meta.title]
-    #h(1fr) Página #counter(page).display("1 de 1", both: true)
+    #if show_page_numbers [#h(1fr) Página #counter(page).display("1 de 1", both: true)]
   ],
 )
 #set text(size: 9.5pt)
@@ -1009,6 +1034,7 @@ const TEMPLATE_INVOICE_1_0: &str = r#"
   #v(6mm)
   #text(size: 8.5pt, fill: luma(90))[#fmt_cell(data.notes)]
 ]
+#render_signature_block()
 #render_qr_block()
 "#;
 
@@ -1287,6 +1313,10 @@ pub struct ExportPdfOptions {
     pub include_branding: Option<bool>,
     #[serde(default)]
     pub watermark: Option<String>,
+    #[serde(default)]
+    pub watermark_opacity: Option<f32>,
+    #[serde(default)]
+    pub show_page_numbers: Option<bool>,
     #[serde(default = "default_margins")]
     pub margins: String,
     #[serde(default)]
@@ -1324,6 +1354,8 @@ impl Default for ExportPdfOptions {
             pdf_standard: default_pdf_standard(),
             include_branding: None,
             watermark: None,
+            watermark_opacity: None,
+            show_page_numbers: None,
             margins: default_margins(),
             page_selection: None,
         }
@@ -1475,6 +1507,16 @@ fn compile_document(
     } else {
         None
     };
+    let signature_file = if include_branding {
+        resolve_logo_filename(assets_dir.as_deref(), pp.signature_slot.as_deref())
+    } else {
+        None
+    };
+    let watermark_opacity = options
+        .watermark_opacity
+        .unwrap_or(pp.watermark_opacity)
+        .clamp(0.05, 0.5);
+    let show_page_numbers = options.show_page_numbers.unwrap_or(pp.show_page_numbers);
 
     let margins = match options.margins.as_str() {
         "narrow" | "wide" => options.margins.as_str(),
@@ -1510,6 +1552,8 @@ fn compile_document(
         "locale": options.locale,
         "profile": profile_id,
         "watermark": watermark,
+        "watermark_opacity": watermark_opacity,
+        "show_page_numbers": show_page_numbers,
         "qr_rows": qr_rows,
         "qr_caption": qr_caption,
         "branding": {
@@ -1518,6 +1562,7 @@ fn compile_document(
             "subtitle": pp.subtitle,
             "footer": pp.footer,
             "logo_file": logo_file,
+            "signature_file": signature_file,
             "font_family": font_family,
             "accent_color": accent_color,
         }
@@ -1766,6 +1811,48 @@ pub fn encode_qr_matrix(text: &str) -> Option<Vec<Vec<u8>>> {
     Some(grid)
 }
 
+/// Fase 5 #230: Scans JSON text values for emoji, CJK, or non-Latin glyphs likely missing from embedded fonts.
+pub fn check_unsupported_glyphs(val: &Value) -> Vec<String> {
+    fn walk(v: &Value, found: &mut Vec<char>) {
+        if found.len() >= 12 {
+            return;
+        }
+        match v {
+            Value::String(s) => {
+                for ch in s.chars() {
+                    if found.len() >= 12 {
+                        break;
+                    }
+                    let cp = ch as u32;
+                    let likely_missing = cp > 0xFFFF
+                        || (0x2600..=0x27BF).contains(&cp)
+                        || (0x3000..=0x9FFF).contains(&cp)
+                        || (0xAC00..=0xD7AF).contains(&cp);
+                    if likely_missing && !found.contains(&ch) {
+                        found.push(ch);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    walk(item, found);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values() {
+                    walk(item, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut bad = Vec::new();
+    walk(val, &mut bad);
+    bad.into_iter()
+        .map(|c| format!("'{c}' (U+{:04X})", c as u32))
+        .collect()
+}
+
 /// Fase 3 #130: Parses a human page-selection string like `"1-3, 5"` into sorted 1-based indices.
 pub fn parse_page_selection(expr: &str, total_pages: usize) -> HostResult<Vec<usize>> {
     let mut selected = std::collections::BTreeSet::new();
@@ -1998,6 +2085,17 @@ pub async fn dispatch(
                         p.options.pdf_standard
                     )));
                 }
+                let glyph_warnings = check_unsupported_glyphs(&p.data);
+                if !glyph_warnings.is_empty() {
+                    ui_sink.emit_notify(
+                        &module_id,
+                        "warning",
+                        &format!(
+                            "Algunos símbolos o emojis pueden no mostrarse en la fuente embebida del PDF: {}.",
+                            glyph_warnings.join(", ")
+                        ),
+                    );
+                }
                 let doc = compile_document(
                     &p.template,
                     &p.data,
@@ -2034,6 +2132,7 @@ pub async fn dispatch(
                     "cancelled": saved.is_none(),
                     "page_count": page_count,
                     "size_bytes": size_bytes,
+                    "glyph_warnings": glyph_warnings,
                 }))
             }
             "render_preview" => {
@@ -2046,6 +2145,7 @@ pub async fn dispatch(
                         p.template
                     )));
                 }
+                let glyph_warnings = check_unsupported_glyphs(&p.data);
                 let doc = compile_document(
                     &p.template,
                     &p.data,
@@ -2059,7 +2159,12 @@ pub async fn dispatch(
                     scope.allow_custom_templates,
                     MAX_TYPST_JSON_BYTES,
                 )?;
-                render_svg_preview_pages(&doc, p.page_range, Some(&p.options.pdf_standard))
+                let mut res =
+                    render_svg_preview_pages(&doc, p.page_range, Some(&p.options.pdf_standard))?;
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("glyph_warnings".into(), json!(glyph_warnings));
+                }
+                Ok(res)
             }
             "render_from_sqlite" => {
                 let p: RenderFromSqliteParams = serde_json::from_value(params).map_err(|_| {
@@ -2616,5 +2721,35 @@ mod tests {
         assert!(restored.contains("Versión"));
         let on_disk = read_profile_template(&paths, "org.test.app", "default", "acta").unwrap();
         assert_eq!(on_disk, restored);
+
+        // Fase 5 #226/#227/#230: Custom watermark + opacity, show_page_numbers = false, and missing glyph check
+        let custom_opts = ExportPdfOptions {
+            watermark: Some("USO INTERNO".into()),
+            watermark_opacity: Some(0.25),
+            show_page_numbers: Some(false),
+            ..Default::default()
+        };
+        let doc2 = compile_document(
+            "@platform/report:1.0",
+            &json!({"title": "Sin numeración", "sections": [{"heading": "A", "body": "Texto"}]}),
+            &custom_opts,
+            "default",
+            Some(&branding),
+            None,
+            None,
+            None,
+            vec![],
+            true,
+            MAX_TYPST_JSON_BYTES,
+        )
+        .unwrap();
+        assert_eq!(doc2.pages.len(), 1);
+
+        let warns = check_unsupported_glyphs(&json!({
+            "title": "Informe normal con acentos áéíóú ñ",
+            "note": "Alerta 🚀 y kanji 漢字"
+        }));
+        assert!(warns.iter().any(|w| w.contains('🚀')));
+        assert!(warns.iter().any(|w| w.contains('漢')));
     }
 }

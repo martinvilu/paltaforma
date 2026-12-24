@@ -68,6 +68,40 @@ pub fn sha256_file_hex(path: &Path) -> HostResult<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Fase 5 #248: Diagnostic JSON-RPC 2.0 `ping` test helper for a registered sidecar from Settings.
+pub async fn ping_registered_sidecar(paths: &AppPaths, sidecar_name: &str) -> HostResult<Value> {
+    let registry = SidecarRegistry::load(&paths.sidecars_registry_path());
+    let entry = registry.sidecars.get(sidecar_name).ok_or_else(|| {
+        HostError::not_found(format!(
+            "El sidecar '{sidecar_name}' no está registrado en config/sidecars.json."
+        ))
+    })?;
+    let scope = SidecarScope {
+        allowed_sidecars: vec![sidecar_name.to_string()],
+        trust_level: entry.trust_level,
+    };
+    let start = std::time::Instant::now();
+    let res = dispatch(
+        paths.clone(),
+        Some(scope),
+        "call",
+        json!({
+            "sidecar": sidecar_name,
+            "method": "ping",
+            "params": {},
+            "timeout_ms": 5000,
+        }),
+        CancellationToken::new(),
+    )
+    .await?;
+    Ok(json!({
+        "ok": true,
+        "sidecar": sidecar_name,
+        "latency_ms": start.elapsed().as_millis() as u64,
+        "response": res.get("result").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 struct SidecarCallParams {
     sidecar: String,

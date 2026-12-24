@@ -42,6 +42,58 @@ fn rotate_if_needed(log_path: &std::path::Path, max_bytes: u64) {
     }
 }
 
+/// Fase 5 #242: Reads the last `max_lines` entries from `logs/host.log`, optionally filtered by `level`.
+pub fn read_host_log_tail(
+    paths: &AppPaths,
+    max_lines: usize,
+    level_filter: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let log_path = paths.logs_dir().join("host.log");
+    let Ok(raw) = fs::read_to_string(&log_path) else {
+        return Vec::new();
+    };
+    let cap = max_lines.clamp(1, 500);
+    let wanted_level = level_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut entries: Vec<serde_json::Value> = raw
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let val: serde_json::Value = serde_json::from_str(trimmed).unwrap_or_else(|_| {
+                json!({
+                    "ts": "",
+                    "level": "info",
+                    "component": "raw",
+                    "message": trimmed,
+                })
+            });
+            if let Some(ref lvl) = wanted_level {
+                let row_lvl = val
+                    .get("level")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("info")
+                    .to_ascii_lowercase();
+                if row_lvl != *lvl {
+                    return None;
+                }
+            }
+            Some(val)
+        })
+        .collect();
+    if entries.len() > cap {
+        let start = entries.len() - cap;
+        entries.drain(0..start);
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,5 +116,13 @@ mod tests {
 
         log_event(&paths, "warn", "sqlite", "cuota alta");
         assert!(log_path.is_file());
+
+        // Fase 5 #242: Tail reader with level filter
+        log_event(&paths, "error", "net", "fallo tls");
+        let all = read_host_log_tail(&paths, 50, None);
+        assert_eq!(all.len(), 2);
+        let only_err = read_host_log_tail(&paths, 50, Some("error"));
+        assert_eq!(only_err.len(), 1);
+        assert_eq!(only_err[0]["component"], "net");
     }
 }

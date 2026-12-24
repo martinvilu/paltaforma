@@ -229,6 +229,21 @@ pub struct GlobalSettings {
     pub app_notes: BTreeMap<String, String>,
     #[serde(default)]
     pub custom_shortcuts: BTreeMap<String, String>,
+    // Fase 5 QoL (#201, #204, #207, #221, #237, #239, #241)
+    #[serde(default)]
+    pub screen_lock_minutes: u32,
+    #[serde(default)]
+    pub dismissed_notices: Vec<String>,
+    #[serde(default)]
+    pub trusted_deeplink_actions: Vec<String>,
+    #[serde(default)]
+    pub auto_backup_encrypt: bool,
+    #[serde(default)]
+    pub credential_updated_at: BTreeMap<String, String>,
+    #[serde(default)]
+    pub offline_modules: Vec<String>,
+    #[serde(default)]
+    pub low_memory_mode: bool,
 }
 
 fn default_launcher_view_mode() -> String {
@@ -286,6 +301,13 @@ impl Default for GlobalSettings {
             app_collections: BTreeMap::new(),
             app_notes: BTreeMap::new(),
             custom_shortcuts: BTreeMap::new(),
+            screen_lock_minutes: 0,
+            dismissed_notices: Vec::new(),
+            trusted_deeplink_actions: Vec::new(),
+            auto_backup_encrypt: false,
+            credential_updated_at: BTreeMap::new(),
+            offline_modules: Vec::new(),
+            low_memory_mode: false,
         }
     }
 }
@@ -312,6 +334,10 @@ impl GlobalSettings {
         }
         self.font_scale = self.font_scale.clamp(90, 125);
         self.recent_sessions.truncate(5);
+        self.screen_lock_minutes = self.screen_lock_minutes.min(240);
+        if self.low_memory_mode {
+            self.max_warm_workers = 1;
+        }
     }
 
     pub fn toggle_favorite(&mut self, module_id: &str) -> bool {
@@ -406,6 +432,16 @@ pub struct PrintProfile {
     pub font_family: String,
     #[serde(default)]
     pub accent_color: Option<String>,
+    #[serde(default = "default_watermark_opacity")]
+    pub watermark_opacity: f32,
+    #[serde(default = "default_true")]
+    pub show_page_numbers: bool,
+    #[serde(default)]
+    pub signature_slot: Option<String>,
+}
+
+fn default_watermark_opacity() -> f32 {
+    0.15
 }
 
 fn default_font_family() -> String {
@@ -435,6 +471,9 @@ impl Default for PrintProfile {
             presets: Vec::new(),
             font_family: default_font_family(),
             accent_color: None,
+            watermark_opacity: default_watermark_opacity(),
+            show_page_numbers: true,
+            signature_slot: None,
         }
     }
 }
@@ -1300,9 +1339,28 @@ pub fn duplicate_profile(
     dst_profile_id: &str,
     dst_label: &str,
 ) -> HostResult<ProfileRecord> {
+    duplicate_profile_with_options(
+        paths,
+        module_id,
+        src_profile_id,
+        dst_profile_id,
+        dst_label,
+        false,
+    )
+}
+
+/// Fase 5 #224: Duplicates a profile, optionally cloning ONLY SQLite schema DDL (zero rows) + settings & templates.
+pub fn duplicate_profile_with_options(
+    paths: &AppPaths,
+    module_id: &str,
+    src_profile_id: &str,
+    dst_profile_id: &str,
+    dst_label: &str,
+    schema_only: bool,
+) -> HostResult<ProfileRecord> {
     let profile = create_profile(paths, module_id, dst_profile_id, dst_label)?;
 
-    // Copy SQLite DBs via consistent online backup
+    // Copy SQLite DBs either full online backup or empty-schema DDL clone (#224)
     let src_db_dir = paths.profile_db_dir(module_id, src_profile_id);
     let dst_db_dir = paths.profile_db_dir(module_id, dst_profile_id);
     if let Ok(entries) = fs::read_dir(&src_db_dir) {
@@ -1310,13 +1368,18 @@ pub fn duplicate_profile(
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("db") {
                 if let Some(fname) = p.file_name() {
-                    online_backup_file(&p, &dst_db_dir.join(fname))?;
+                    let dst_db = dst_db_dir.join(fname);
+                    if schema_only {
+                        clone_sqlite_schema_only(&p, &dst_db)?;
+                    } else {
+                        online_backup_file(&p, &dst_db)?;
+                    }
                 }
             }
         }
     }
 
-    // Copy settings, print_profile, files, assets
+    // Copy settings, print_profile, templates (always), and files/assets (when not schema_only, assets always)
     for rel in ["app_settings.json", "print_profile.json"] {
         let src = paths.profile_dir(module_id, src_profile_id).join(rel);
         let dst = paths.profile_dir(module_id, dst_profile_id).join(rel);
@@ -1326,7 +1389,12 @@ pub fn duplicate_profile(
             }
         }
     }
-    for sub in ["files", "assets"] {
+    let subdirs: &[&str] = if schema_only {
+        &["assets", "templates"]
+    } else {
+        &["files", "assets", "templates"]
+    };
+    for sub in subdirs {
         let src_sub = paths.profile_dir(module_id, src_profile_id).join(sub);
         let dst_sub = paths.profile_dir(module_id, dst_profile_id).join(sub);
         if let Ok(entries) = fs::read_dir(&src_sub) {
@@ -1350,6 +1418,87 @@ pub fn duplicate_profile(
     );
 
     Ok(profile)
+}
+
+fn clone_sqlite_schema_only(src_db: &Path, dst_db: &Path) -> HostResult<()> {
+    if let Some(parent) = dst_db.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|_| HostError::backend("No se pudo crear carpeta db del perfil clonado."))?;
+    }
+    let src = rusqlite::Connection::open_with_flags(
+        src_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| HostError::backend("No se pudo abrir la base origen para clonar estructura."))?;
+    let user_version: i64 = src
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap_or(0);
+    let mut stmt = src
+        .prepare(
+            "SELECT type, sql FROM sqlite_master
+             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+             ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'index' THEN 2 WHEN 'view' THEN 3 WHEN 'trigger' THEN 4 ELSE 5 END, rowid",
+        )
+        .map_err(|_| HostError::backend("No se pudo leer el esquema SQLite origen."))?;
+    let ddls: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|_| HostError::backend("No se pudo enumerar DDL SQLite."))?
+        .flatten()
+        .collect();
+
+    let dst = rusqlite::Connection::open(dst_db)
+        .map_err(|_| HostError::backend("No se pudo crear la base vacía destino."))?;
+    dst.execute_batch("PRAGMA foreign_keys = OFF;")
+        .map_err(|_| HostError::backend("Error al preparar base destino."))?;
+    for ddl in ddls {
+        dst.execute_batch(&format!("{ddl};")).map_err(|e| {
+            HostError::backend(format!("No se pudo recrear objeto de esquema SQLite: {e}"))
+        })?;
+    }
+    dst.execute_batch(&format!(
+        "PRAGMA user_version = {user_version}; PRAGMA foreign_keys = ON;"
+    ))
+    .map_err(|_| HostError::backend("No se pudo fijar user_version en base clonada."))?;
+    Ok(())
+}
+
+/// Fase 5 #225: Builds an auditable JSON inventory of all installed modules, profiles, storage usage and quotas.
+pub fn build_profiles_inventory_json(paths: &AppPaths) -> HostResult<serde_json::Value> {
+    let store = PermissionsStore::load(&paths.permissions_path())?;
+    let mut modules_out = Vec::new();
+    let mut grand_total_bytes = 0u64;
+
+    for rec in store.modules.values() {
+        let mut profs_out = Vec::new();
+        for p in rec.profiles.values() {
+            let stats = compute_profile_storage_stats(paths, &rec.module_id, &p.profile_id);
+            grand_total_bytes = grand_total_bytes.saturating_add(stats.total_bytes);
+            profs_out.push(serde_json::json!({
+                "profile_id": p.profile_id,
+                "label": p.label,
+                "created_at": p.created_at,
+                "archived": p.archived,
+                "always_offline": p.always_offline,
+                "last_backup_at": p.last_backup_at,
+                "storage": stats,
+            }));
+        }
+        modules_out.push(serde_json::json!({
+            "module_id": rec.module_id,
+            "name": rec.name,
+            "version": rec.version,
+            "installed_at": rec.installed_at,
+            "profiles": profs_out,
+        }));
+    }
+
+    Ok(serde_json::json!({
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "host_version": HOST_VERSION,
+        "module_count": modules_out.len(),
+        "grand_total_bytes": grand_total_bytes,
+        "modules": modules_out,
+    }))
 }
 
 /// Fase 4 #175: Marks a profile as archived (strictly read-only).
@@ -1522,5 +1671,86 @@ mod tests {
         assert_eq!(loaded.favorite_modules, vec!["org.b".to_string()]);
         assert_eq!(loaded.recent_sessions.len(), 5);
         assert_eq!(loaded.window_state.unwrap().width, 1280);
+    }
+
+    #[test]
+    fn fase5_clones_profile_schema_only_and_exports_inventory_json() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+        let mod_id = "org.test.schema";
+
+        let mut store = PermissionsStore::default();
+        store.modules.insert(
+            mod_id.into(),
+            InstalledModuleRecord {
+                module_id: mod_id.into(),
+                name: "SchemaApp".into(),
+                summary: "Test".into(),
+                category: None,
+                keywords: vec![],
+                version: "1.0.0".into(),
+                entry: "main.py".into(),
+                ui_mode: "declarative".into(),
+                iframe_entry: None,
+                icon: None,
+                dependencies: vec![],
+                supports_profiles: true,
+                profiles: default_profiles_map(),
+                installed_at: "2026-12-24T00:00:00Z".into(),
+                granted_scopes: GrantedScopes::default(),
+                exchange_feeds: Default::default(),
+            },
+        );
+        store.save(&paths.permissions_path()).unwrap();
+
+        let src_db = paths
+            .profile_db_dir(mod_id, DEFAULT_PROFILE_ID)
+            .join("principal.db");
+        fs::create_dir_all(src_db.parent().unwrap()).unwrap();
+        {
+            let c = rusqlite::Connection::open(&src_db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE gastos (id INT, monto REAL);
+                 INSERT INTO gastos VALUES (1, 100.0), (2, 250.0);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let tpl_dir = paths.profile_templates_dir(mod_id, DEFAULT_PROFILE_ID);
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(tpl_dir.join("acta.typ"), "= Acta").unwrap();
+
+        // #224: Schema-only clone preserves DDL, user_version & templates with 0 rows
+        duplicate_profile_with_options(
+            &paths,
+            mod_id,
+            DEFAULT_PROFILE_ID,
+            "anio-2027",
+            "Año 2027",
+            true,
+        )
+        .unwrap();
+        let dst_db = paths
+            .profile_db_dir(mod_id, "anio-2027")
+            .join("principal.db");
+        let dc = rusqlite::Connection::open(&dst_db).unwrap();
+        let ver: i64 = dc
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        let cnt: i64 = dc
+            .query_row("SELECT COUNT(*) FROM gastos;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 3);
+        assert_eq!(cnt, 0);
+        assert!(paths
+            .profile_templates_dir(mod_id, "anio-2027")
+            .join("acta.typ")
+            .is_file());
+
+        // #225: Auditable profiles inventory JSON
+        let inv = build_profiles_inventory_json(&paths).unwrap();
+        assert_eq!(inv["module_count"], 1);
+        assert_eq!(inv["modules"][0]["profiles"].as_array().unwrap().len(), 2);
     }
 }

@@ -67,6 +67,11 @@ pub struct NetAuditEntry {
     pub cache_stale: Option<bool>,
     pub bytes: usize,
     pub error_code: Option<String>,
+    // Fase 5 #238 & #240: Sanitized headers diagnostics & redirect count
+    pub redirect_count: u8,
+    pub final_host: Option<String>,
+    pub injected_auth_header: Option<String>,
+    pub sanitized_headers: Vec<String>,
 }
 
 /// Fase 4 #188: Masks sensitive query parameter values (`token`, `key`, `secret`, etc.) before logging or showing errors.
@@ -627,6 +632,29 @@ pub fn check_auth_secret_configured(module_id: &str, profile_id: &str, auth_prof
         .is_ok()
 }
 
+/// Fase 5 #236: Probes OS keychain availability (Secret Service / Keychain / Credential Manager).
+pub fn check_keychain_health() -> Value {
+    let entry = match keyring::Entry::new("paltaforma", "__paltaforma_health_probe__") {
+        Ok(e) => e,
+        Err(_) => {
+            return json!({
+                "available": false,
+                "message": "El llavero seguro del sistema operativo no está disponible. En Linux asegurate de tener activo gnome-keyring o kwallet (Secret Service)."
+            });
+        }
+    };
+    match entry.get_password() {
+        Ok(_) | Err(keyring::Error::NoEntry) => json!({
+            "available": true,
+            "message": "Llavero seguro del sistema operativo disponible."
+        }),
+        Err(_) => json!({
+            "available": false,
+            "message": "No se pudo consultar el llavero del SO (posible entorno headless o sin Secret Service). En Linux habilitá gnome-keyring o kwallet."
+        }),
+    }
+}
+
 /// Runs lightweight connectivity, system proxy & real latency diagnostics for Settings UI (QoL #79 & Fase 4 #189).
 pub async fn network_diagnostics(limiter: &NetLimiter, offline_mode: bool) -> Value {
     let proxy_env = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
@@ -1096,6 +1124,11 @@ async fn handle_request(
         &current_host,
         &mut req_headers,
     )?;
+    // Fase 5 #238: Capture ONLY header names (never secret values) for 401/403 network diagnostics
+    let sanitized_header_names: Vec<String> =
+        req_headers.keys().map(|k| k.as_str().to_string()).collect();
+    let injected_auth_hdr = injected_auth_headers.first().cloned();
+    let initial_req_host = current_host.clone();
 
     // Conditional cache setup (GET + allow_cache + cache_mode != no_cache)
     let use_cache = scope.allow_cache && req_method == Method::GET && p.cache_mode != "no_cache";
@@ -1127,6 +1160,10 @@ async fn handle_request(
                 cache_stale: Some(stale),
                 bytes: cbody.len(),
                 error_code: None,
+                redirect_count: 0,
+                final_host: None,
+                injected_auth_header: injected_auth_hdr.clone(),
+                sanitized_headers: sanitized_header_names.clone(),
             });
             return Ok(json!({
                 "status": cmeta.status,
@@ -1152,6 +1189,10 @@ async fn handle_request(
             cache_stale: None,
             bytes: 0,
             error_code: Some(E_OFFLINE.to_string()),
+            redirect_count: 0,
+            final_host: None,
+            injected_auth_header: injected_auth_hdr.clone(),
+            sanitized_headers: sanitized_header_names.clone(),
         });
         return Err(HostError::new(
             E_OFFLINE,
@@ -1246,7 +1287,7 @@ async fn handle_request(
                         module_id,
                         profile_id,
                         method: http_method_str,
-                        host: current_host,
+                        host: initial_req_host.clone(),
                         status: Some(cmeta.status),
                         from_cache: true,
                         cache_age_secs: age_secs,
@@ -1254,6 +1295,11 @@ async fn handle_request(
                         cache_stale: Some(stale),
                         bytes: cbody.len(),
                         error_code: None,
+                        redirect_count: hop as u8,
+                        final_host: (current_host != initial_req_host)
+                            .then(|| current_host.clone()),
+                        injected_auth_header: injected_auth_hdr.clone(),
+                        sanitized_headers: sanitized_header_names.clone(),
                     });
                     return Ok(json!({
                         "status": cmeta.status,
@@ -1271,7 +1317,7 @@ async fn handle_request(
                     module_id,
                     profile_id,
                     method: http_method_str,
-                    host: current_host,
+                    host: initial_req_host.clone(),
                     status: None,
                     from_cache: false,
                     cache_age_secs: None,
@@ -1279,6 +1325,10 @@ async fn handle_request(
                     cache_stale: None,
                     bytes: 0,
                     error_code: Some(e.code.to_string()),
+                    redirect_count: hop as u8,
+                    final_host: (current_host != initial_req_host).then(|| current_host.clone()),
+                    injected_auth_header: injected_auth_hdr.clone(),
+                    sanitized_headers: sanitized_header_names.clone(),
                 });
                 return Err(e);
             }
@@ -1288,7 +1338,7 @@ async fn handle_request(
                     module_id,
                     profile_id,
                     method: http_method_str,
-                    host: current_host,
+                    host: initial_req_host.clone(),
                     status: None,
                     from_cache: false,
                     cache_age_secs: None,
@@ -1296,6 +1346,10 @@ async fn handle_request(
                     cache_stale: None,
                     bytes: 0,
                     error_code: Some(e.code.to_string()),
+                    redirect_count: hop as u8,
+                    final_host: (current_host != initial_req_host).then(|| current_host.clone()),
+                    injected_auth_header: injected_auth_hdr.clone(),
+                    sanitized_headers: sanitized_header_names.clone(),
                 });
                 return Err(e);
             }
@@ -1341,7 +1395,7 @@ async fn handle_request(
                                 module_id,
                                 profile_id,
                                 method: http_method_str,
-                                host: current_host,
+                                host: initial_req_host.clone(),
                                 status: Some(cmeta.status),
                                 from_cache: true,
                                 cache_age_secs: age_secs,
@@ -1349,6 +1403,11 @@ async fn handle_request(
                                 cache_stale: Some(stale),
                                 bytes: cbody.len(),
                                 error_code: None,
+                                redirect_count: hop as u8,
+                                final_host: (current_host != initial_req_host)
+                                    .then(|| current_host.clone()),
+                                injected_auth_header: injected_auth_hdr.clone(),
+                                sanitized_headers: sanitized_header_names.clone(),
                             });
                             return Ok(json!({
                                 "status": cmeta.status,
@@ -1367,7 +1426,7 @@ async fn handle_request(
                         module_id,
                         profile_id,
                         method: http_method_str,
-                        host: current_host,
+                        host: initial_req_host.clone(),
                         status: None,
                         from_cache: false,
                         cache_age_secs: None,
@@ -1375,6 +1434,11 @@ async fn handle_request(
                         cache_stale: None,
                         bytes: 0,
                         error_code: Some(mapped.code.to_string()),
+                        redirect_count: hop as u8,
+                        final_host: (current_host != initial_req_host)
+                            .then(|| current_host.clone()),
+                        injected_auth_header: injected_auth_hdr.clone(),
+                        sanitized_headers: sanitized_header_names.clone(),
                     });
                     return Err(mapped);
                 }
@@ -1393,7 +1457,7 @@ async fn handle_request(
                     module_id,
                     profile_id,
                     method: http_method_str,
-                    host: current_host,
+                    host: initial_req_host.clone(),
                     status: Some(cmeta.status),
                     from_cache: true,
                     cache_age_secs: age_secs,
@@ -1401,6 +1465,10 @@ async fn handle_request(
                     cache_stale: Some(stale),
                     bytes: cbody.len(),
                     error_code: None,
+                    redirect_count: hop as u8,
+                    final_host: (current_host != initial_req_host).then(|| current_host.clone()),
+                    injected_auth_header: injected_auth_hdr.clone(),
+                    sanitized_headers: sanitized_header_names.clone(),
                 });
                 return Ok(json!({
                     "status": cmeta.status,
@@ -1517,7 +1585,7 @@ async fn handle_request(
             module_id,
             profile_id,
             method: http_method_str,
-            host: current_host,
+            host: initial_req_host.clone(),
             status: Some(status.as_u16()),
             from_cache: false,
             cache_age_secs: None,
@@ -1525,6 +1593,10 @@ async fn handle_request(
             cache_stale: Some(false),
             bytes: buf.len(),
             error_code: None,
+            redirect_count: hop as u8,
+            final_host: (current_host != initial_req_host).then(|| current_host.clone()),
+            injected_auth_header: injected_auth_hdr.clone(),
+            sanitized_headers: sanitized_header_names.clone(),
         });
 
         return Ok(json!({
@@ -1639,6 +1711,7 @@ async fn handle_download_and_save(
         .map_err(|_| HostError::backend("Semáforo de módulo cerrado."))?;
 
     let proxied = has_env_proxy();
+    let initial_dl_host = current_host.clone();
     let mut origin = (
         current_url.scheme().to_string(),
         current_host.clone(),
@@ -1776,7 +1849,7 @@ async fn handle_download_and_save(
             module_id,
             profile_id,
             method: "GET".into(),
-            host: current_host,
+            host: initial_dl_host.clone(),
             status: Some(status.as_u16()),
             from_cache: false,
             cache_age_secs: None,
@@ -1784,6 +1857,10 @@ async fn handle_download_and_save(
             cache_stale: None,
             bytes: total_bytes as usize,
             error_code: None,
+            redirect_count: hop as u8,
+            final_host: (current_host != initial_dl_host).then(|| current_host.clone()),
+            injected_auth_header: injected_auth.first().cloned(),
+            sanitized_headers: req_headers.keys().map(|k| k.as_str().to_string()).collect(),
         });
 
         return Ok(json!({

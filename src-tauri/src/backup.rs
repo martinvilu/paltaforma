@@ -830,6 +830,194 @@ pub fn restore_appbackup_selective(
     Ok(meta)
 }
 
+const AUTO_BACKUP_KEYCHAIN_ACCOUNT: &str = "auto_backup::global";
+
+/// Fase 5 #221: Stores the rotating auto-backup encryption passphrase strictly in the OS keychain (never `settings.json`).
+pub fn set_auto_backup_passphrase(passphrase: &str) -> HostResult<()> {
+    let trimmed = passphrase.trim();
+    if trimmed.len() < 4 {
+        return Err(HostError::invalid_params(
+            "La clave de auto-respaldo debe tener al menos 4 caracteres.",
+        ));
+    }
+    let entry = keyring::Entry::new("paltaforma", AUTO_BACKUP_KEYCHAIN_ACCOUNT).map_err(|_| {
+        HostError::backend("No se pudo acceder al llavero seguro del sistema operativo.")
+    })?;
+    entry.set_password(trimmed).map_err(|_| {
+        HostError::backend("No se pudo guardar la clave de auto-respaldo en el llavero del SO.")
+    })
+}
+
+pub fn get_auto_backup_passphrase() -> Option<String> {
+    keyring::Entry::new("paltaforma", AUTO_BACKUP_KEYCHAIN_ACCOUNT)
+        .ok()
+        .and_then(|e| e.get_password().ok())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn delete_auto_backup_passphrase() -> HostResult<()> {
+    let entry = keyring::Entry::new("paltaforma", AUTO_BACKUP_KEYCHAIN_ACCOUNT).map_err(|_| {
+        HostError::backend("No se pudo acceder al llavero seguro del sistema operativo.")
+    })?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err(HostError::backend(
+            "No se pudo borrar la clave de auto-respaldo del llavero.",
+        )),
+    }
+}
+
+/// Fase 5 #222: Verifies integrity of the most recent rotating auto-backup for `(module_id, profile_id)`.
+pub fn check_latest_auto_backup_health(
+    backup_dir: &Path,
+    module_id: &str,
+    profile_id: &str,
+    passphrase_override: Option<&str>,
+) -> serde_json::Value {
+    let slug_mod = module_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let slug_prof = profile_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let prefix_dash = format!("{module_id}-{profile_id}-auto-");
+    let prefix_slug = format!("{slug_mod}_{slug_prof}_auto_");
+
+    let mut matches: Vec<(std::time::SystemTime, std::path::PathBuf, u64)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(backup_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("appbackup") {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with(&prefix_dash) && !name.starts_with(&prefix_slug) {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&p) {
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                matches.push((mtime, p, meta.len()));
+            }
+        }
+    }
+    matches.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let Some((mtime, latest_path, size_bytes)) = matches.into_iter().next() else {
+        return serde_json::json!({
+            "found": false,
+            "integrity_ok": false,
+            "message": "Todavía no hay respaldos automáticos en la carpeta configurada."
+        });
+    };
+
+    let file_name = latest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let modified_at = chrono::DateTime::<chrono::Utc>::from(mtime).to_rfc3339();
+    let key_from_kc = if passphrase_override.is_none() {
+        get_auto_backup_passphrase()
+    } else {
+        None
+    };
+    let effective_pass = passphrase_override.or(key_from_kc.as_deref());
+
+    match inspect_appbackup(module_id, &latest_path, effective_pass) {
+        Ok(insp) => serde_json::json!({
+            "found": true,
+            "file_name": file_name,
+            "modified_at": modified_at,
+            "size_bytes": size_bytes,
+            "encrypted": insp.encrypted,
+            "unlocked": insp.unlocked,
+            "integrity_ok": insp.unlocked && insp.integrity_ok && insp.matches_module,
+            "created_at": insp.created_at,
+        }),
+        Err(e) => serde_json::json!({
+            "found": true,
+            "file_name": file_name,
+            "modified_at": modified_at,
+            "size_bytes": size_bytes,
+            "integrity_ok": false,
+            "error": e.message,
+        }),
+    }
+}
+
+/// Fase 5 #223: Re-encrypts (or changes password of) an existing `.appbackup` archive without restoring it.
+pub fn rekey_appbackup(
+    src_path: &Path,
+    old_passphrase: Option<&str>,
+    new_passphrase: Option<&str>,
+    dest_path: &Path,
+) -> HostResult<serde_json::Value> {
+    let raw = fs::read(src_path)
+        .map_err(|_| HostError::not_found("El archivo .appbackup seleccionado no existe."))?;
+    let was_encrypted = raw.starts_with(ENC_MAGIC);
+    let plain_zip = if was_encrypted {
+        let old = old_passphrase.filter(|p| !p.is_empty()).ok_or_else(|| {
+            HostError::permission_denied(
+                "Ingresá la contraseña actual para abrir este respaldo cifrado.",
+            )
+        })?;
+        decrypt_backup_bytes(&raw, old)?
+    } else {
+        raw
+    };
+
+    // Validate inner ZIP + backup.json integrity before writing out
+    {
+        let mut archive = ZipArchive::new(Cursor::new(&plain_zip)).map_err(|_| {
+            HostError::invalid_params("El archivo .appbackup no contiene un ZIP válido.")
+        })?;
+        let mut meta_entry = archive.by_name("backup.json").map_err(|_| {
+            HostError::invalid_params("El respaldo no contiene backup.json válido.")
+        })?;
+        let mut meta_raw = String::new();
+        meta_entry
+            .read_to_string(&mut meta_raw)
+            .map_err(|_| HostError::backend("No se pudo leer backup.json."))?;
+        let _parsed: BackupMetadata = serde_json::from_str(&meta_raw)
+            .map_err(|_| HostError::invalid_params("backup.json está corrupto."))?;
+    }
+
+    let next_pass = new_passphrase.filter(|p| !p.is_empty());
+    if let Some(np) = next_pass {
+        if np.len() < 4 {
+            return Err(HostError::invalid_params(
+                "La nueva contraseña debe tener al menos 4 caracteres.",
+            ));
+        }
+    }
+    let final_bytes = match next_pass {
+        Some(np) => encrypt_backup_bytes(&plain_zip, np)?,
+        None => plain_zip,
+    };
+    write_file_atomic(dest_path, &final_bytes)?;
+    Ok(serde_json::json!({
+        "rekeyed": true,
+        "was_encrypted": was_encrypted,
+        "now_encrypted": next_pass.is_some(),
+        "size_bytes": final_bytes.len(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1056,5 +1244,39 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM mov", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 3);
+
+        // Fase 5 #222: Auto-backup health check finds newest auto backup and verifies integrity
+        let auto_dir = dir.path().join("auto");
+        fs::create_dir_all(&auto_dir).unwrap();
+        let auto_file = auto_dir.join(format!(
+            "{mod_id}-{DEFAULT_PROFILE_ID}-auto-20261224T000000Z.appbackup"
+        ));
+        fs::copy(&backup_zip, &auto_file).unwrap();
+        let health = check_latest_auto_backup_health(&auto_dir, mod_id, DEFAULT_PROFILE_ID, None);
+        assert_eq!(health["found"], true);
+        assert_eq!(health["integrity_ok"], true);
+
+        // Fase 5 #223: Rekey plain -> encrypted -> new password without restoring
+        let enc_path = dir.path().join("rekeyed-enc.appbackup");
+        let rk1 = rekey_appbackup(&backup_zip, None, Some("clave-uno-123"), &enc_path).unwrap();
+        assert_eq!(rk1["now_encrypted"], true);
+        let insp_enc = inspect_appbackup(mod_id, &enc_path, Some("clave-uno-123")).unwrap();
+        assert!(insp_enc.unlocked && insp_enc.integrity_ok);
+
+        let enc2_path = dir.path().join("rekeyed-dos.appbackup");
+        let rk2 = rekey_appbackup(
+            &enc_path,
+            Some("clave-uno-123"),
+            Some("clave-dos-456"),
+            &enc2_path,
+        )
+        .unwrap();
+        assert_eq!(rk2["was_encrypted"], true);
+        assert_eq!(rk2["now_encrypted"], true);
+        assert!(
+            inspect_appbackup(mod_id, &enc2_path, Some("clave-dos-456"))
+                .unwrap()
+                .unlocked
+        );
     }
 }
