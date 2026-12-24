@@ -739,15 +739,35 @@ export function renderDeclarativeForm(
       const acceptIncomingFiles = async (incoming: PickedFilePayload[]) => {
         if (incoming.length === 0) return;
         const stamped = incoming.map((f) => ({ ...f, picked_at_ms: f.picked_at_ms ?? Date.now() }));
+        let replacedNames: string[] = [];
         if (isMultiple) {
-          const cur = activeFileHandles.get(key) ?? [];
-          activeFileHandles.set(key, [...cur, ...stamped]);
+          // Fase 4 #185: Safely replace duplicate files by display_name instead of duplicating
+          const cur = [...(activeFileHandles.get(key) ?? [])];
+          for (const nextFile of stamped) {
+            const dupIdx = cur.findIndex(
+              (existing) =>
+                existing.display_name.toLowerCase() === nextFile.display_name.toLowerCase()
+            );
+            if (dupIdx !== -1) {
+              const [old] = cur.splice(dupIdx, 1, nextFile);
+              if (old && old.file_handle !== nextFile.file_handle) {
+                void fileHost.release(old.file_handle);
+              }
+              replacedNames.push(nextFile.display_name);
+            } else {
+              cur.push(nextFile);
+            }
+          }
+          activeFileHandles.set(key, cur);
         } else {
           const prev = activeFileHandles.get(key) ?? [];
           await Promise.all(prev.map((p) => fileHost.release(p.file_handle)));
           activeFileHandles.set(key, [stamped[0]]);
         }
         renderFileList();
+        if (replacedNames.length > 0) {
+          info.textContent = `${(activeFileHandles.get(key) ?? []).length} archivo(s) · Reemplazado duplicado: ${replacedNames.join(", ")}`;
+        }
         setFieldError(key, null);
         formOpts?.onDirtyChange?.(true);
         const firstCsv = (activeFileHandles.get(key) ?? []).find((f) => f.extension === ".csv");
@@ -840,6 +860,246 @@ export function renderDeclarativeForm(
       valueReaders.set(key, ctrl.getValue);
       valueSetters.set(key, (v) => ctrl.setValue(Array.isArray(v) ? v.map(String) : []));
       valueResetters.set(key, () => ctrl.setValue(schemaDefault));
+    } else if (xui === "date-range") {
+      // Fase 4 #161: Date range (Desde / Hasta) with Argentine quick presets
+      const wrap = doc.createElement("div");
+      wrap.className = "date-range-wrap stack";
+      const row = doc.createElement("div");
+      row.className = "inline-actions";
+      const fromInput = doc.createElement("input");
+      fromInput.type = "date";
+      fromInput.id = inputId;
+      fromInput.name = `${key}_from`;
+      fromInput.setAttribute("aria-label", `${title} desde`);
+      const sep = doc.createElement("span");
+      sep.className = "muted";
+      sep.textContent = "a";
+      const toInput = doc.createElement("input");
+      toInput.type = "date";
+      toInput.name = `${key}_to`;
+      toInput.setAttribute("aria-label", `${title} hasta`);
+
+      const defaultRange =
+        prop.default && typeof prop.default === "object"
+          ? (prop.default as { from?: string; to?: string })
+          : {};
+      const startRange =
+        initialOverride && typeof initialOverride === "object"
+          ? (initialOverride as { from?: string; to?: string })
+          : defaultRange;
+      fromInput.value = String(startRange.from ?? "");
+      toInput.value = String(startRange.to ?? "");
+      fromInput.addEventListener("change", () => onFieldInteraction(key));
+      toInput.addEventListener("change", () => onFieldInteraction(key));
+      row.append(fromInput, sep, toInput);
+
+      const fmtIso = (d: Date) =>
+        `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      const presetsBar = doc.createElement("div");
+      presetsBar.className = "inline-actions date-range-presets";
+      const presetDefs: Array<{ label: string; compute: () => [string, string] }> = [
+        {
+          label: "Hoy",
+          compute: () => {
+            const now = new Date();
+            const iso = fmtIso(now);
+            return [iso, iso];
+          },
+        },
+        {
+          label: "Últimos 7 días",
+          compute: () => {
+            const end = new Date();
+            const start = new Date(end.getTime() - 6 * 86_400_000);
+            return [fmtIso(start), fmtIso(end)];
+          },
+        },
+        {
+          label: "Este mes",
+          compute: () => {
+            const now = new Date();
+            const start = new Date(now.getFullYear(), now.getMonth(), 1);
+            const end = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+            return [fmtIso(start), fmtIso(end)];
+          },
+        },
+        {
+          label: "Mes pasado",
+          compute: () => {
+            const now = new Date();
+            const start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+            const end = new Date(now.getFullYear(), now.getMonth(), 0);
+            return [fmtIso(start), fmtIso(end)];
+          },
+        },
+      ];
+      for (const p of presetDefs) {
+        const b = doc.createElement("button");
+        b.type = "button";
+        b.className = "btn btn-sm btn-ghost";
+        b.textContent = p.label;
+        b.addEventListener("click", () => {
+          const [f, t] = p.compute();
+          fromInput.value = f;
+          toInput.value = t;
+          onFieldInteraction(key);
+        });
+        presetsBar.appendChild(b);
+      }
+
+      wrap.append(row, presetsBar);
+      field.appendChild(wrap);
+      fieldInputEls.set(key, fromInput);
+      valueReaders.set(key, () => ({ from: fromInput.value, to: toInput.value }));
+      valueSetters.set(key, (v) => {
+        const obj = v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+        fromInput.value = String(obj.from ?? "");
+        toInput.value = String(obj.to ?? "");
+      });
+      valueResetters.set(key, () => {
+        fromInput.value = String(defaultRange.from ?? "");
+        toInput.value = String(defaultRange.to ?? "");
+      });
+    } else if (xui === "repeater") {
+      // Fase 4 #162: Dynamic repeater control for child rows (e.g. invoice line items)
+      const itemProps: Record<string, any> =
+        prop.items?.properties && typeof prop.items.properties === "object"
+          ? prop.items.properties
+          : {
+              descripcion: { type: "string", title: "Descripción" },
+              cantidad: { type: "number", title: "Cant.", default: 1 },
+              precio: { type: "number", title: "Importe", default: 0 },
+            };
+      const itemKeys = Object.keys(itemProps);
+      const makeEmptyRow = (): Record<string, unknown> => {
+        const r: Record<string, unknown> = {};
+        for (const ik of itemKeys) {
+          const ip = itemProps[ik];
+          r[ik] =
+            ip.default !== undefined
+              ? ip.default
+              : ip.type === "number" || ip.type === "integer"
+                ? 0
+                : "";
+        }
+        return r;
+      };
+
+      const schemaDefault: Array<Record<string, unknown>> = Array.isArray(prop.default)
+        ? prop.default.map((r: any) => ({ ...makeEmptyRow(), ...(r ?? {}) }))
+        : [makeEmptyRow()];
+      let rowsData: Array<Record<string, unknown>> = Array.isArray(initialOverride)
+        ? initialOverride.map((r: any) => ({ ...makeEmptyRow(), ...(r ?? {}) }))
+        : schemaDefault.map((r) => ({ ...r }));
+
+      const wrap = doc.createElement("div");
+      wrap.className = "repeater-wrap stack";
+      wrap.id = inputId;
+      const rowsHost = doc.createElement("div");
+      rowsHost.className = "repeater-rows stack";
+
+      const renderRepeaterRows = () => {
+        rowsHost.replaceChildren();
+        rowsData.forEach((rowObj, rIdx) => {
+          const rowEl = doc.createElement("div");
+          rowEl.className = "repeater-row";
+
+          for (const ik of itemKeys) {
+            const ip = itemProps[ik];
+            const cell = doc.createElement("label");
+            cell.className = "repeater-cell";
+            const lbl = doc.createElement("span");
+            lbl.className = "muted";
+            lbl.textContent = String(ip.title ?? ik);
+            const inp = doc.createElement("input");
+            inp.type =
+              ip.type === "number" || ip.type === "integer"
+                ? "number"
+                : ip.format === "date"
+                  ? "date"
+                  : "text";
+            if (ip.type === "number") inp.step = "any";
+            inp.value = String(rowObj[ik] ?? "");
+            inp.setAttribute("aria-label", `${ip.title ?? ik} fila ${rIdx + 1}`);
+            inp.addEventListener("input", () => {
+              if (ip.type === "integer") rowObj[ik] = parseInt(inp.value, 10) || 0;
+              else if (ip.type === "number") rowObj[ik] = parseFloat(inp.value) || 0;
+              else rowObj[ik] = inp.value;
+              onFieldInteraction(key);
+            });
+            cell.append(lbl, inp);
+            rowEl.appendChild(cell);
+          }
+
+          const ctrls = doc.createElement("div");
+          ctrls.className = "inline-actions repeater-row-actions";
+          const btnUp = doc.createElement("button");
+          btnUp.type = "button";
+          btnUp.className = "btn btn-sm btn-ghost";
+          btnUp.textContent = "↑";
+          btnUp.title = "Subir ítem";
+          btnUp.disabled = rIdx === 0;
+          btnUp.addEventListener("click", () => {
+            if (rIdx <= 0) return;
+            const [item] = rowsData.splice(rIdx, 1);
+            rowsData.splice(rIdx - 1, 0, item);
+            renderRepeaterRows();
+            onFieldInteraction(key);
+          });
+          const btnDown = doc.createElement("button");
+          btnDown.type = "button";
+          btnDown.className = "btn btn-sm btn-ghost";
+          btnDown.textContent = "↓";
+          btnDown.title = "Bajar ítem";
+          btnDown.disabled = rIdx === rowsData.length - 1;
+          btnDown.addEventListener("click", () => {
+            if (rIdx >= rowsData.length - 1) return;
+            const [item] = rowsData.splice(rIdx, 1);
+            rowsData.splice(rIdx + 1, 0, item);
+            renderRepeaterRows();
+            onFieldInteraction(key);
+          });
+          const btnDel = doc.createElement("button");
+          btnDel.type = "button";
+          btnDel.className = "btn btn-sm btn-danger";
+          btnDel.textContent = "×";
+          btnDel.title = "Eliminar ítem";
+          btnDel.addEventListener("click", () => {
+            rowsData.splice(rIdx, 1);
+            renderRepeaterRows();
+            onFieldInteraction(key);
+          });
+          ctrls.append(btnUp, btnDown, btnDel);
+          rowEl.appendChild(ctrls);
+          rowsHost.appendChild(rowEl);
+        });
+      };
+
+      const btnAdd = doc.createElement("button");
+      btnAdd.type = "button";
+      btnAdd.className = "btn btn-sm";
+      btnAdd.textContent = "+ Agregar ítem";
+      btnAdd.addEventListener("click", () => {
+        rowsData.push(makeEmptyRow());
+        renderRepeaterRows();
+        onFieldInteraction(key);
+      });
+
+      renderRepeaterRows();
+      wrap.append(rowsHost, btnAdd);
+      field.appendChild(wrap);
+      fieldInputEls.set(key, wrap);
+      valueReaders.set(key, () => rowsData.map((r) => ({ ...r })));
+      valueSetters.set(key, (v) => {
+        rowsData = Array.isArray(v)
+          ? v.map((r: any) => ({ ...makeEmptyRow(), ...(r ?? {}) }))
+          : [];
+        renderRepeaterRows();
+      });
+      valueResetters.set(key, () => {
+        rowsData = schemaDefault.map((r) => ({ ...r }));
+        renderRepeaterRows();
+      });
     } else if (xui === "currency") {
       // Fase 3 #113: Live es-AR currency input returning a clean numeric value
       const currencyCode = typeof prop["x-currency"] === "string" ? prop["x-currency"] : "ARS";

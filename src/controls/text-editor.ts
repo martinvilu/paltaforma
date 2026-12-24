@@ -546,17 +546,64 @@ export function createMarkdownEditorControl(
     syncPreview();
   };
 
+  // Fase 4 #166: Undo/redo history stack preserving clean Ctrl+Z / Ctrl+Y across toolbar actions
+  interface EditorSnapshot {
+    value: string;
+    start: number;
+    end: number;
+  }
+  const undoStack: EditorSnapshot[] = [];
+  const redoStack: EditorSnapshot[] = [];
+  const pushUndoSnapshot = () => {
+    const snap: EditorSnapshot = {
+      value: textarea.value,
+      start: textarea.selectionStart ?? textarea.value.length,
+      end: textarea.selectionEnd ?? textarea.value.length,
+    };
+    const prev = undoStack[undoStack.length - 1];
+    if (prev && prev.value === snap.value) return;
+    undoStack.push(snap);
+    if (undoStack.length > 80) undoStack.shift();
+    redoStack.length = 0;
+  };
+  const applySnapshot = (snap: EditorSnapshot) => {
+    textarea.value = snap.value;
+    textarea.focus();
+    textarea.setSelectionRange(snap.start, snap.end);
+    onContentChanged();
+  };
+  const replaceRangeWithUndo = (
+    start: number,
+    end: number,
+    replacement: string,
+    nextSelStart: number,
+    nextSelEnd: number
+  ) => {
+    pushUndoSnapshot();
+    textarea.focus();
+    textarea.setSelectionRange(start, end);
+    let usedNative = false;
+    try {
+      if (typeof doc.execCommand === "function") {
+        usedNative = doc.execCommand("insertText", false, replacement);
+      }
+    } catch {
+      usedNative = false;
+    }
+    if (!usedNative) {
+      textarea.value = `${textarea.value.slice(0, start)}${replacement}${textarea.value.slice(end)}`;
+    }
+    textarea.setSelectionRange(nextSelStart, nextSelEnd);
+    onContentChanged();
+  };
+
   const applyWrap = (prefix: string, suffix: string, fallback: string) => {
     const start = textarea.selectionStart ?? textarea.value.length;
     const end = textarea.selectionEnd ?? textarea.value.length;
     const selected = textarea.value.slice(start, end) || fallback;
-    const before = textarea.value.slice(0, start);
-    const after = textarea.value.slice(end);
-    textarea.value = `${before}${prefix}${selected}${suffix}${after}`;
-    textarea.focus();
+    const replacement = `${prefix}${selected}${suffix}`;
     const cursorStart = start + prefix.length;
-    textarea.setSelectionRange(cursorStart, cursorStart + selected.length);
-    onContentChanged();
+    replaceRangeWithUndo(start, end, replacement, cursorStart, cursorStart + selected.length);
   };
 
   const actions: Array<{ label: string; title: string; run: () => void }> = [
@@ -586,6 +633,57 @@ export function createMarkdownEditorControl(
     toolbar.appendChild(btn);
   }
 
+  // Fase 4 #168: Guided N×M Markdown table inserter
+  const tablePickerWrap = doc.createElement("details");
+  tablePickerWrap.className = "md-table-picker";
+  const tableSum = doc.createElement("summary");
+  tableSum.className = "btn btn-sm";
+  tableSum.textContent = "Tabla";
+  tableSum.title = "Insertar tabla Markdown (N×M)";
+  const tablePop = doc.createElement("div");
+  tablePop.className = "md-table-popover inline-actions";
+  const colsIn = doc.createElement("input");
+  colsIn.type = "number";
+  colsIn.min = "1";
+  colsIn.max = "8";
+  colsIn.value = "3";
+  colsIn.style.width = "52px";
+  colsIn.setAttribute("aria-label", "Columnas de la tabla");
+  const rowsIn = doc.createElement("input");
+  rowsIn.type = "number";
+  rowsIn.min = "1";
+  rowsIn.max = "12";
+  rowsIn.value = "2";
+  rowsIn.style.width = "52px";
+  rowsIn.setAttribute("aria-label", "Filas de la tabla");
+  const btnInsertTable = doc.createElement("button");
+  btnInsertTable.type = "button";
+  btnInsertTable.className = "btn btn-sm btn-primary";
+  btnInsertTable.textContent = "Insertar";
+  btnInsertTable.addEventListener("click", () => {
+    const cCount = Math.max(1, Math.min(8, parseInt(colsIn.value, 10) || 3));
+    const rCount = Math.max(1, Math.min(12, parseInt(rowsIn.value, 10) || 2));
+    const hdr = `| ${Array.from({ length: cCount }, (_, i) => `Col ${i + 1}`).join(" | ")} |`;
+    const sep = `| ${Array.from({ length: cCount }, () => "---").join(" | ")} |`;
+    const bodyRows = Array.from(
+      { length: rCount },
+      () => `| ${Array.from({ length: cCount }, () => "dato").join(" | ")} |`
+    );
+    const mdTable = `\n${[hdr, sep, ...bodyRows].join("\n")}\n`;
+    const pos = textarea.selectionStart ?? textarea.value.length;
+    replaceRangeWithUndo(pos, textarea.selectionEnd ?? pos, mdTable, pos + 1, pos + mdTable.length);
+    tablePickerWrap.open = false;
+  });
+  tablePop.append(
+    doc.createTextNode("Cols:"),
+    colsIn,
+    doc.createTextNode("Filas:"),
+    rowsIn,
+    btnInsertTable
+  );
+  tablePickerWrap.append(tableSum, tablePop);
+  toolbar.appendChild(tablePickerWrap);
+
   const spacer = doc.createElement("span");
   spacer.className = "toolbar-spacer";
   toolbar.appendChild(spacer);
@@ -595,10 +693,11 @@ export function createMarkdownEditorControl(
   modeGroup.setAttribute("role", "group");
   modeGroup.setAttribute("aria-label", "Modo de vista");
 
+  // Fase 4 #167: Clear 3-mode selector (Solo escritura / Dividida / Solo lectura)
   const modeDefs: Array<{ id: MarkdownEditorMode; label: string }> = [
-    { id: "edit", label: "Editar" },
+    { id: "edit", label: "Solo escritura" },
     { id: "split", label: "Dividida" },
-    { id: "preview", label: "Vista previa" },
+    { id: "preview", label: "Solo lectura" },
   ];
   const modeButtons = new Map<MarkdownEditorMode, HTMLButtonElement>();
 
@@ -670,9 +769,7 @@ export function createMarkdownEditorControl(
         return `> ${ln}`;
       })
       .join("\n");
-    textarea.value = `${val.slice(0, lineStart)}${transformed}${val.slice(lineEnd)}`;
-    textarea.setSelectionRange(lineStart, lineStart + transformed.length);
-    onContentChanged();
+    replaceRangeWithUndo(lineStart, lineEnd, transformed, lineStart, lineStart + transformed.length);
   };
 
   // #31 Synchronized scroll from textarea to preview in split mode
@@ -755,6 +852,29 @@ export function createMarkdownEditorControl(
 
     if (e.ctrlKey || e.metaKey) {
       const k = e.key.toLowerCase();
+      // Fase 4 #166: Undo / Redo for toolbar-driven edits
+      if (k === "z" && !e.shiftKey && undoStack.length > 0) {
+        e.preventDefault();
+        redoStack.push({
+          value: textarea.value,
+          start: textarea.selectionStart ?? textarea.value.length,
+          end: textarea.selectionEnd ?? textarea.value.length,
+        });
+        const prev = undoStack.pop()!;
+        applySnapshot(prev);
+        return;
+      }
+      if ((k === "y" || (k === "z" && e.shiftKey)) && redoStack.length > 0) {
+        e.preventDefault();
+        undoStack.push({
+          value: textarea.value,
+          start: textarea.selectionStart ?? textarea.value.length,
+          end: textarea.selectionEnd ?? textarea.value.length,
+        });
+        const next = redoStack.pop()!;
+        applySnapshot(next);
+        return;
+      }
       if (e.shiftKey && (e.key === "7" || e.code === "Digit7")) {
         e.preventDefault();
         prefixSelectedLines("ol");

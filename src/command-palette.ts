@@ -103,6 +103,28 @@ export function normalizeForSearch(text: string): string {
     .toLowerCase();
 }
 
+/** Fase 4 #157: Extracts word initials for acronym matching (e.g. "Estudio & Facturación" -> "ef"). */
+export function extractInitials(text: string): string {
+  return normalizeForSearch(text)
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 0)
+    .map((w) => w[0])
+    .join("");
+}
+
+export function matchesInitials(label: string, queryTerm: string): boolean {
+  if (queryTerm.length < 2 || !/^[a-z0-9]+$/.test(queryTerm)) return false;
+  const initials = extractInitials(label);
+  if (!initials) return false;
+  if (initials.includes(queryTerm)) return true;
+  // Subsequence match on initials (e.g. "ec" matches "Estudio y Comprobantes")
+  let qi = 0;
+  for (let i = 0; i < initials.length && qi < queryTerm.length; i += 1) {
+    if (initials[i] === queryTerm[qi]) qi += 1;
+  }
+  return qi === queryTerm.length;
+}
+
 export function filterPaletteCommands(
   commands: PaletteCommand[],
   query: string,
@@ -149,7 +171,7 @@ export function filterPaletteCommands(
       const haystack = normalizeForSearch(
         [cmd.label, cmd.subtitle ?? "", cmd.category, ...(cmd.keywords ?? [])].join(" ")
       );
-      return terms.every((t) => haystack.includes(t));
+      return terms.every((t) => haystack.includes(t) || matchesInitials(cmd.label, t));
     });
   }
 

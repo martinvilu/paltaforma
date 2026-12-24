@@ -132,16 +132,36 @@ export interface StackedSeries {
   color?: string;
 }
 
+export interface ScatterPoint {
+  x: number;
+  y: number;
+  label?: string;
+  color?: string;
+}
+
 export interface ChartSpec {
-  chart_type: "bar" | "bar-horizontal" | "line" | "donut" | "stacked_bar" | "stacked_area";
+  chart_type:
+    | "bar"
+    | "bar-horizontal"
+    | "line"
+    | "donut"
+    | "stacked_bar"
+    | "stacked_area"
+    | "scatter"
+    | "combo";
   title?: string;
   unit?: string;
+  x_label?: string;
+  y_label?: string;
   target?: number;
   target_label?: string;
   show_values?: boolean;
   data?: ChartDatum[];
   labels?: string[];
   values?: number[];
+  line_values?: number[];
+  line_label?: string;
+  points?: ScatterPoint[];
   series?: StackedSeries[];
 }
 
@@ -214,6 +234,215 @@ export function renderChart(
     spec.series.length > 0 &&
     Array.isArray(spec.labels) &&
     spec.labels.length > 0;
+
+  // Fase 4 #194: Hidden accessible data table for screen readers alongside SVG charts
+  const appendSrChartTable = (headers: string[], tableRows: Array<Array<string | number>>) => {
+    const srTbl = doc.createElement("table");
+    srTbl.className = "sr-only chart-sr-table";
+    const cap = doc.createElement("caption");
+    cap.textContent = spec.title ?? "Tabla de datos del gráfico";
+    srTbl.appendChild(cap);
+    const thd = doc.createElement("thead");
+    const htr = doc.createElement("tr");
+    for (const h of headers) {
+      const th = doc.createElement("th");
+      th.scope = "col";
+      th.textContent = h;
+      htr.appendChild(th);
+    }
+    thd.appendChild(htr);
+    const tbd = doc.createElement("tbody");
+    for (const r of tableRows) {
+      const tr = doc.createElement("tr");
+      for (const cell of r) {
+        const td = doc.createElement("td");
+        td.textContent = String(cell);
+        tr.appendChild(td);
+      }
+      tbd.appendChild(tr);
+    }
+    srTbl.append(thd, tbd);
+    card.appendChild(srTbl);
+  };
+
+  // Fase 4 #169: Scatter chart (X vs Y correlation)
+  if (spec.chart_type === "scatter") {
+    const pts = (spec.points ?? []).filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+    if (pts.length === 0) {
+      const empty = doc.createElement("p");
+      empty.className = "muted";
+      empty.textContent = "Sin puntos para graficar.";
+      card.appendChild(empty);
+      return card;
+    }
+    const width = 520;
+    const height = 240;
+    const padL = 48;
+    const padR = 20;
+    const padT = 18;
+    const padB = 36;
+    const plotW = width - padL - padR;
+    const plotH = height - padT - padB;
+    const minX = Math.min(...pts.map((p) => p.x));
+    const maxX = Math.max(...pts.map((p) => p.x), minX + 1);
+    const minY = Math.min(...pts.map((p) => p.y), 0);
+    const maxY = Math.max(...pts.map((p) => p.y), minY + 1);
+    const svg = svgEl(doc, "svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      class: "chart-svg",
+      role: "img",
+      "aria-label": `${spec.title ?? "Gráfico de dispersión"} (${pts.length} puntos)`,
+    });
+    for (let step = 0; step <= 4; step++) {
+      const y = padT + (plotH * step) / 4;
+      svg.appendChild(
+        svgEl(doc, "line", { x1: padL, y1: y, x2: width - padR, y2: y, class: "chart-grid" })
+      );
+      const lbl = svgEl(doc, "text", {
+        x: padL - 6,
+        y: y + 4,
+        "text-anchor": "end",
+        class: "chart-axis-label",
+      });
+      lbl.textContent = String(Math.round(maxY - ((maxY - minY) * step) / 4));
+      svg.appendChild(lbl);
+    }
+    pts.forEach((pt, idx) => {
+      const cx = padL + ((pt.x - minX) / (maxX - minX)) * plotW;
+      const cy = padT + plotH - ((pt.y - minY) / (maxY - minY)) * plotH;
+      const c = svgEl(doc, "circle", {
+        cx,
+        cy,
+        r: 5,
+        fill: pt.color ?? CHART_PALETTE[idx % CHART_PALETTE.length],
+        class: "chart-point",
+        tabindex: 0,
+      });
+      const tip = `${pt.label ?? `Punto ${idx + 1}`}: (${pt.x}, ${pt.y})`;
+      c.addEventListener("mouseenter", () => showTip(tip));
+      c.addEventListener("focus", () => showTip(tip));
+      c.addEventListener("mouseleave", hideTip);
+      c.addEventListener("blur", hideTip);
+      svg.appendChild(c);
+    });
+    if (spec.x_label) {
+      const xl = svgEl(doc, "text", {
+        x: padL + plotW / 2,
+        y: height - 8,
+        "text-anchor": "middle",
+        class: "chart-axis-label",
+      });
+      xl.textContent = spec.x_label;
+      svg.appendChild(xl);
+    }
+    card.append(svg, tooltip);
+    appendSrChartTable(
+      [spec.x_label ?? "X", spec.y_label ?? "Y", "Etiqueta"],
+      pts.map((p, i) => [p.x, p.y, p.label ?? `Punto ${i + 1}`])
+    );
+    return card;
+  }
+
+  // Fase 4 #169: Combo chart (Bars + Overlay Line)
+  if (spec.chart_type === "combo" && data.length > 0 && Array.isArray(spec.line_values)) {
+    const lineVals = spec.line_values.map((v) => Number(v) || 0);
+    const width = 520;
+    const height = 240;
+    const padL = 44;
+    const padR = 20;
+    const padT = 18;
+    const padB = 34;
+    const plotW = width - padL - padR;
+    const plotH = height - padT - padB;
+    const maxVal = Math.max(...data.map((d) => Math.max(0, d.value)), ...lineVals, 1);
+    const unitStr = spec.unit ? ` ${spec.unit}` : "";
+    const svg = svgEl(doc, "svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      class: "chart-svg",
+      role: "img",
+      "aria-label": `${spec.title ?? "Gráfico combinado barras y línea"} (${data.length} períodos)`,
+    });
+    for (let step = 0; step <= 4; step++) {
+      const y = padT + (plotH * step) / 4;
+      svg.appendChild(
+        svgEl(doc, "line", { x1: padL, y1: y, x2: width - padR, y2: y, class: "chart-grid" })
+      );
+      const lbl = svgEl(doc, "text", {
+        x: padL - 6,
+        y: y + 4,
+        "text-anchor": "end",
+        class: "chart-axis-label",
+      });
+      lbl.textContent = String(Math.round(maxVal * (1 - step / 4)));
+      svg.appendChild(lbl);
+    }
+    const slotW = plotW / data.length;
+    const barW = Math.max(12, Math.min(44, slotW * 0.56));
+    const linePts: Array<{ x: number; y: number; v: number; lbl: string }> = [];
+    data.forEach((d, idx) => {
+      const bx = padL + idx * slotW + (slotW - barW) / 2;
+      const bh = (Math.max(0, d.value) / maxVal) * plotH;
+      const by = padT + plotH - bh;
+      const rect = svgEl(doc, "rect", {
+        x: bx,
+        y: by,
+        width: barW,
+        height: Math.max(1, bh),
+        fill: d.color ?? CHART_PALETTE[0],
+        class: "chart-bar",
+      });
+      rect.addEventListener("mouseenter", () => showTip(`${d.label}: ${d.value}${unitStr}`));
+      rect.addEventListener("mouseleave", hideTip);
+      svg.appendChild(rect);
+
+      const lv = lineVals[idx] ?? 0;
+      const cx = bx + barW / 2;
+      const cy = padT + plotH - (Math.max(0, lv) / maxVal) * plotH;
+      linePts.push({ x: cx, y: cy, v: lv, lbl: d.label });
+
+      const xLbl = svgEl(doc, "text", {
+        x: cx,
+        y: height - 10,
+        "text-anchor": "middle",
+        class: "chart-axis-label",
+      });
+      xLbl.textContent = d.label;
+      svg.appendChild(xLbl);
+    });
+    if (linePts.length > 0) {
+      svg.appendChild(
+        svgEl(doc, "polyline", {
+          fill: "none",
+          stroke: CHART_PALETTE[1],
+          "stroke-width": 2.5,
+          points: linePts.map((p) => `${p.x},${p.y}`).join(" "),
+        })
+      );
+      for (const p of linePts) {
+        const dot = svgEl(doc, "circle", {
+          cx: p.x,
+          cy: p.y,
+          r: 4.5,
+          fill: CHART_PALETTE[1],
+          class: "chart-point",
+        });
+        dot.addEventListener("mouseenter", () =>
+          showTip(`${p.lbl} · ${spec.line_label ?? "Línea"}: ${p.v}${unitStr}`)
+        );
+        dot.addEventListener("mouseleave", hideTip);
+        svg.appendChild(dot);
+      }
+    }
+    const leg = doc.createElement("div");
+    leg.className = "chart-legend inline-actions";
+    leg.textContent = `■ Barras · ● ${spec.line_label ?? "Línea de referencia"}`;
+    card.append(svg, leg, tooltip);
+    appendSrChartTable(
+      ["Etiqueta", "Barras", spec.line_label ?? "Línea"],
+      data.map((d, i) => [d.label, `${d.value}${unitStr}`, `${lineVals[i] ?? 0}${unitStr}`])
+    );
+    return card;
+  }
 
   if (data.length === 0 && !hasStackedSeries) {
     // Fase 1 #19: Friendly empty-state visual for charts with no data
@@ -663,6 +892,7 @@ export function renderChart(
   });
 
   const hiddenBars = new Set<number>();
+  let zoomLastN = 0; // Fase 4 #170: 0 = all points, > 0 = last N points on line charts
   const legendUl = doc.createElement("ul");
   legendUl.className = "chart-legend";
   legendUl.style.display = "flex";
@@ -673,7 +903,11 @@ export function renderChart(
     svg.replaceChildren();
     legendUl.replaceChildren();
 
-    const visibleItems = data
+    const slicedData =
+      spec.chart_type === "line" && zoomLastN > 0 && data.length > zoomLastN
+        ? data.slice(-zoomLastN)
+        : data;
+    const visibleItems = slicedData
       .map((d, idx) => ({ d, idx }))
       .filter(({ idx }) => !hiddenBars.has(idx));
 
@@ -855,11 +1089,40 @@ export function renderChart(
     }
   };
 
+  // Fase 4 #170: Temporal zoom / last-N filter on line charts
+  if (spec.chart_type === "line" && data.length > 3) {
+    const zoomBar = doc.createElement("div");
+    zoomBar.className = "inline-actions chart-zoom-bar";
+    zoomBar.setAttribute("role", "group");
+    zoomBar.setAttribute("aria-label", "Zoom temporal del gráfico");
+    const optsN = [0, 3, 5, 10].filter((n) => n === 0 || n < data.length);
+    for (const n of optsN) {
+      const b = doc.createElement("button");
+      b.type = "button";
+      b.className = "btn btn-sm btn-ghost";
+      b.textContent = n === 0 ? "Todos" : `Últimos ${n}`;
+      b.setAttribute("aria-pressed", n === 0 ? "true" : "false");
+      b.addEventListener("click", () => {
+        zoomLastN = n;
+        for (const sib of Array.from(zoomBar.querySelectorAll("button"))) {
+          sib.setAttribute("aria-pressed", sib === b ? "true" : "false");
+        }
+        drawCartesian();
+      });
+      zoomBar.appendChild(b);
+    }
+    headBar.appendChild(zoomBar);
+  }
+
   drawCartesian();
   attachDownloadBtn(svg);
   card.append(svg);
   if (data.length > 1) card.appendChild(legendUl);
   card.appendChild(tooltip);
+  appendSrChartTable(
+    ["Etiqueta", "Valor"],
+    data.map((d) => [d.label, `${d.value}${unit}`])
+  );
   return card;
 }
 
@@ -1013,6 +1276,13 @@ export interface TableColumnDef {
   currency?: string;
   align?: "left" | "right" | "center";
   summary?: "sum" | "avg";
+  badge_map?: Record<string, "positive" | "warning" | "danger" | "neutral">;
+}
+
+export interface RowStyleRule {
+  column: number | string;
+  equals: string | number | boolean;
+  tone: "positive" | "warning" | "danger" | "neutral";
 }
 
 export type TableColumnSpec = string | TableColumnDef;
@@ -1027,6 +1297,9 @@ export interface RowActionSpec {
 export interface SortableTableOptions {
   searchable?: boolean;
   storageKey?: string;
+  stickyFirstColumn?: boolean;
+  rowStyle?: RowStyleRule[];
+  badgeMap?: Record<string, "positive" | "warning" | "danger" | "neutral">;
   rowActions?: RowActionSpec[];
   bulkActions?: RowActionSpec[];
   onRowAction?: (action: string, payload: Record<string, unknown>) => void | Promise<void>;
@@ -1523,6 +1796,22 @@ export function renderSortableTable(
     toolsRight.appendChild(btnExportCsv);
   }
 
+  // Fase 4 #164: Sticky first column toggle for wide tables with horizontal scroll
+  if (colDefs.length > 2) {
+    let stickyOn = Boolean(opts?.stickyFirstColumn);
+    const btnSticky = doc.createElement("button");
+    btnSticky.type = "button";
+    btnSticky.className = "btn btn-sm";
+    btnSticky.textContent = "Fijar 1ª col.";
+    btnSticky.setAttribute("aria-pressed", stickyOn ? "true" : "false");
+    btnSticky.addEventListener("click", () => {
+      stickyOn = !stickyOn;
+      table.classList.toggle("is-sticky-first-col", stickyOn);
+      btnSticky.setAttribute("aria-pressed", stickyOn ? "true" : "false");
+    });
+    toolsRight.appendChild(btnSticky);
+  }
+
   toolbar.appendChild(toolsRight);
   wrapper.appendChild(toolbar);
   if (hasBulk) wrapper.appendChild(bulkBar);
@@ -1533,7 +1822,7 @@ export function renderSortableTable(
   region.tabIndex = 0;
 
   const table = doc.createElement("table");
-  table.className = "data-table";
+  table.className = opts?.stickyFirstColumn ? "data-table is-sticky-first-col" : "data-table";
   const captionId = `tbl_cap_${Math.random().toString(36).slice(2, 8)}`;
   const caption = doc.createElement("caption");
   caption.id = captionId;
@@ -1612,7 +1901,26 @@ export function renderSortableTable(
       const td = doc.createElement("td");
       const raw = row[i];
       const formatted = formatCellValue(raw, col);
-      td.textContent = formatted;
+
+      // Fase 4 #165: Declarative conditional cell badge_map (accessible non-color-only symbols)
+      const colBadgeMap = col.badge_map ?? opts?.badgeMap;
+      const badgeTone = colBadgeMap ? colBadgeMap[formatted] : undefined;
+      if (badgeTone) {
+        const badge = doc.createElement("span");
+        badge.className = `cell-badge tone-${badgeTone}`;
+        const sym =
+          badgeTone === "positive"
+            ? "✓ "
+            : badgeTone === "warning"
+              ? "⚠ "
+              : badgeTone === "danger"
+                ? "✗ "
+                : "• ";
+        badge.textContent = `${sym}${formatted}`;
+        td.appendChild(badge);
+      } else {
+        td.textContent = formatted;
+      }
       if (typeof raw === "number") {
         td.dataset.value = String(raw);
       }
@@ -1712,6 +2020,19 @@ export function renderSortableTable(
 
     tr.appendChild(actTd);
     tbody.appendChild(tr);
+    // Fase 4 #165: Declarative conditional row_style rules
+    if (opts?.rowStyle && opts.rowStyle.length > 0) {
+      for (const rule of opts.rowStyle) {
+        const targetColIdx =
+          typeof rule.column === "number"
+            ? rule.column
+            : colDefs.findIndex((c) => c.key === rule.column || c.label === rule.column);
+        if (targetColIdx >= 0 && row[targetColIdx] === rule.equals) {
+          tr.classList.add(`row-tone-${rule.tone}`);
+        }
+      }
+    }
+
     rowRecords.push({ rowIdx, row, tr, cb: rowCb });
   });
 
@@ -1794,10 +2115,26 @@ export function renderSortableTable(
     headRow.appendChild(thSel);
   }
 
+  // Fase 4 #163: Load persisted column widths per table storageKey
+  const colWidthsKey = opts?.storageKey ? `palta_col_widths:${opts.storageKey}` : null;
+  const savedWidths: Record<string, number> = (() => {
+    if (!colWidthsKey) return {};
+    try {
+      const raw = globalThis.localStorage?.getItem(colWidthsKey);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  })();
+
   colDefs.forEach((col, idx) => {
     const th = doc.createElement("th");
     th.scope = "col";
     th.dataset.type = colTypes[idx];
+    const savedW = savedWidths[String(idx)];
+    if (typeof savedW === "number" && savedW >= 50) {
+      th.style.width = `${savedW}px`;
+    }
     if (col.align === "right" || colTypes[idx] === "number") {
       th.classList.add("cell-num");
     }
@@ -1808,7 +2145,36 @@ export function renderSortableTable(
     btn.textContent = col.label;
     btn.addEventListener("click", () => sortBy(btn));
 
-    th.appendChild(btn);
+    const resizer = doc.createElement("span");
+    resizer.className = "col-resize-handle";
+    resizer.setAttribute("aria-hidden", "true");
+    resizer.title = "Arrastrá para redimensionar esta columna";
+    resizer.addEventListener("mousedown", (ev: MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const startX = ev.clientX;
+      const startW = th.getBoundingClientRect().width || 120;
+      const onMove = (mv: MouseEvent) => {
+        const nextW = Math.max(56, Math.round(startW + (mv.clientX - startX)));
+        th.style.width = `${nextW}px`;
+        savedWidths[String(idx)] = nextW;
+      };
+      const onUp = () => {
+        doc.removeEventListener("mousemove", onMove);
+        doc.removeEventListener("mouseup", onUp);
+        if (colWidthsKey) {
+          try {
+            globalThis.localStorage?.setItem(colWidthsKey, JSON.stringify(savedWidths));
+          } catch {
+            // ignore
+          }
+        }
+      };
+      doc.addEventListener("mousemove", onMove);
+      doc.addEventListener("mouseup", onUp);
+    });
+
+    th.append(btn, resizer);
     headRow.appendChild(th);
   });
 
@@ -1924,6 +2290,10 @@ export function renderVisualizationBlock(
           block.rows ?? [],
           {
             ...tableOpts,
+            stickyFirstColumn:
+              block.sticky_first_column ?? block.stickyFirstColumn ?? tableOpts?.stickyFirstColumn,
+            rowStyle: block.row_style ?? block.rowStyle ?? tableOpts?.rowStyle,
+            badgeMap: block.badge_map ?? block.badgeMap ?? tableOpts?.badgeMap,
             rowActions: block.row_actions ?? tableOpts?.rowActions,
           }
         )
