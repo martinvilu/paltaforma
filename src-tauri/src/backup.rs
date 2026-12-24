@@ -1018,6 +1018,281 @@ pub fn rekey_appbackup(
     }))
 }
 
+/// Fase 6 #273: Rotates auto-backup files for a prefix keeping between 2 and 30 newest copies.
+pub fn rotate_auto_backups(backup_dir: &Path, prefix: &str, retention: u8) -> usize {
+    let keep = (retention.clamp(2, 30)) as usize;
+    let mut autos: Vec<PathBuf> = fs::read_dir(backup_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix) && n.ends_with(".appbackup"))
+        })
+        .collect();
+    autos.sort();
+    let mut removed = 0usize;
+    while autos.len() > keep {
+        if fs::remove_file(&autos[0]).is_ok() {
+            removed += 1;
+        }
+        autos.remove(0);
+    }
+    removed
+}
+
+/// Fase 6 #275: Structured and Markdown diff report comparing two `.appbackup` files.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupDiffReport {
+    pub file_a: String,
+    pub file_b: String,
+    pub module_a: String,
+    pub module_b: String,
+    pub profile_a: String,
+    pub profile_b: String,
+    pub created_a: String,
+    pub created_b: String,
+    pub encrypted_a: bool,
+    pub encrypted_b: bool,
+    pub added_entries: Vec<String>,
+    pub removed_entries: Vec<String>,
+    pub changed_entries: Vec<String>,
+    pub db_row_deltas: BTreeMap<String, (i64, i64, i64)>,
+    pub markdown: String,
+}
+
+type BackupEntriesSummary = (
+    BackupMetadata,
+    bool,
+    BTreeMap<String, (u64, String)>,
+    BTreeMap<String, i64>,
+);
+
+fn read_backup_entries_summary(
+    path: &Path,
+    passphrase: Option<&str>,
+) -> HostResult<BackupEntriesSummary> {
+    let raw_bytes = fs::read(path)
+        .map_err(|_| HostError::not_found("No se pudo abrir el archivo .appbackup."))?;
+    let encrypted = raw_bytes.len() > ENC_HEADER_LEN && &raw_bytes[..8] == ENC_MAGIC;
+    let plain_zip = if encrypted {
+        let pass = passphrase.ok_or_else(|| {
+            HostError::invalid_params(
+                "Uno de los respaldos está cifrado; ingresá su contraseña para compararlo.",
+            )
+        })?;
+        decrypt_backup_bytes(&raw_bytes, pass)?
+    } else {
+        raw_bytes
+    };
+
+    let mut inner = ZipArchive::new(Cursor::new(plain_zip))
+        .map_err(|_| HostError::invalid_params("Contenido interno .appbackup inválido."))?;
+    let meta: BackupMetadata = {
+        let mut mf = inner
+            .by_name("backup.json")
+            .map_err(|_| HostError::invalid_params("Falta backup.json en el respaldo."))?;
+        let mut s = String::new();
+        mf.read_to_string(&mut s)
+            .map_err(|_| HostError::invalid_params("backup.json ilegible."))?;
+        serde_json::from_str(&s)
+            .map_err(|_| HostError::invalid_params("backup.json con formato inválido."))?
+    };
+
+    let mut entries_map: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    let mut db_rows: BTreeMap<String, i64> = BTreeMap::new();
+
+    for i in 0..inner.len() {
+        let mut e = inner
+            .by_index(i)
+            .map_err(|_| HostError::backend("Error leyendo entrada del respaldo."))?;
+        if e.is_dir() {
+            continue;
+        }
+        let name = e.name().to_string();
+        let mut bytes = Vec::new();
+        e.read_to_end(&mut bytes)
+            .map_err(|_| HostError::backend("Error leyendo archivo dentro del respaldo."))?;
+        let hash = hex::encode(Sha256::digest(&bytes));
+        entries_map.insert(name.clone(), (bytes.len() as u64, hash));
+
+        if name.starts_with("db/") && name.ends_with(".db") {
+            let db_file = name.trim_start_matches("db/").to_string();
+            let tmp_path = std::env::temp_dir().join(format!(
+                "paltaforma-diff-{}-{}-{}.db",
+                std::process::id(),
+                i,
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            if fs::write(&tmp_path, &bytes).is_ok() {
+                if let Ok(conn) = rusqlite::Connection::open_with_flags(
+                    &tmp_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                ) {
+                    if let Ok(mut st) = conn.prepare(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                    ) {
+                        let tables: Vec<String> = st
+                            .query_map([], |r| r.get::<_, String>(0))
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .collect();
+                        for tbl in tables {
+                            let esc = tbl.replace('"', "\"\"");
+                            let cnt: i64 = conn
+                                .query_row(
+                                    &format!("SELECT COUNT(*) FROM \"{esc}\""),
+                                    [],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(0);
+                            db_rows.insert(format!("{db_file}::{tbl}"), cnt);
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
+    }
+
+    Ok((meta, encrypted, entries_map, db_rows))
+}
+
+pub fn diff_appbackups(
+    path_a: &Path,
+    pass_a: Option<&str>,
+    path_b: &Path,
+    pass_b: Option<&str>,
+) -> HostResult<BackupDiffReport> {
+    let (meta_a, enc_a, map_a, rows_a) = read_backup_entries_summary(path_a, pass_a)?;
+    let (meta_b, enc_b, map_b, rows_b) = read_backup_entries_summary(path_b, pass_b)?;
+
+    let mut added_entries = Vec::new();
+    let mut removed_entries = Vec::new();
+    let mut changed_entries = Vec::new();
+
+    for (k, (_, ha)) in &map_a {
+        if k == "backup.json" {
+            continue;
+        }
+        match map_b.get(k) {
+            None => removed_entries.push(k.clone()),
+            Some((_, hb)) if hb != ha => changed_entries.push(k.clone()),
+            _ => {}
+        }
+    }
+    for k in map_b.keys() {
+        if k != "backup.json" && !map_a.contains_key(k) {
+            added_entries.push(k.clone());
+        }
+    }
+
+    let mut db_row_deltas: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
+    let mut all_tables: std::collections::BTreeSet<String> = rows_a.keys().cloned().collect();
+    all_tables.extend(rows_b.keys().cloned());
+    for tbl in all_tables {
+        let a = *rows_a.get(&tbl).unwrap_or(&0);
+        let b = *rows_b.get(&tbl).unwrap_or(&0);
+        db_row_deltas.insert(tbl, (a, b, b - a));
+    }
+
+    let file_a = path_a
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("respaldo-a.appbackup")
+        .to_string();
+    let file_b = path_b
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("respaldo-b.appbackup")
+        .to_string();
+
+    let mut md = String::new();
+    md.push_str("# Informe de comparación de respaldos `.appbackup`\n\n");
+    md.push_str(&format!(
+        "- **Respaldo A:** `{}` (`{}` / perfil `{}` · {} · {})\n",
+        file_a,
+        meta_a.module_id,
+        meta_a.profile_id,
+        meta_a.created_at,
+        if enc_a { "cifrado" } else { "sin cifrar" }
+    ));
+    md.push_str(&format!(
+        "- **Respaldo B:** `{}` (`{}` / perfil `{}` · {} · {})\n\n",
+        file_b,
+        meta_b.module_id,
+        meta_b.profile_id,
+        meta_b.created_at,
+        if enc_b { "cifrado" } else { "sin cifrar" }
+    ));
+
+    md.push_str("## Tablas SQLite (registros)\n\n");
+    if db_row_deltas.is_empty() {
+        md.push_str("_Sin tablas SQLite comparables._\n\n");
+    } else {
+        md.push_str(
+            "| Tabla | Respaldo A | Respaldo B | Diferencia |\n| --- | ---: | ---: | ---: |\n",
+        );
+        for (tbl, (a, b, d)) in &db_row_deltas {
+            let sign = if *d > 0 { "+" } else { "" };
+            md.push_str(&format!("| `{tbl}` | {a} | {b} | {sign}{d} |\n"));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## Archivos del paquete\n\n");
+    md.push_str(&format!(
+        "- Agregados ({}): {}\n",
+        added_entries.len(),
+        if added_entries.is_empty() {
+            "ninguno".to_string()
+        } else {
+            added_entries.join(", ")
+        }
+    ));
+    md.push_str(&format!(
+        "- Eliminados ({}): {}\n",
+        removed_entries.len(),
+        if removed_entries.is_empty() {
+            "ninguno".to_string()
+        } else {
+            removed_entries.join(", ")
+        }
+    ));
+    md.push_str(&format!(
+        "- Modificados ({}): {}\n",
+        changed_entries.len(),
+        if changed_entries.is_empty() {
+            "ninguno".to_string()
+        } else {
+            changed_entries.join(", ")
+        }
+    ));
+
+    Ok(BackupDiffReport {
+        file_a,
+        file_b,
+        module_a: meta_a.module_id,
+        module_b: meta_b.module_id,
+        profile_a: meta_a.profile_id,
+        profile_b: meta_b.profile_id,
+        created_a: meta_a.created_at,
+        created_b: meta_b.created_at,
+        encrypted_a: enc_a,
+        encrypted_b: enc_b,
+        added_entries,
+        removed_entries,
+        changed_entries,
+        db_row_deltas,
+        markdown: md,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1278,5 +1553,30 @@ mod tests {
                 .unwrap()
                 .unlocked
         );
+
+        // Fase 6 #273: Configurable retention rotation (2..=30)
+        for i in 1..=5 {
+            let p = auto_dir.join(format!(
+                "{mod_id}-{DEFAULT_PROFILE_ID}-auto-20261224T00000{i}Z.appbackup"
+            ));
+            fs::copy(&backup_zip, &p).unwrap();
+        }
+        let removed = rotate_auto_backups(
+            &auto_dir,
+            &format!("{mod_id}-{DEFAULT_PROFILE_ID}-auto-"),
+            3,
+        );
+        assert!(removed >= 2);
+
+        // Fase 6 #275: Readable diff report between two .appbackup archives
+        let backup_b = dir.path().join("perfil-b.appbackup");
+        create_appbackup_for_profile(&paths, mod_id, DEFAULT_PROFILE_ID, &backup_b, None).unwrap();
+        let diff = diff_appbackups(&backup_zip, None, &backup_b, None).unwrap();
+        assert_eq!(
+            diff.db_row_deltas.get("principal.db::mov"),
+            Some(&(2, 3, 1))
+        );
+        assert!(diff.markdown.contains("principal.db::mov"));
+        assert!(diff.markdown.contains("+1"));
     }
 }

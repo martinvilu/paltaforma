@@ -13,9 +13,10 @@ pub mod registry;
 
 use crate::backup::{
     attach_live_row_counts, check_latest_auto_backup_health, create_appbackup_for_profile,
-    delete_auto_backup_passphrase, get_auto_backup_passphrase, inspect_appbackup, rekey_appbackup,
-    restore_appbackup_for_profile, restore_appbackup_selective, set_auto_backup_passphrase,
-    write_sha256_sidecar, BackupInspection, BackupMetadata, RestoreSelection,
+    delete_auto_backup_passphrase, diff_appbackups, get_auto_backup_passphrase, inspect_appbackup,
+    rekey_appbackup, restore_appbackup_for_profile, restore_appbackup_selective,
+    rotate_auto_backups, set_auto_backup_passphrase, write_sha256_sidecar, BackupDiffReport,
+    BackupInspection, BackupMetadata, RestoreSelection,
 };
 use crate::bootstrap::{
     check_bootstrap_status, run_bootstrap, verify_runtime_integrity, BootstrapStatus,
@@ -36,8 +37,8 @@ use crate::deeplink::{
 };
 use crate::error::{CapabilityRequest, CapabilityResponse, HostError};
 use crate::installer::{
-    confirm_install_local_zip, inspect_local_zip, install_or_reload_local_dir, uninstall_module,
-    InstallInspection,
+    build_module_about_info, confirm_install_local_zip, inspect_local_zip,
+    install_or_reload_local_dir, uninstall_module, InstallInspection, ModuleAboutInfo,
 };
 use crate::logger::{log_event, read_host_log_tail};
 use crate::manifest::ModuleManifest;
@@ -52,27 +53,30 @@ use crate::plugins::files::{
     list_granted_folders_for_profile, list_private_files_for_profile,
     read_private_file_for_profile, read_private_file_preview_for_profile,
     read_private_image_preview_for_profile, rename_granted_folder_for_profile,
-    resolve_granted_folder_path, revoke_granted_folder_for_profile, PersistentFolderStatus,
-    PrivateFileInfo,
+    resolve_granted_folder_path, revoke_granted_folder_for_profile, set_persistent_folder_readonly,
+    PersistentFolderStatus, PrivateFileInfo,
 };
 use crate::plugins::host::UiEventSink;
 use crate::plugins::net::{
     check_auth_secret_configured, check_keychain_health, check_local_hosts_reachability,
-    delete_auth_secret, invalidate_net_cache_for_host, network_diagnostics, store_auth_secret,
-    HostNetStats, NetAuditEntry,
+    delete_auth_secret, invalidate_net_cache_for_host, network_diagnostics,
+    probe_host_connectivity, store_auth_secret, HostConnectivityProbe, HostNetStats, NetAuditEntry,
+    NetHostUsageEntry, OfflineQueueEntry,
 };
 use crate::plugins::sidecar::{
     ping_registered_sidecar, sha256_file_hex, SidecarRegistry, SidecarRegistryEntry,
 };
 use crate::plugins::sqlite::{
-    list_db_backups, optimize_profile_databases, quick_check_profile_dbs, restore_db_backup,
-    DbBackupEntry,
+    inspect_profile_table_stats, list_db_backups, optimize_profile_databases,
+    quick_check_profile_dbs, restore_db_backup, run_adhoc_readonly_sql, AdhocReadOnlySqlResult,
+    DbBackupEntry, SqliteTableStat,
 };
 use crate::plugins::typst_pdf::{
-    compile_to_temp_pdf, delete_profile_template, get_builtin_template_source,
-    import_typst_package_from_zip, list_profile_templates, list_template_history,
-    list_verified_typst_packages, list_verified_typst_packages_detailed, preview_template_draft,
-    read_profile_template, restore_template_version, save_profile_template, ExportPdfOptions,
+    build_lp_print_args, compile_platform_pdf, compile_to_temp_pdf, delete_profile_template,
+    get_builtin_template_source, import_typst_package_from_zip, list_profile_templates,
+    list_system_printers, list_template_history, list_verified_typst_packages,
+    list_verified_typst_packages_detailed, preview_template_draft, read_profile_template,
+    restore_template_version, save_profile_template, ExportPdfOptions, PrinterInfo,
     TypstTemplateInfo, TypstTemplateVersion, VerifiedTypstPackageStatus,
 };
 use crate::plugins::DialogProvider;
@@ -741,6 +745,7 @@ async fn pick_and_set_profile_logo(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn print_typst_pdf(
     state: State<'_, HostState>,
     module_id: String,
@@ -748,6 +753,9 @@ async fn print_typst_pdf(
     template: String,
     data: Value,
     options: ExportPdfOptions,
+    printer_name: Option<String>,
+    copies: Option<u8>,
+    duplex: Option<String>,
 ) -> Result<Value, HostError> {
     let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
     let paths = state.broker.paths.clone();
@@ -763,29 +771,40 @@ async fn print_typst_pdf(
             .as_ref()
             .filter(|t| t.enabled)
             .ok_or_else(|| HostError::permission_denied("La app no tiene permiso native.typst."))?;
-        let pdf_path = compile_to_temp_pdf(&paths, &module_id, &pid, scope, &template, &data, &options)?;
+        let pdf_path =
+            compile_to_temp_pdf(&paths, &module_id, &pid, scope, &template, &data, &options)?;
 
-        // Attempt native print queue on Unix (`lp` / `lpr`) or fallback to OS PDF viewer for printing
-        #[cfg(target_os = "linux")]
+        // Fase 6 #276 & #277: Pass destination printer, copies, and duplex options to `lp`
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            if let Ok(st) = std::process::Command::new("lp").arg(&pdf_path).status() {
+            let lp_args = build_lp_print_args(
+                &pdf_path,
+                printer_name.as_deref(),
+                copies,
+                duplex.as_deref(),
+            );
+            if let Ok(st) = std::process::Command::new("lp").args(&lp_args).status() {
                 if st.success() {
-                    return Ok(json!({ "printed": true, "mode": "os_spooler", "path": pdf_path.to_string_lossy() }));
+                    return Ok(json!({
+                        "printed": true,
+                        "mode": "os_spooler",
+                        "printer": printer_name,
+                        "copies": copies.unwrap_or(1).clamp(1, 99),
+                        "duplex": duplex.unwrap_or_else(|| "one-sided".into()),
+                        "path": pdf_path.to_string_lossy()
+                    }));
                 }
             }
-            let _ = std::process::Command::new("xdg-open").arg(&pdf_path).spawn();
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(st) = std::process::Command::new("lpr").arg(&pdf_path).status() {
-                if st.success() {
-                    return Ok(json!({ "printed": true, "mode": "os_spooler", "path": pdf_path.to_string_lossy() }));
-                }
-            }
+            #[cfg(target_os = "linux")]
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&pdf_path)
+                .spawn();
+            #[cfg(target_os = "macos")]
             let _ = std::process::Command::new("open").arg(&pdf_path).spawn();
         }
         #[cfg(target_os = "windows")]
         {
+            let _ = (&printer_name, &copies, &duplex);
             let _ = std::process::Command::new("cmd")
                 .args(["/C", "start", "", &pdf_path.to_string_lossy()])
                 .spawn();
@@ -1608,25 +1627,9 @@ async fn run_auto_backup_now(
         let m =
             create_appbackup_for_profile(&paths, &mod_c, &pid_c, &dest_c, auto_pass.as_deref())?;
         let _ = mark_profile_backup_now(&paths, &mod_c, &pid_c);
-        // Rotate: keep last 4 auto backups for this (module, profile)
+        // Fase 6 #273: Rotate keeping user-configured retention (2..=30 copies)
         let prefix = format!("{mod_c}-{pid_c}-auto-");
-        let mut autos: Vec<PathBuf> = std::fs::read_dir(&target_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".appbackup"))
-            })
-            .collect();
-        autos.sort();
-        while autos.len() > 4 {
-            let _ = std::fs::remove_file(&autos[0]);
-            autos.remove(0);
-        }
+        let _ = rotate_auto_backups(&target_dir, &prefix, settings.auto_backup_retention);
         Ok::<BackupMetadata, HostError>(m)
     })
     .await
@@ -2887,6 +2890,314 @@ fn check_host_update(state: State<'_, HostState>) -> Value {
     })
 }
 
+// ── Fase 6 QoL commands (#252, #255, #260, #266, #271-#276, #285-#292) ──
+
+#[tauri::command]
+fn get_module_about_info(
+    state: State<'_, HostState>,
+    module_id: String,
+) -> Result<ModuleAboutInfo, HostError> {
+    build_module_about_info(&state.broker.paths, &module_id)
+}
+
+#[tauri::command]
+fn record_module_launch(state: State<'_, HostState>, module_id: String) -> Result<u64, HostError> {
+    let spath = state.broker.paths.settings_path();
+    let mut s = GlobalSettings::load_or_default(&spath);
+    let cnt = s.launch_counts.entry(module_id).or_insert(0);
+    *cnt = cnt.saturating_add(1);
+    let out = *cnt;
+    s.save(&spath)?;
+    Ok(out)
+}
+
+#[tauri::command]
+fn set_do_not_disturb(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    enabled: bool,
+) -> Result<bool, HostError> {
+    let spath = state.broker.paths.settings_path();
+    let mut s = GlobalSettings::load_or_default(&spath);
+    s.do_not_disturb = enabled;
+    s.save(&spath)?;
+    rebuild_tray_menu(&app);
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn export_markdown_pdf_dialog(
+    app: AppHandle,
+    title: String,
+    markdown: String,
+    suggested_name: Option<String>,
+) -> Result<Value, HostError> {
+    let clean_title = if title.trim().is_empty() {
+        "Documento".to_string()
+    } else {
+        title.trim().to_string()
+    };
+    let clean_name = suggested_name
+        .as_deref()
+        .unwrap_or("documento.pdf")
+        .trim()
+        .to_string();
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Exportar vista Markdown a PDF")
+        .set_file_name(&clean_name)
+        .add_filter("PDF", &["pdf"])
+        .save_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(dest_fp) = rx.await.ok().flatten() else {
+        return Ok(json!({ "exported": false, "cancelled": true }));
+    };
+    let dest = file_path_to_pathbuf(dest_fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta destino inválida."))?;
+
+    tokio::task::spawn_blocking(move || {
+        // Parse Markdown headings into clean sections for @platform/report:1.0
+        let mut sections: Vec<Value> = Vec::new();
+        let mut cur_heading = String::new();
+        let mut cur_body = Vec::new();
+        for line in markdown.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed
+                .strip_prefix("### ")
+                .or_else(|| trimmed.strip_prefix("## "))
+                .or_else(|| trimmed.strip_prefix("# "))
+            {
+                if !cur_heading.is_empty() || !cur_body.is_empty() {
+                    sections.push(json!({
+                        "heading": if cur_heading.is_empty() { "Contenido" } else { &cur_heading },
+                        "body": cur_body.join("\n").trim().to_string(),
+                    }));
+                    cur_body.clear();
+                }
+                cur_heading = rest.trim().to_string();
+            } else {
+                cur_body.push(line.to_string());
+            }
+        }
+        if !cur_heading.is_empty() || !cur_body.is_empty() {
+            sections.push(json!({
+                "heading": if cur_heading.is_empty() { &clean_title } else { &cur_heading },
+                "body": cur_body.join("\n").trim().to_string(),
+            }));
+        }
+        let data = json!({
+            "title": clean_title,
+            "sections": sections,
+        });
+        let opts = ExportPdfOptions {
+            title: clean_title,
+            ..Default::default()
+        };
+        let (pdf_bytes, page_count) = compile_platform_pdf("@platform/report:1.0", &data, &opts)?;
+        crate::plugins::write_file_atomic(&dest, &pdf_bytes)?;
+        Ok::<Value, HostError>(json!({
+            "exported": true,
+            "cancelled": false,
+            "page_count": page_count,
+            "size_bytes": pdf_bytes.len(),
+            "path": dest.to_string_lossy(),
+        }))
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al exportar Markdown a PDF."))?
+}
+
+#[tauri::command]
+async fn run_profile_readonly_sql(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    db_name: Option<String>,
+    sql: String,
+    max_rows: Option<usize>,
+) -> Result<AdhocReadOnlySqlResult, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let db = db_name.unwrap_or_else(|| "principal".to_string());
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        run_adhoc_readonly_sql(&paths, &module_id, &pid, &db, &sql, max_rows.unwrap_or(200))
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al ejecutar consulta SQL de solo lectura."))?
+}
+
+#[tauri::command]
+async fn get_profile_sqlite_table_stats(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Vec<SqliteTableStat>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || inspect_profile_table_stats(&paths, &module_id, &pid))
+        .await
+        .map_err(|_| HostError::backend("Error al inspeccionar estadísticas por tabla SQLite."))?
+}
+
+#[tauri::command]
+async fn diff_backups_dialog(
+    app: AppHandle,
+    passphrase_a: Option<String>,
+    passphrase_b: Option<String>,
+) -> Result<Option<BackupDiffReport>, HostError> {
+    let (tx_a, rx_a) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí el primer respaldo (.appbackup) — Base A")
+        .add_filter("Respaldo paltaforma", &["appbackup"])
+        .pick_file(move |fp| {
+            let _ = tx_a.send(fp);
+        });
+    let Some(fp_a) = rx_a.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let path_a = file_path_to_pathbuf(fp_a)
+        .ok_or_else(|| HostError::invalid_params("Ruta de respaldo A inválida."))?;
+
+    let (tx_b, rx_b) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí el segundo respaldo (.appbackup) — Comparación B")
+        .add_filter("Respaldo paltaforma", &["appbackup"])
+        .pick_file(move |fp| {
+            let _ = tx_b.send(fp);
+        });
+    let Some(fp_b) = rx_b.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let path_b = file_path_to_pathbuf(fp_b)
+        .ok_or_else(|| HostError::invalid_params("Ruta de respaldo B inválida."))?;
+
+    let report = tokio::task::spawn_blocking(move || {
+        diff_appbackups(
+            &path_a,
+            passphrase_a.as_deref().filter(|s| !s.is_empty()),
+            &path_b,
+            passphrase_b.as_deref().filter(|s| !s.is_empty()),
+        )
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al comparar respaldos .appbackup."))??;
+    Ok(Some(report))
+}
+
+#[tauri::command]
+async fn list_system_printers_cmd() -> Result<Vec<PrinterInfo>, HostError> {
+    tokio::task::spawn_blocking(list_system_printers)
+        .await
+        .map_err(|_| HostError::backend("Error al consultar impresoras del sistema."))
+}
+
+#[tauri::command]
+fn set_persistent_folder_readonly_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    folder_id: String,
+    read_only: bool,
+) -> Result<Value, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    let rec = set_persistent_folder_readonly(
+        &state.broker.paths,
+        &module_id,
+        pid,
+        &folder_id,
+        read_only,
+    )?;
+    Ok(json!(rec))
+}
+
+#[tauri::command]
+fn list_offline_queue_cmd(
+    state: State<'_, HostState>,
+    module_id: Option<String>,
+) -> Vec<OfflineQueueEntry> {
+    state
+        .broker
+        .net_limiter
+        .list_offline_queue(module_id.as_deref())
+}
+
+#[tauri::command]
+fn clear_offline_queue_cmd(state: State<'_, HostState>, module_id: Option<String>) -> usize {
+    state
+        .broker
+        .net_limiter
+        .clear_offline_queue(module_id.as_deref())
+}
+
+#[tauri::command]
+fn get_module_net_host_map_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+) -> Result<Vec<NetHostUsageEntry>, HostError> {
+    let store = PermissionsStore::load(&state.broker.paths.permissions_path())?;
+    let scope = store
+        .modules
+        .get(&module_id)
+        .and_then(|r| r.granted_scopes.net.as_ref());
+    Ok(state
+        .broker
+        .net_limiter
+        .build_host_usage_map(&module_id, scope))
+}
+
+#[tauri::command]
+async fn probe_host_connectivity_cmd(
+    host: String,
+    port: Option<u16>,
+    allow_local: Option<bool>,
+) -> Result<HostConnectivityProbe, HostError> {
+    Ok(probe_host_connectivity(&host, port.unwrap_or(443), allow_local.unwrap_or(false)).await)
+}
+
+#[tauri::command]
+fn read_module_pyc_cache(
+    state: State<'_, HostState>,
+    module_id: String,
+    version: String,
+    source_sha256: String,
+) -> Option<String> {
+    if source_sha256.len() != 64 || !source_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let path = state
+        .broker
+        .paths
+        .pyc_cache_dir(&module_id, &version)
+        .join(format!("{source_sha256}.pyc.b64"));
+    std::fs::read_to_string(path).ok()
+}
+
+#[tauri::command]
+fn write_module_pyc_cache(
+    state: State<'_, HostState>,
+    module_id: String,
+    version: String,
+    source_sha256: String,
+    bytecode_b64: String,
+) -> Result<bool, HostError> {
+    if source_sha256.len() != 64 || !source_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HostError::invalid_params("source_sha256 inválido."));
+    }
+    if bytecode_b64.len() > 2 * 1024 * 1024 {
+        return Err(HostError::quota_exceeded("Artefacto .pyc supera 2 MB."));
+    }
+    let dir = state.broker.paths.pyc_cache_dir(&module_id, &version);
+    std::fs::create_dir_all(&dir)
+        .map_err(|_| HostError::backend("No se pudo crear caché .pyc."))?;
+    let path = dir.join(format!("{source_sha256}.pyc.b64"));
+    crate::plugins::write_file_atomic(&path, bytecode_b64.as_bytes())?;
+    Ok(true)
+}
+
 fn focus_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -2907,10 +3218,24 @@ fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
     let lock_item = MenuItemBuilder::with_id("lock_screen", "Bloquear pantalla (Ctrl+L)")
         .build(app)
         .ok()?;
+    // Fase 6 #260: Do Not Disturb toggle directly from System Tray
+    let dnd_active = app
+        .try_state::<HostState>()
+        .map(|st| GlobalSettings::load_or_default(&st.broker.paths.settings_path()).do_not_disturb)
+        .unwrap_or(false);
+    let dnd_label = if dnd_active {
+        "Desactivar No molestar"
+    } else {
+        "Modo No molestar (silenciar avisos)"
+    };
+    let dnd_item = MenuItemBuilder::with_id("toggle_dnd", dnd_label)
+        .build(app)
+        .ok()?;
     builder = builder
         .item(&show_item)
         .item(&palette_item)
-        .item(&lock_item);
+        .item(&lock_item)
+        .item(&dnd_item);
 
     // QoL #16, Fase 2 #60 & #91: Dynamic list of active app instances + Recent sessions in System Tray
     if let Some(state) = app.try_state::<HostState>() {
@@ -2971,8 +3296,13 @@ fn rebuild_tray_menu(app: &AppHandle) {
             } else {
                 ""
             };
+            let dnd_tag = if s.do_not_disturb {
+                " (Silenciado)"
+            } else {
+                ""
+            };
             let tip = format!(
-                "paltaforma{offline_tag} · Workers tibios: {}/{}",
+                "paltaforma{offline_tag}{dnd_tag} · Workers tibios: {}/{}",
                 active_count, s.max_warm_workers
             );
             let _ = tray.set_tooltip(Some(&tip));
@@ -2998,6 +3328,17 @@ fn setup_system_tray(app: &AppHandle) {
                 }
                 "lock_screen" => {
                     let _ = app.emit("paltaforma://lock-screen", json!({}));
+                }
+                "toggle_dnd" => {
+                    if let Some(st) = app.try_state::<HostState>() {
+                        let spath = st.broker.paths.settings_path();
+                        let mut gs = GlobalSettings::load_or_default(&spath);
+                        gs.do_not_disturb = !gs.do_not_disturb;
+                        let next = gs.do_not_disturb;
+                        let _ = gs.save(&spath);
+                        rebuild_tray_menu(app);
+                        let _ = app.emit("paltaforma://dnd-changed", json!({ "enabled": next }));
+                    }
                 }
                 "close_all" => {
                     let _ = app.emit("paltaforma://tray-close-all", json!({}));
@@ -3078,6 +3419,73 @@ pub fn run() {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(SIX_HOURS_SECS)).await;
                     let _ = cleanup_stale_temp_files(&cleanup_paths, SIX_HOURS_SECS);
+                }
+            });
+
+            // Fase 6 #274: Periodic weekly scheduled auto-backup runner (checks every 10 minutes)
+            let sched_paths = paths.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                    let p_clone = sched_paths.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let spath = p_clone.settings_path();
+                        let mut gs = GlobalSettings::load_or_default(&spath);
+                        let now_local = chrono::Local::now();
+                        if !gs.should_run_scheduled_backup(now_local) {
+                            return;
+                        }
+                        let Some(dir_str) = gs.auto_backup_dir.clone() else {
+                            return;
+                        };
+                        let target_dir = PathBuf::from(&dir_str);
+                        if std::fs::create_dir_all(&target_dir).is_err() {
+                            return;
+                        }
+                        let auto_pass = if gs.auto_backup_encrypt {
+                            get_auto_backup_passphrase()
+                        } else {
+                            None
+                        };
+                        let Ok(store) = PermissionsStore::load(&p_clone.permissions_path()) else {
+                            return;
+                        };
+                        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+                        for (mod_id, rec) in &store.modules {
+                            for pid in rec.profiles.keys() {
+                                let dest = target_dir.join(format!(
+                                    "{mod_id}-{pid}-auto-{stamp}.appbackup"
+                                ));
+                                if create_appbackup_for_profile(
+                                    &p_clone,
+                                    mod_id,
+                                    pid,
+                                    &dest,
+                                    auto_pass.as_deref(),
+                                )
+                                .is_ok()
+                                {
+                                    let _ = mark_profile_backup_now(&p_clone, mod_id, pid);
+                                    let prefix = format!("{mod_id}-{pid}-auto-");
+                                    let _ = rotate_auto_backups(
+                                        &target_dir,
+                                        &prefix,
+                                        gs.auto_backup_retention,
+                                    );
+                                }
+                            }
+                        }
+                        gs.auto_backup_last_scheduled_date =
+                            Some(now_local.format("%Y-%m-%d").to_string());
+                        let _ = gs.save(&spath);
+                        log_event(
+                            &p_clone,
+                            "info",
+                            "backup.scheduled",
+                            "Respaldo semanal automático completado.",
+                        );
+                    })
+                    .await;
                 }
             });
 
@@ -3365,6 +3773,21 @@ pub fn run() {
             read_host_log_tail_cmd,
             verify_pyodide_integrity_cmd,
             ping_sidecar_cmd,
+            get_module_about_info,
+            record_module_launch,
+            set_do_not_disturb,
+            export_markdown_pdf_dialog,
+            run_profile_readonly_sql,
+            get_profile_sqlite_table_stats,
+            diff_backups_dialog,
+            list_system_printers_cmd,
+            set_persistent_folder_readonly_cmd,
+            list_offline_queue_cmd,
+            clear_offline_queue_cmd,
+            get_module_net_host_map_cmd,
+            probe_host_connectivity_cmd,
+            read_module_pyc_cache,
+            write_module_pyc_cache,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar paltaforma");

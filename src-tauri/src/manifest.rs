@@ -16,6 +16,8 @@ pub const ALLOWED_PLATFORM_TEMPLATES: &[&str] = &[
     "@platform/letter:1.0",
     "@platform/invoice:1.0",
     "@platform/labels:1.0",
+    "@platform/certificate:1.0",
+    "@platform/calendar:1.0",
 ];
 pub const ALLOWED_HTTP_METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 pub const ALLOWED_PAPERS: &[&str] = &[

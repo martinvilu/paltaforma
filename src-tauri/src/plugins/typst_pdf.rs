@@ -330,6 +330,8 @@ pub fn get_builtin_template_source(template_id: &str) -> HostResult<String> {
         "@platform/letter:1.0" => TEMPLATE_LETTER_1_0,
         "@platform/invoice:1.0" => TEMPLATE_INVOICE_1_0,
         "@platform/labels:1.0" => TEMPLATE_LABELS_1_0,
+        "@platform/certificate:1.0" => TEMPLATE_CERTIFICATE_1_0,
+        "@platform/calendar:1.0" => TEMPLATE_CALENDAR_1_0,
         _ => {
             return Err(HostError::not_found(format!(
                 "Plantilla integrada desconocida: '{template_id}'."
@@ -337,6 +339,107 @@ pub fn get_builtin_template_source(template_id: &str) -> HostResult<String> {
         }
     };
     Ok(format!("{PAGE_PREAMBLE}\n{body}"))
+}
+
+/// Fase 6 #276: System printer descriptor detected via CUPS (`lpstat`) or OS spooler.
+#[derive(Debug, Clone, Serialize)]
+pub struct PrinterInfo {
+    pub name: String,
+    pub is_default: bool,
+    pub status: String,
+}
+
+/// Fase 6 #276: Lists available local OS printers (`lpstat -p -d` on Unix).
+pub fn list_system_printers() -> Vec<PrinterInfo> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut default_name: Option<String> = None;
+        if let Ok(out) = std::process::Command::new("lpstat").arg("-d").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if let Some((_, rhs)) = s.split_once(':') {
+                    let cand = rhs.trim();
+                    if !cand.is_empty() {
+                        default_name = Some(cand.to_string());
+                    }
+                }
+            }
+        }
+        let mut printers = Vec::new();
+        if let Ok(out) = std::process::Command::new("lpstat").arg("-p").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                for line in s.lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    // Typical: "printer HP_LaserJet is idle. ..." or Spanish "la impresora Nombre está inactiva..."
+                    if parts.len() >= 2 && (parts[0] == "printer" || parts[0] == "impresora") {
+                        let name = parts[1].to_string();
+                        let is_default = default_name.as_deref() == Some(name.as_str());
+                        printers.push(PrinterInfo {
+                            name,
+                            is_default,
+                            status: parts[2..].join(" "),
+                        });
+                    } else if parts.len() >= 3 && parts[0] == "la" && parts[1] == "impresora" {
+                        let name = parts[2].to_string();
+                        let is_default = default_name.as_deref() == Some(name.as_str());
+                        printers.push(PrinterInfo {
+                            name,
+                            is_default,
+                            status: parts[3..].join(" "),
+                        });
+                    }
+                }
+            }
+        }
+        printers
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Fase 6 #276 & #277: Builds sanitized `lp` CLI arguments for destination printer, copies, and duplex mode.
+pub fn build_lp_print_args(
+    pdf_path: &Path,
+    printer_name: Option<&str>,
+    copies: Option<u8>,
+    duplex: Option<&str>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(p) = printer_name.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.len() <= 128
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@' | ' '))
+    }) {
+        args.push("-d".to_string());
+        args.push(p.to_string());
+    }
+    let c = copies.unwrap_or(1).clamp(1, 99);
+    if c > 1 {
+        args.push("-n".to_string());
+        args.push(c.to_string());
+    }
+    match duplex.unwrap_or("one-sided") {
+        "two-sided-long-edge" => {
+            args.push("-o".to_string());
+            args.push("sides=two-sided-long-edge".to_string());
+        }
+        "two-sided-short-edge" => {
+            args.push("-o".to_string());
+            args.push("sides=two-sided-short-edge".to_string());
+        }
+        "one-sided" => {
+            args.push("-o".to_string());
+            args.push("sides=one-sided".to_string());
+        }
+        _ => {}
+    }
+    args.push(pdf_path.to_string_lossy().into_owned());
+    args
 }
 
 /// Compiles an in-memory custom Typst template draft for live preview inside the Template Manager (QoL #54).
@@ -1072,6 +1175,119 @@ const TEMPLATE_LABELS_1_0: &str = r#"
 }
 "#;
 
+/// Fase 6 #278: Built-in landscape certificate / diploma / constancia template
+const TEMPLATE_CERTIFICATE_1_0: &str = r#"
+#set page(
+  paper: if is_ticket_80 or is_ticket_58 { "a4" } else { base_paper },
+  flipped: true,
+  margin: (x: 16mm, y: 14mm),
+  header: none,
+  footer: none,
+)
+#set text(size: 11pt)
+
+#rect(
+  width: 100%,
+  height: 100%,
+  inset: 12mm,
+  radius: 6pt,
+  stroke: 2pt + brand_accent,
+  [
+    #align(center)[
+      #if show_brand and brand_logo != none [#image("/_assets/" + brand_logo, height: 14mm) #v(3mm)]
+      #if data.at("institution", default: brand_org) != "" [
+        #text(size: 11pt, weight: "bold", fill: luma(85))[#fmt_cell(data.at("institution", default: brand_org))]
+        #v(3mm)
+      ]
+      #text(size: 24pt, weight: "bold", fill: brand_accent)[#fmt_cell(data.at("heading", default: "CERTIFICADO"))]
+      #v(2mm)
+      #line(length: 45%, stroke: 1pt + brand_accent)
+      #v(6mm)
+      #text(size: 11pt, fill: luma(80))[#fmt_cell(data.at("lead_in", default: "Se deja constancia de que"))]
+      #v(3mm)
+      #text(size: 20pt, weight: "bold")[#fmt_cell(data.at("recipient", default: "Titular"))]
+      #v(5mm)
+      #block(width: 82%)[
+        #text(size: 11.5pt)[#fmt_cell(data.at("body", default: ""))]
+      ]
+      #if data.at("details", default: none) != none [
+        #v(4mm)
+        #text(size: 9.5pt, fill: luma(90))[#fmt_cell(data.details)]
+      ]
+    ]
+    #v(1fr)
+    #grid(
+      columns: (1fr, 1fr),
+      align: (left + bottom, right + bottom),
+      [
+        #text(size: 9.5pt, fill: luma(80))[
+          #fmt_cell(data.at("place_date", default: datetime.today().display("[day]/[month]/[year]")))
+        ]
+        #if data.at("code", default: none) != none [\ #text(size: 8pt, fill: luma(110))[Código: #fmt_cell(data.code)]]
+      ],
+      [
+        #align(right)[
+          #render_signature_block()
+          #if data.at("signer_name", default: none) != none [
+            #v(1mm)
+            #line(length: 55mm, stroke: 0.6pt + luma(140))
+            #text(size: 9.5pt, weight: "bold")[#fmt_cell(data.signer_name)]
+            #if data.at("signer_role", default: none) != none [\ #text(size: 8.5pt, fill: luma(95))[#fmt_cell(data.signer_role)]]
+          ]
+        ]
+      ]
+    )
+    #render_qr_block()
+  ]
+)
+"#;
+
+/// Fase 6 #279: Built-in printable monthly calendar / agenda template
+const TEMPLATE_CALENDAR_1_0: &str = r#"
+#let month_title = data.at("month_name", default: meta.title)
+#let year_val = data.at("year", default: 2026)
+#let first_wd = calc.max(0, calc.min(6, int(data.at("first_weekday", default: 0))))
+#let days_total = calc.max(28, calc.min(31, int(data.at("days_in_month", default: 30))))
+#let events = data.at("events", default: ())
+
+#align(center)[
+  #text(size: 15pt, weight: "bold", fill: brand_accent)[#fmt_cell(month_title) #fmt_cell(year_val)]
+  #if data.at("subtitle", default: none) != none [\ #text(size: 9.5pt, fill: luma(95))[#fmt_cell(data.subtitle)]]
+]
+#v(4mm)
+
+#let headers = ("Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom")
+#let total_cells = first_wd + days_total
+#let padded_cells = int(calc.ceil(total_cells / 7.0) * 7)
+
+#table(
+  columns: (1fr, 1fr, 1fr, 1fr, 1fr, 1fr, 1fr),
+  stroke: 0.5pt + luma(195),
+  inset: 4pt,
+  table.header(
+    ..headers.map(h => align(center)[#text(weight: "bold", size: 8.5pt, fill: brand_accent)[#h]])
+  ),
+  ..range(padded_cells).map(idx => {
+    let day = idx - first_wd + 1
+    if day < 1 or day > days_total {
+      block(height: 22mm, width: 100%)[]
+    } else {
+      let day_events = events.filter(ev => int(ev.at("day", default: -1)) == day)
+      block(height: 22mm, width: 100%)[
+        #text(weight: "bold", size: 8.5pt)[#str(day)]
+        #for ev in day_events.slice(0, calc.min(day_events.len(), 3)) [
+          \ #text(size: 7pt, fill: luma(55))[• #fmt_cell(ev.at("title", default: ""))]
+        ]
+      ]
+    }
+  })
+)
+#if data.at("notes", default: none) != none [
+  #v(4mm)
+  #text(size: 8.5pt, fill: luma(85))[#fmt_cell(data.notes)]
+]
+"#;
+
 struct EmbeddedFonts {
     book: LazyHash<FontBook>,
     fonts: Vec<Font>,
@@ -1372,6 +1588,15 @@ struct ExportPdfParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct ExportBatchPdfParams {
+    template: String,
+    items: Vec<Value>,
+    suggested_name: String,
+    #[serde(default)]
+    options: ExportPdfOptions,
+}
+
+#[derive(Debug, Deserialize)]
 struct RenderPreviewParams {
     template: String,
     data: Value,
@@ -1445,6 +1670,8 @@ fn compile_document(
         "@platform/letter:1.0" => (TEMPLATE_LETTER_1_0.to_string(), true),
         "@platform/invoice:1.0" => (TEMPLATE_INVOICE_1_0.to_string(), true),
         "@platform/labels:1.0" => (TEMPLATE_LABELS_1_0.to_string(), true),
+        "@platform/certificate:1.0" => (TEMPLATE_CERTIFICATE_1_0.to_string(), true),
+        "@platform/calendar:1.0" => (TEMPLATE_CALENDAR_1_0.to_string(), true),
         other
             if allow_custom_templates
                 && other.starts_with("templates/")
@@ -2005,6 +2232,164 @@ fn render_svg_preview_pages(
     }))
 }
 
+/// Fase 6 #280: Compiles a batch of multiple documents (up to 200 items) into a single Typst PDF
+/// separated by `#pagebreak(weak: true)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_batch_document(
+    template: &str,
+    items: &[Value],
+    options: &ExportPdfOptions,
+    profile_id: &str,
+    print_profile: Option<&PrintProfile>,
+    assets_dir: Option<PathBuf>,
+    templates_dir: Option<PathBuf>,
+    packages_dir: Option<PathBuf>,
+    allowed_packages: Vec<String>,
+    allow_custom_templates: bool,
+) -> HostResult<PagedDocument> {
+    if items.is_empty() {
+        return Err(HostError::invalid_params(
+            "items no puede estar vacío en export_batch_pdf.",
+        ));
+    }
+    if items.len() > 200 {
+        return Err(HostError::quota_exceeded(
+            "La compilación por lotes admite hasta 200 comprobantes por archivo.",
+        ));
+    }
+    let body = match template {
+        "@platform/table:1.0" => TEMPLATE_TABLE_1_0.to_string(),
+        "@platform/report:1.0" => TEMPLATE_REPORT_1_0.to_string(),
+        "@platform/receipt:1.0" => TEMPLATE_RECEIPT_1_0.to_string(),
+        "@platform/letter:1.0" => TEMPLATE_LETTER_1_0.to_string(),
+        "@platform/invoice:1.0" => TEMPLATE_INVOICE_1_0.to_string(),
+        "@platform/labels:1.0" => TEMPLATE_LABELS_1_0.to_string(),
+        "@platform/certificate:1.0" => TEMPLATE_CERTIFICATE_1_0.to_string(),
+        "@platform/calendar:1.0" => TEMPLATE_CALENDAR_1_0.to_string(),
+        other
+            if allow_custom_templates
+                && other.starts_with("templates/")
+                && other.ends_with(".typ") =>
+        {
+            let rel = &other["templates/".len()..];
+            let slug = validate_template_slug(rel)?;
+            let dir = templates_dir.ok_or_else(|| {
+                HostError::not_found("Directorio de plantillas del perfil no disponible.")
+            })?;
+            fs::read_to_string(dir.join(format!("{slug}.typ"))).map_err(|_| {
+                HostError::not_found(format!("La plantilla personalizada '{other}' no existe."))
+            })?
+        }
+        _ => {
+            return Err(HostError::permission_denied(format!(
+                "Plantilla Typst no habilitada para lote: '{template}'."
+            )))
+        }
+    };
+
+    // Wrap the single-item body into a loop over `data.batch_items`, scoping `let data = item`
+    let batch_src = format!(
+        "#let __batch_items = data.at(\"batch_items\", default: ())\n#for (__idx, data) in __batch_items.enumerate() [\n  #if __idx > 0 [#pagebreak(weak: true)]\n{body}\n]\n"
+    );
+    let wrapper_data = json!({ "batch_items": items });
+    let data_bytes = serde_json::to_vec(&wrapper_data)
+        .map_err(|_| HostError::invalid_params("No se pudo serializar items del lote."))?;
+    if data_bytes.len() > MAX_TYPST_DIRECT_JSON_BYTES {
+        return Err(HostError::quota_exceeded(
+            "Los datos del lote superan el límite de 4 MB.",
+        ));
+    }
+
+    if !crate::manifest::ALLOWED_PAPERS.contains(&options.paper.as_str()) {
+        return Err(HostError::invalid_params(format!(
+            "options.paper '{}' no es válido.",
+            options.paper
+        )));
+    }
+    let fixed_date = match &options.fixed_date {
+        Some(s) => Some(NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| {
+            HostError::invalid_params("options.fixed_date debe tener formato YYYY-MM-DD.")
+        })?),
+        None => None,
+    };
+    let pp = print_profile.cloned().unwrap_or_default();
+    let include_branding = options.include_branding.unwrap_or(pp.include_branding);
+    let watermark = options
+        .watermark
+        .clone()
+        .or_else(|| pp.watermark.clone())
+        .map(|w| w.trim().chars().take(32).collect::<String>())
+        .filter(|w| !w.is_empty());
+    let logo_file = if include_branding {
+        resolve_logo_filename(assets_dir.as_deref(), pp.logo_slot.as_deref())
+    } else {
+        None
+    };
+    let signature_file = if include_branding {
+        resolve_logo_filename(assets_dir.as_deref(), pp.signature_slot.as_deref())
+    } else {
+        None
+    };
+    let wm_opacity = options
+        .watermark_opacity
+        .unwrap_or(pp.watermark_opacity)
+        .clamp(0.05, 0.5);
+    let show_page_numbers = options.show_page_numbers.unwrap_or(pp.show_page_numbers);
+    let meta_bytes = serde_json::to_vec(&json!({
+        "title": options.title,
+        "paper": options.paper,
+        "margins": options.margins,
+        "locale": options.locale,
+        "profile": profile_id,
+        "watermark": watermark,
+        "watermark_opacity": wm_opacity,
+        "show_page_numbers": show_page_numbers,
+        "branding": {
+            "include_branding": include_branding,
+            "organization": pp.organization,
+            "subtitle": pp.subtitle,
+            "footer": pp.footer,
+            "logo_file": logo_file,
+            "signature_file": signature_file,
+            "font_family": pp.font_family,
+            "accent_color": pp.accent_color,
+        }
+    }))
+    .map_err(|_| HostError::backend("No se pudo serializar meta JSON del lote."))?;
+
+    let world = PlatformWorld::new(
+        &batch_src,
+        true,
+        data_bytes,
+        meta_bytes,
+        assets_dir,
+        packages_dir,
+        allowed_packages,
+        fixed_date,
+        options.tz.eq_ignore_ascii_case("utc"),
+    );
+    let warned = typst::compile::<PagedDocument>(&world);
+    let doc = warned.output.map_err(|errs| {
+        let detail = errs
+            .iter()
+            .take(5)
+            .map(|e| e.message.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        HostError::new(
+            E_RENDER_ERROR,
+            format!("Error al compilar lote PDF Typst: {detail}"),
+            false,
+        )
+    })?;
+    if doc.pages.len() > MAX_TYPST_PAGES {
+        return Err(HostError::quota_exceeded(format!(
+            "El lote superó el límite de {MAX_TYPST_PAGES} páginas."
+        )));
+    }
+    Ok(doc)
+}
+
 pub fn compile_platform_pdf(
     template: &str,
     data: &Value,
@@ -2133,6 +2518,60 @@ pub async fn dispatch(
                     "page_count": page_count,
                     "size_bytes": size_bytes,
                     "glyph_warnings": glyph_warnings,
+                }))
+            }
+            "export_batch_pdf" => {
+                let p: ExportBatchPdfParams = serde_json::from_value(params).map_err(|_| {
+                    HostError::invalid_params("Parámetros inválidos para typst.export_batch_pdf.")
+                })?;
+                if !is_template_allowed(&p.template) {
+                    return Err(HostError::permission_denied(format!(
+                        "La plantilla '{}' no está autorizada en [permissions.typst].",
+                        p.template
+                    )));
+                }
+                if !scope.allowed_standards.contains(&p.options.pdf_standard) {
+                    return Err(HostError::permission_denied(format!(
+                        "El estándar PDF '{}' no está autorizado en [permissions.typst].allowed_standards.",
+                        p.options.pdf_standard
+                    )));
+                }
+                let doc = compile_batch_document(
+                    &p.template,
+                    &p.items,
+                    &p.options,
+                    &profile_id,
+                    Some(&print_profile),
+                    assets_dir,
+                    templates_dir,
+                    packages_dir,
+                    scope.allowed_packages.clone(),
+                    scope.allow_custom_templates,
+                )?;
+                let page_count = doc.pages.len();
+                let pdf_bytes = export_pdf_bytes_with_selection(
+                    &doc,
+                    &p.options.pdf_standard,
+                    p.options.page_selection.as_deref(),
+                )?;
+                let size_bytes = pdf_bytes.len();
+                let saved = save_dialog_atomic(
+                    dialogs.as_ref(),
+                    "Guardar lote PDF",
+                    &p.suggested_name,
+                    "lote-comprobantes.pdf",
+                    &[".pdf".to_string()],
+                    &pdf_bytes,
+                )?;
+                if let Some(ref dest) = saved {
+                    ui_sink.emit_file_exported(&module_id, "Lote PDF guardado", dest);
+                }
+                Ok::<Value, HostError>(json!({
+                    "exported": saved.is_some(),
+                    "cancelled": saved.is_none(),
+                    "item_count": p.items.len(),
+                    "page_count": page_count,
+                    "size_bytes": size_bytes,
                 }))
             }
             "render_preview" => {
@@ -2751,5 +3190,87 @@ mod tests {
         }));
         assert!(warns.iter().any(|w| w.contains('🚀')));
         assert!(warns.iter().any(|w| w.contains('漢')));
+
+        // Fase 6 #276-#280: lp args builder, certificate, calendar, and batch PDF compilation
+        let lp_args = build_lp_print_args(
+            Path::new("/tmp/doc.pdf"),
+            Some("HP_LaserJet"),
+            Some(3),
+            Some("two-sided-long-edge"),
+        );
+        assert_eq!(
+            lp_args,
+            vec![
+                "-d",
+                "HP_LaserJet",
+                "-n",
+                "3",
+                "-o",
+                "sides=two-sided-long-edge",
+                "/tmp/doc.pdf"
+            ]
+        );
+
+        let cert_doc = compile_document(
+            "@platform/certificate:1.0",
+            &json!({
+                "heading": "CONSTANCIA DE CAPACITACIÓN",
+                "recipient": "Sofía Gómez",
+                "body": "Completó satisfactoriamente el taller de gestión contable.",
+                "signer_name": "Lic. Martín Pérez",
+                "signer_role": "Director"
+            }),
+            &ExportPdfOptions::default(),
+            "default",
+            Some(&branding),
+            None,
+            None,
+            None,
+            vec![],
+            true,
+            MAX_TYPST_JSON_BYTES,
+        )
+        .unwrap();
+        assert_eq!(cert_doc.pages.len(), 1);
+
+        let cal_doc = compile_document(
+            "@platform/calendar:1.0",
+            &json!({
+                "month_name": "Marzo",
+                "year": 2026,
+                "first_weekday": 6,
+                "days_in_month": 31,
+                "events": [{"day": 10, "title": "Vencimiento IVA"}, {"day": 20, "title": "Cierre"}]
+            }),
+            &ExportPdfOptions::default(),
+            "default",
+            Some(&branding),
+            None,
+            None,
+            None,
+            vec![],
+            true,
+            MAX_TYPST_JSON_BYTES,
+        )
+        .unwrap();
+        assert_eq!(cal_doc.pages.len(), 1);
+
+        let batch_doc = compile_batch_document(
+            "@platform/receipt:1.0",
+            &[
+                json!({"title": "Recibo #1", "items": [{"label": "Cuota 1", "amount": "$ 10.000"}], "total": "$ 10.000"}),
+                json!({"title": "Recibo #2", "items": [{"label": "Cuota 2", "amount": "$ 12.000"}], "total": "$ 12.000"}),
+            ],
+            &ExportPdfOptions::default(),
+            "default",
+            Some(&branding),
+            None,
+            None,
+            None,
+            vec![],
+            true,
+        )
+        .unwrap();
+        assert!(batch_doc.pages.len() >= 2);
     }
 }

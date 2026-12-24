@@ -77,6 +77,13 @@ impl AppPaths {
         self.runtime_dir().join("typst_packages")
     }
 
+    pub fn pyc_cache_dir(&self, module_id: &str, version: &str) -> PathBuf {
+        self.runtime_dir()
+            .join("pyc_cache")
+            .join(module_id)
+            .join(version)
+    }
+
     pub fn sidecars_registry_path(&self) -> PathBuf {
         self.config_dir().join("sidecars.json")
     }
@@ -244,6 +251,49 @@ pub struct GlobalSettings {
     pub offline_modules: Vec<String>,
     #[serde(default)]
     pub low_memory_mode: bool,
+    // Fase 6 QoL (#255, #260, #273, #274, #287, #294, #295)
+    #[serde(default = "default_launcher_sort")]
+    pub launcher_sort: String,
+    #[serde(default)]
+    pub launch_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub do_not_disturb: bool,
+    #[serde(default = "default_auto_backup_retention")]
+    pub auto_backup_retention: u8,
+    #[serde(default)]
+    pub auto_backup_schedule_enabled: bool,
+    #[serde(default = "default_auto_backup_weekday")]
+    pub auto_backup_weekday: u8,
+    #[serde(default = "default_auto_backup_hour")]
+    pub auto_backup_hour: u8,
+    #[serde(default)]
+    pub auto_backup_last_scheduled_date: Option<String>,
+    #[serde(default)]
+    pub app_net_timeout_secs: BTreeMap<String, u64>,
+    #[serde(default = "default_line_height_scale")]
+    pub line_height_scale: String,
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+}
+
+fn default_launcher_sort() -> String {
+    "recent".to_string()
+}
+
+fn default_auto_backup_retention() -> u8 {
+    5
+}
+
+fn default_auto_backup_weekday() -> u8 {
+    5 // Viernes (0=Dom..6=Sáb)
+}
+
+fn default_auto_backup_hour() -> u8 {
+    18
+}
+
+fn default_line_height_scale() -> String {
+    "normal".to_string()
 }
 
 fn default_launcher_view_mode() -> String {
@@ -308,6 +358,17 @@ impl Default for GlobalSettings {
             credential_updated_at: BTreeMap::new(),
             offline_modules: Vec::new(),
             low_memory_mode: false,
+            launcher_sort: default_launcher_sort(),
+            launch_counts: BTreeMap::new(),
+            do_not_disturb: false,
+            auto_backup_retention: default_auto_backup_retention(),
+            auto_backup_schedule_enabled: false,
+            auto_backup_weekday: default_auto_backup_weekday(),
+            auto_backup_hour: default_auto_backup_hour(),
+            auto_backup_last_scheduled_date: None,
+            app_net_timeout_secs: BTreeMap::new(),
+            line_height_scale: default_line_height_scale(),
+            font_family: default_font_family(),
         }
     }
 }
@@ -332,12 +393,56 @@ impl GlobalSettings {
         if !matches!(self.launcher_view_mode.as_str(), "grid" | "list") {
             self.launcher_view_mode = "grid".to_string();
         }
+        if !matches!(
+            self.launcher_sort.as_str(),
+            "recent" | "most_used" | "alpha"
+        ) {
+            self.launcher_sort = "recent".to_string();
+        }
+        if !matches!(self.line_height_scale.as_str(), "normal" | "relaxed") {
+            self.line_height_scale = "normal".to_string();
+        }
+        if !matches!(self.font_family.as_str(), "sans" | "mono" | "readable") {
+            self.font_family = "sans".to_string();
+        }
         self.font_scale = self.font_scale.clamp(90, 125);
         self.recent_sessions.truncate(5);
         self.screen_lock_minutes = self.screen_lock_minutes.min(240);
+        self.auto_backup_retention = self.auto_backup_retention.clamp(2, 30);
+        self.auto_backup_weekday = self.auto_backup_weekday.min(6);
+        self.auto_backup_hour = self.auto_backup_hour.min(23);
+        for v in self.app_net_timeout_secs.values_mut() {
+            *v = (*v).clamp(5, 60);
+        }
         if self.low_memory_mode {
             self.max_warm_workers = 1;
         }
+    }
+
+    /// Fase 6 #274: Pure predicate deciding whether the weekly scheduled backup is due right now.
+    pub fn should_run_scheduled_backup(&self, now_local: chrono::DateTime<chrono::Local>) -> bool {
+        use chrono::{Datelike, Timelike};
+        if !self.auto_backup_schedule_enabled {
+            return false;
+        }
+        if self
+            .auto_backup_dir
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+        {
+            return false;
+        }
+        let weekday_sun0 = now_local.weekday().num_days_from_sunday() as u8;
+        if weekday_sun0 != self.auto_backup_weekday {
+            return false;
+        }
+        if (now_local.hour() as u8) < self.auto_backup_hour {
+            return false;
+        }
+        let today = now_local.format("%Y-%m-%d").to_string();
+        self.auto_backup_last_scheduled_date.as_deref() != Some(today.as_str())
     }
 
     pub fn toggle_favorite(&mut self, module_id: &str) -> bool {
@@ -1752,5 +1857,28 @@ mod tests {
         let inv = build_profiles_inventory_json(&paths).unwrap();
         assert_eq!(inv["module_count"], 1);
         assert_eq!(inv["modules"][0]["profiles"].as_array().unwrap().len(), 2);
+
+        // #273 / #274 / #287 / #294 / #295: Fase 6 GlobalSettings sanitize & schedule predicate
+        let mut gs = GlobalSettings {
+            auto_backup_dir: Some("/tmp/respaldos".into()),
+            auto_backup_retention: 99,
+            auto_backup_schedule_enabled: true,
+            auto_backup_weekday: 0,
+            auto_backup_hour: 0,
+            line_height_scale: "relaxed".into(),
+            font_family: "readable".into(),
+            ..GlobalSettings::default()
+        };
+        gs.app_net_timeout_secs
+            .insert("org.ejemplo.app".into(), 120);
+        gs.sanitize();
+        assert_eq!(gs.auto_backup_retention, 30);
+        assert_eq!(gs.app_net_timeout_secs["org.ejemplo.app"], 60);
+        let now = chrono::Local::now();
+        use chrono::Datelike;
+        gs.auto_backup_weekday = now.weekday().num_days_from_sunday() as u8;
+        assert!(gs.should_run_scheduled_backup(now));
+        gs.auto_backup_last_scheduled_date = Some(now.format("%Y-%m-%d").to_string());
+        assert!(!gs.should_run_scheduled_backup(now));
     }
 }

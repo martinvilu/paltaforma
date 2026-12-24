@@ -619,6 +619,67 @@ pub fn utf8_valid_prefix_len(bytes: &[u8]) -> HostResult<usize> {
     }
 }
 
+/// Fase 6 #281: Detects and decodes UTF-16 LE, UTF-16 BE, UTF-8 (with optional BOM), or Windows-1252 text bytes.
+pub fn decode_text_bytes_auto(bytes: &[u8]) -> (String, &'static str) {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        return (String::from_utf16_lossy(&u16s), "utf-16le");
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        return (String::from_utf16_lossy(&u16s), "utf-16be");
+    }
+    // Heuristic UTF-16 without BOM: check null-byte cadence on ASCII-heavy CSV headers
+    if bytes.len() >= 8 && bytes.len().is_multiple_of(2) {
+        let sample = &bytes[..bytes.len().min(128)];
+        let even_zeros = sample.iter().step_by(2).filter(|&&b| b == 0).count();
+        let odd_zeros = sample
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .filter(|&&b| b == 0)
+            .count();
+        let pairs = sample.len() / 2;
+        if pairs >= 4 && odd_zeros * 10 >= pairs * 6 && even_zeros == 0 {
+            let u16s: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            return (String::from_utf16_lossy(&u16s), "utf-16le");
+        }
+        if pairs >= 4 && even_zeros * 10 >= pairs * 6 && odd_zeros == 0 {
+            let u16s: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c))
+                .collect();
+            return (String::from_utf16_lossy(&u16s), "utf-16be");
+        }
+    }
+    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match std::str::from_utf8(clean) {
+        Ok(s) => (s.to_string(), "utf-8"),
+        Err(e) if e.error_len().is_none() => (
+            String::from_utf8_lossy(&clean[..e.valid_up_to()]).into_owned(),
+            "utf-8",
+        ),
+        Err(_) => (decode_windows_1252(clean), "windows-1252"),
+    }
+}
+
 /// Decodes Windows-1252 / Latin-1 bytes into UTF-8 String (QoL #65).
 pub fn decode_windows_1252(bytes: &[u8]) -> String {
     const CP1252_HIGH: [char; 32] = [
@@ -1473,6 +1534,28 @@ impl FoldersStoreFile {
     }
 }
 
+/// Fase 6 #285: Allows the user to toggle a granted persistent folder into read-only mode
+/// from App Settings even if the module manifest requests write access.
+pub fn set_persistent_folder_readonly(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    folder_id: &str,
+    read_only: bool,
+) -> HostResult<PersistentFolderRecord> {
+    let store_path = paths.profile_folders_path(module_id, profile_id);
+    let mut st = FoldersStoreFile::load(&store_path);
+    let rec = st
+        .folders
+        .iter_mut()
+        .find(|f| f.folder_id == folder_id)
+        .ok_or_else(|| HostError::not_found("Carpeta persistente no encontrada."))?;
+    rec.read_only = read_only;
+    let updated = rec.clone();
+    st.save(&store_path)?;
+    Ok(updated)
+}
+
 #[derive(Debug, Deserialize)]
 struct PickFolderParams {
     #[serde(default)]
@@ -2134,12 +2217,49 @@ pub async fn dispatch(
             buf.truncate(read_total);
 
             let force_cp1252 = matches!(enc_mode.as_str(), "windows-1252" | "cp1252" | "latin1" | "latin-1");
+            let force_utf16le = matches!(enc_mode.as_str(), "utf-16le" | "utf16le");
+            let force_utf16be = matches!(enc_mode.as_str(), "utf-16be" | "utf16be");
             let (text, next_offset, detected_encoding) = if force_cp1252 {
                 (
                     decode_windows_1252(&buf),
                     p.offset + (buf.len() as u64),
                     "windows-1252",
                 )
+            } else if force_utf16le {
+                let even = buf.len() - (buf.len() % 2);
+                let body = buf[..even].strip_prefix(&[0xFF, 0xFE]).unwrap_or(&buf[..even]);
+                let u16s: Vec<u16> = body
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_le_bytes(c))
+                    .collect();
+                (
+                    String::from_utf16_lossy(&u16s),
+                    p.offset + (even as u64),
+                    "utf-16le",
+                )
+            } else if force_utf16be {
+                let even = buf.len() - (buf.len() % 2);
+                let body = buf[..even].strip_prefix(&[0xFE, 0xFF]).unwrap_or(&buf[..even]);
+                let u16s: Vec<u16> = body
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_be_bytes(c))
+                    .collect();
+                (
+                    String::from_utf16_lossy(&u16s),
+                    p.offset + (even as u64),
+                    "utf-16be",
+                )
+            } else if enc_mode == "auto"
+                && entry.extension == ".csv"
+                && (buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]))
+            {
+                let even = buf.len() - (buf.len() % 2);
+                let (decoded, enc) = decode_text_bytes_auto(&buf[..even]);
+                (decoded, p.offset + (even as u64), enc)
             } else {
                 match utf8_valid_prefix_len(&buf) {
                     Ok(valid_len) => {
@@ -2149,11 +2269,8 @@ pub async fn dispatch(
                     }
                     Err(e) => {
                         if enc_mode == "auto" && entry.extension == ".csv" {
-                            (
-                                decode_windows_1252(&buf),
-                                p.offset + (buf.len() as u64),
-                                "windows-1252",
-                            )
+                            let (decoded, enc) = decode_text_bytes_auto(&buf);
+                            (decoded, p.offset + (buf.len() as u64), enc)
                         } else {
                             return Err(e);
                         }
@@ -2181,14 +2298,7 @@ pub async fn dispatch(
                 .read(&mut buf)
                 .map_err(|_| HostError::backend("No se pudo leer vista previa CSV."))?;
             buf.truncate(n);
-            let (text, detected_encoding) = match std::str::from_utf8(&buf) {
-                Ok(s) => (s.to_string(), "utf-8"),
-                Err(e) if e.error_len().is_none() => (
-                    String::from_utf8_lossy(&buf[..e.valid_up_to()]).into_owned(),
-                    "utf-8",
-                ),
-                Err(_) => (decode_windows_1252(&buf), "windows-1252"),
-            };
+            let (text, detected_encoding) = decode_text_bytes_auto(&buf);
             let (delimiter, headers, rows) = parse_csv_preview(&text);
             let detected_date_format = detect_csv_date_format(&rows);
             Ok(json!({
@@ -3010,5 +3120,40 @@ mod tests {
         assert!(record_folder_write_and_check_burst(
             "org.b", "default", "fld_b", 2
         ));
+
+        // Fase 6 #281: UTF-16 LE & UTF-16 BE Excel CSV auto-detection and conversion
+        let mut utf16le = vec![0xFFu8, 0xFEu8];
+        for cu in "Cliente;Importe\nSofía;1500\n".encode_utf16() {
+            utf16le.extend_from_slice(&cu.to_le_bytes());
+        }
+        let (dec_le, enc_le) = decode_text_bytes_auto(&utf16le);
+        assert_eq!(enc_le, "utf-16le");
+        assert!(dec_le.contains("Sofía;1500"));
+
+        let mut utf16be = vec![0xFEu8, 0xFFu8];
+        for cu in "A,B\n1,2\n".encode_utf16() {
+            utf16be.extend_from_slice(&cu.to_be_bytes());
+        }
+        let (dec_be, enc_be) = decode_text_bytes_auto(&utf16be);
+        assert_eq!(enc_be, "utf-16be");
+        assert!(dec_be.contains("A,B"));
+
+        // Fase 6 #285: User can toggle a granted persistent folder to read-only in folders.json
+        let fpath = paths.profile_folders_path("org.test.app", "default");
+        let st = FoldersStoreFile {
+            folders: vec![PersistentFolderRecord {
+                folder_id: "fld_1".into(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                display_name: "Reportes".into(),
+                read_only: false,
+                bookmark_token: None,
+                granted_at: "2026-12-24T00:00:00Z".into(),
+            }],
+        };
+        st.save(&fpath).unwrap();
+        let upd = set_persistent_folder_readonly(&paths, "org.test.app", "default", "fld_1", true)
+            .unwrap();
+        assert!(upd.read_only);
+        assert!(FoldersStoreFile::load(&fpath).folders[0].read_only);
     }
 }

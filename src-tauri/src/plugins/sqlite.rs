@@ -1220,6 +1220,225 @@ fn format_csv_row(fields: &[String]) -> String {
     line
 }
 
+/// Fase 6 #272: Per-table row count and approximate page/byte footprint in a profile SQLite DB.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SqliteTableStat {
+    pub db_name: String,
+    pub table_name: String,
+    pub row_count: i64,
+    pub approx_bytes: u64,
+    pub approx_pages: u64,
+}
+
+/// Fase 6 #272: Inspects every user table in all SQLite databases of a profile.
+pub fn inspect_profile_table_stats(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> HostResult<Vec<SqliteTableStat>> {
+    let db_dir = paths.profile_db_dir(module_id, profile_id);
+    if !db_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut stats = Vec::new();
+    let mut entries: Vec<PathBuf> = fs::read_dir(&db_dir)
+        .map_err(|_| HostError::backend("No se pudo leer el directorio de bases SQLite."))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("db") && p.is_file())
+        .collect();
+    entries.sort();
+
+    for db_path in entries {
+        let db_name = db_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("principal")
+            .to_string();
+        let Ok(conn) = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            continue;
+        };
+        let page_size: u64 = conn
+            .query_row("PRAGMA page_size;", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(SQLITE_PAGE_SIZE as i64)
+            .max(512) as u64;
+        let total_pages: u64 = conn
+            .query_row("PRAGMA page_count;", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(1)
+            .max(1) as u64;
+
+        let mut table_names: Vec<String> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for name in rows.flatten() {
+                    table_names.push(name);
+                }
+            }
+        }
+        let mut counts: Vec<(String, i64)> = Vec::new();
+        let mut sum_rows: i64 = 0;
+        for t in table_names {
+            let escaped = t.replace('"', "\"\"");
+            let cnt: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM \"{escaped}\""), [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(0);
+            sum_rows += cnt.max(0);
+            counts.push((t, cnt));
+        }
+
+        let table_count = counts.len().max(1) as u64;
+        for (table_name, row_count) in counts {
+            // Try dbstat first if compiled into rusqlite; otherwise estimate proportionally by rows
+            let dbstat_pages: Option<(u64, u64)> = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name = ?1",
+                    [&table_name],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?.max(0) as u64,
+                            r.get::<_, i64>(1)?.max(0) as u64,
+                        ))
+                    },
+                )
+                .ok()
+                .filter(|(p, _)| *p > 0);
+            let (approx_pages, approx_bytes) = if let Some((p, b)) = dbstat_pages {
+                (p, b)
+            } else if sum_rows > 0 {
+                let share = ((row_count.max(0) as f64) / (sum_rows as f64) * (total_pages as f64))
+                    .round() as u64;
+                let pages = share.max(if row_count > 0 { 1 } else { 0 });
+                (pages, pages * page_size)
+            } else {
+                let pages = (total_pages / table_count).max(1);
+                (pages, pages * page_size)
+            };
+            stats.push(SqliteTableStat {
+                db_name: db_name.clone(),
+                table_name,
+                row_count,
+                approx_bytes,
+                approx_pages,
+            });
+        }
+    }
+    Ok(stats)
+}
+
+/// Fase 6 #271: Executes an ad-hoc user SELECT query against a profile DB in strict read-only mode.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AdhocReadOnlySqlResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    pub truncated: bool,
+    pub elapsed_ms: u64,
+}
+
+pub fn run_adhoc_readonly_sql(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    db_name: &str,
+    sql: &str,
+    max_rows: usize,
+) -> HostResult<AdhocReadOnlySqlResult> {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return Err(HostError::invalid_params(
+            "Ingresá una consulta SQL SELECT.",
+        ));
+    }
+    reject_vacuum_into(trimmed)?;
+    let clean_db = db_name.trim().trim_end_matches(".db");
+    if clean_db.is_empty()
+        || !clean_db
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(HostError::invalid_params("Nombre de base SQLite inválido."));
+    }
+    let db_path = paths
+        .profile_db_dir(module_id, profile_id)
+        .join(format!("{clean_db}.db"));
+    let ro_scope = SqliteScope {
+        mode: SqliteMode::ReadOnly,
+        max_size_mb: 500,
+    };
+    let conn = open_db(&db_path, &ro_scope, false)?;
+
+    let start = Instant::now();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timed_out_clone = timed_out.clone();
+    conn.progress_handler(
+        5_000,
+        Some(move || {
+            if start.elapsed() > Duration::from_millis(STATEMENT_TIMEOUT_MS) {
+                timed_out_clone.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        }),
+    );
+
+    let mut stmt = conn
+        .prepare(trimmed)
+        .map_err(|e| map_sqlite_error(e, false, timed_out.load(Ordering::Relaxed)))?;
+    if !stmt.readonly() {
+        return Err(HostError::permission_denied(
+            "La consola avanzada solo permite consultas de lectura (SELECT).",
+        ));
+    }
+    let columns: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
+    let col_count = columns.len();
+    let limit = max_rows.clamp(1, 500);
+
+    let mut out_rows: Vec<Vec<Value>> = Vec::new();
+    let mut truncated = false;
+    let mut total_bytes = 0usize;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| map_sqlite_error(e, false, timed_out.load(Ordering::Relaxed)))?;
+
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| map_sqlite_error(e, false, timed_out.load(Ordering::Relaxed)))?
+    {
+        if out_rows.len() >= limit {
+            truncated = true;
+            break;
+        }
+        let mut rvec = Vec::with_capacity(col_count);
+        for i in 0..col_count {
+            let v = row
+                .get_ref(i)
+                .map_err(|e| map_sqlite_error(e, false, false))?;
+            let jv = sql_ref_to_json(v);
+            total_bytes += jv.to_string().len();
+            rvec.push(jv);
+        }
+        if total_bytes > MAX_QUERY_BYTES {
+            truncated = true;
+            break;
+        }
+        out_rows.push(rvec);
+    }
+
+    Ok(AdhocReadOnlySqlResult {
+        columns,
+        rows: out_rows,
+        truncated,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1613,5 +1832,31 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(ro_err.code, crate::error::E_PERMISSION_DENIED);
+
+        // Fase 6 #271 & #272: Per-table stats and ad-hoc read-only SQL console
+        let tstats = inspect_profile_table_stats(&paths, "org.test.app", "default").unwrap();
+        assert!(tstats
+            .iter()
+            .any(|s| s.table_name == "notas" && s.row_count == 1));
+        let adhoc_ok = run_adhoc_readonly_sql(
+            &paths,
+            "org.test.app",
+            "default",
+            "principal",
+            "SELECT COUNT(*) AS total FROM notas",
+            100,
+        )
+        .unwrap();
+        assert_eq!(adhoc_ok.columns, vec!["total"]);
+        assert_eq!(adhoc_ok.rows[0][0], 1);
+        let adhoc_write = run_adhoc_readonly_sql(
+            &paths,
+            "org.test.app",
+            "default",
+            "principal",
+            "DELETE FROM notas",
+            100,
+        );
+        assert!(adhoc_write.is_err());
     }
 }

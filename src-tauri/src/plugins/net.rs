@@ -182,6 +182,41 @@ impl TokenBucket {
     }
 }
 
+/// Fase 6 #286: Metadata-only entry for cooperative offline retryable requests.
+#[derive(Debug, Clone, Serialize)]
+pub struct OfflineQueueEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub module_id: String,
+    pub profile_id: String,
+    pub method: String,
+    pub host: String,
+    pub url: String,
+    pub tag: Option<String>,
+}
+
+/// Fase 6 #288: Allowed vs actually contacted host map entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct NetHostUsageEntry {
+    pub host: String,
+    pub source: String, // "manifest" | "local" | "session"
+    pub contacted: bool,
+    pub request_count: usize,
+    pub last_contacted_at: Option<String>,
+}
+
+/// Fase 6 #290: Result of probing connectivity against a specific host/port.
+#[derive(Debug, Clone, Serialize)]
+pub struct HostConnectivityProbe {
+    pub host: String,
+    pub port: u16,
+    pub reachable: bool,
+    pub dns_ms: u64,
+    pub connect_ms: u64,
+    pub resolved_ips: Vec<String>,
+    pub message: String,
+}
+
 #[derive(Default)]
 pub struct NetLimiter {
     global: OnceSemaphore,
@@ -190,6 +225,8 @@ pub struct NetLimiter {
     audit_log: Mutex<VecDeque<NetAuditEntry>>,
     /// Fase 2 #87: Session-only approved hosts (in memory only, never persisted to permissions.json)
     session_approved_hosts: Mutex<HashSet<(String, String)>>,
+    /// Fase 6 #286: Cooperative offline retry queue (metadata-only, never stores secrets/bodies)
+    offline_queue: Mutex<VecDeque<OfflineQueueEntry>>,
 }
 
 struct OnceSemaphore(Arc<Semaphore>);
@@ -256,6 +293,115 @@ impl NetLimiter {
             .filter(|e| module_id.is_none_or(|m| e.module_id == m))
             .cloned()
             .collect()
+    }
+
+    /// Fase 6 #286: Records a retryable request that could not run while offline.
+    pub fn enqueue_offline_retry(&self, entry: OfflineQueueEntry) {
+        let mut q = self.offline_queue.lock().unwrap();
+        if q.len() >= 100 {
+            q.pop_front();
+        }
+        q.push_back(entry);
+    }
+
+    pub fn list_offline_queue(&self, module_id: Option<&str>) -> Vec<OfflineQueueEntry> {
+        let q = self.offline_queue.lock().unwrap();
+        q.iter()
+            .rev()
+            .filter(|e| module_id.is_none_or(|m| e.module_id == m))
+            .cloned()
+            .collect()
+    }
+
+    pub fn clear_offline_queue(&self, module_id: Option<&str>) -> usize {
+        let mut q = self.offline_queue.lock().unwrap();
+        let before = q.len();
+        if let Some(m) = module_id {
+            q.retain(|e| e.module_id != m);
+        } else {
+            q.clear();
+        }
+        before.saturating_sub(q.len())
+    }
+
+    /// Fase 6 #288: Builds a comparison of allowed hosts vs hosts actually contacted in audit log.
+    pub fn build_host_usage_map(
+        &self,
+        module_id: &str,
+        scope: Option<&NetScope>,
+    ) -> Vec<NetHostUsageEntry> {
+        let audit = self.recent_audit(Some(module_id));
+        let mut out: Vec<NetHostUsageEntry> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        let count_host = |pattern: &str| -> (usize, Option<String>) {
+            let pat_lower = pattern.to_ascii_lowercase();
+            let mut cnt = 0usize;
+            let mut last: Option<String> = None;
+            for e in &audit {
+                let h = e.host.to_ascii_lowercase();
+                let matches = if let Some(suf) = pat_lower.strip_prefix("*.") {
+                    h.ends_with(&format!(".{suf}"))
+                } else {
+                    h == pat_lower
+                };
+                if matches {
+                    cnt += 1;
+                    if last.is_none() {
+                        last = Some(e.timestamp.clone());
+                    }
+                }
+            }
+            (cnt, last)
+        };
+
+        if let Some(sc) = scope {
+            for h in &sc.allowed_hosts {
+                if seen.insert(h.to_ascii_lowercase()) {
+                    let (request_count, last_contacted_at) = count_host(h);
+                    out.push(NetHostUsageEntry {
+                        host: h.clone(),
+                        source: "manifest".to_string(),
+                        contacted: request_count > 0,
+                        request_count,
+                        last_contacted_at,
+                    });
+                }
+            }
+            for h in &sc.allowed_local_hosts {
+                if seen.insert(h.to_ascii_lowercase()) {
+                    let (request_count, last_contacted_at) = count_host(h);
+                    out.push(NetHostUsageEntry {
+                        host: h.clone(),
+                        source: "local".to_string(),
+                        contacted: request_count > 0,
+                        request_count,
+                        last_contacted_at,
+                    });
+                }
+            }
+        }
+        let session_hosts: Vec<String> = self
+            .session_approved_hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == module_id)
+            .map(|(_, h)| h.clone())
+            .collect();
+        for sh in session_hosts {
+            if seen.insert(sh.to_ascii_lowercase()) {
+                let (request_count, last_contacted_at) = count_host(&sh);
+                out.push(NetHostUsageEntry {
+                    host: sh,
+                    source: "session".to_string(),
+                    contacted: request_count > 0,
+                    request_count,
+                    last_contacted_at,
+                });
+            }
+        }
+        out
     }
 
     pub fn clear_audit(&self, module_id: Option<&str>) {
@@ -557,6 +703,10 @@ struct NetRequestParams {
     auth_profile: Option<String>,
     #[serde(default = "default_cache_mode")]
     cache_mode: String, // "default" | "prefer_cache_offline" | "no_cache"
+    #[serde(default)]
+    retryable: bool,
+    #[serde(default)]
+    retry_tag: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1073,10 +1223,21 @@ async fn handle_request(
         ));
     }
 
-    let timeout_ms = p
-        .timeout_ms
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
-        .clamp(500, MAX_TIMEOUT_MS);
+    // Fase 6 #287: Respect per-app configured max timeout from GlobalSettings (clamped 5..=60 s)
+    let gs = crate::config::GlobalSettings::load_or_default(&paths.settings_path());
+    let app_max_ms = gs
+        .app_net_timeout_secs
+        .get(&module_id)
+        .copied()
+        .map(|s| s.clamp(5, 60) * 1000)
+        .unwrap_or(MAX_TIMEOUT_MS);
+    let default_ms = gs
+        .app_net_timeout_secs
+        .get(&module_id)
+        .copied()
+        .map(|s| s.clamp(5, 60) * 1000)
+        .unwrap_or(DEFAULT_TIMEOUT_MS);
+    let timeout_ms = p.timeout_ms.unwrap_or(default_ms).clamp(500, app_max_ms);
 
     let initial_host_hint = Url::parse(&p.url)
         .ok()
@@ -1384,6 +1545,21 @@ async fn handle_request(
                         continue;
                     }
                     let mapped = map_reqwest_error(&e);
+                    if mapped.code == E_OFFLINE && p.retryable {
+                        limiter.enqueue_offline_retry(OfflineQueueEntry {
+                            id: format!(
+                                "oq_{}",
+                                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+                            ),
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            module_id: module_id.clone(),
+                            profile_id: profile_id.clone(),
+                            method: http_method_str.clone(),
+                            host: initial_req_host.clone(),
+                            url: redact_sensitive_url_params(current_url.as_str()),
+                            tag: p.retry_tag.clone(),
+                        });
+                    }
                     if mapped.code == E_OFFLINE && p.cache_mode == "prefer_cache_offline" {
                         if let Some((cmeta, cbody)) = cached {
                             let data = parse_response_body(&p.response_type, &cbody)?;
@@ -1878,6 +2054,125 @@ async fn handle_download_and_save(
     ))
 }
 
+/// Fase 6 #290: Probes DNS resolution + TCP connect latency against a concrete host/port.
+pub async fn probe_host_connectivity(
+    raw_host: &str,
+    port: u16,
+    allow_local: bool,
+) -> HostConnectivityProbe {
+    let host = raw_host
+        .trim()
+        .trim_start_matches("*.")
+        .to_ascii_lowercase();
+    let p = if port == 0 { 443 } else { port };
+    if host.is_empty() || host.contains('/') || host.contains(' ') {
+        return HostConnectivityProbe {
+            host,
+            port: p,
+            reachable: false,
+            dns_ms: 0,
+            connect_ms: 0,
+            resolved_ips: vec![],
+            message: "Nombre de host inválido.".to_string(),
+        };
+    }
+
+    let dns_start = Instant::now();
+    let target_addr = format!("{host}:{p}");
+    let lookup_res =
+        tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host(target_addr)).await;
+    let dns_ms = dns_start.elapsed().as_millis() as u64;
+
+    let addrs: Vec<SocketAddr> = match lookup_res {
+        Ok(Ok(iter)) => iter.collect(),
+        Ok(Err(e)) => {
+            return HostConnectivityProbe {
+                host,
+                port: p,
+                reachable: false,
+                dns_ms,
+                connect_ms: 0,
+                resolved_ips: vec![],
+                message: format!("Error de resolución DNS: {e}"),
+            };
+        }
+        Err(_) => {
+            return HostConnectivityProbe {
+                host,
+                port: p,
+                reachable: false,
+                dns_ms,
+                connect_ms: 0,
+                resolved_ips: vec![],
+                message: "Tiempo agotado resolviendo DNS.".to_string(),
+            };
+        }
+    };
+
+    if addrs.is_empty() {
+        return HostConnectivityProbe {
+            host,
+            port: p,
+            reachable: false,
+            dns_ms,
+            connect_ms: 0,
+            resolved_ips: vec![],
+            message: "DNS no devolvió direcciones IP.".to_string(),
+        };
+    }
+
+    let resolved_ips: Vec<String> = addrs.iter().map(|a| a.ip().to_string()).collect();
+    if !allow_local && addrs.iter().any(|a| is_blocked_ip(a.ip())) {
+        return HostConnectivityProbe {
+            host,
+            port: p,
+            reachable: false,
+            dns_ms,
+            connect_ms: 0,
+            resolved_ips,
+            message: "El host resuelve a una IP privada/local bloqueada por seguridad.".to_string(),
+        };
+    }
+
+    let conn_start = Instant::now();
+    let conn_res = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::net::TcpStream::connect(addrs[0]),
+    )
+    .await;
+    let connect_ms = conn_start.elapsed().as_millis() as u64;
+
+    match conn_res {
+        Ok(Ok(_)) => HostConnectivityProbe {
+            host,
+            port: p,
+            reachable: true,
+            dns_ms,
+            connect_ms,
+            resolved_ips,
+            message: format!("Conexión exitosa en {connect_ms} ms (DNS {dns_ms} ms)."),
+        },
+        Ok(Err(e)) => HostConnectivityProbe {
+            host,
+            port: p,
+            reachable: false,
+            dns_ms,
+            connect_ms,
+            resolved_ips,
+            message: format!("No se pudo abrir conexión TCP:{p} ({e})."),
+        },
+        Err(_) => HostConnectivityProbe {
+            host,
+            port: p,
+            reachable: false,
+            dns_ms,
+            connect_ms,
+            resolved_ips,
+            message: format!("Tiempo agotado conectando a TCP:{p} (posible firewall)."),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2054,5 +2349,57 @@ mod tests {
         assert_eq!(parse_cache_max_age_secs(&h), 600);
         h.insert("cache-control".into(), "no-store".into());
         assert_eq!(parse_cache_max_age_secs(&h), 3600);
+
+        // Fase 6 #286 & #288: Cooperative offline queue + allowed vs contacted host map
+        let lim = NetLimiter::new();
+        lim.enqueue_offline_retry(OfflineQueueEntry {
+            id: "q1".into(),
+            timestamp: "2026-12-24T00:00:00Z".into(),
+            module_id: "org.a".into(),
+            profile_id: "default".into(),
+            method: "POST".into(),
+            host: "api.ejemplo.org".into(),
+            url: "https://api.ejemplo.org/sync".into(),
+            tag: Some("sync-facturas".into()),
+        });
+        assert_eq!(lim.list_offline_queue(Some("org.a")).len(), 1);
+        lim.record_audit(NetAuditEntry {
+            timestamp: "2026-12-24T00:01:00Z".into(),
+            module_id: "org.a".into(),
+            profile_id: "default".into(),
+            method: "GET".into(),
+            host: "api.ejemplo.org".into(),
+            status: Some(200),
+            from_cache: false,
+            cache_age_secs: None,
+            cache_max_age_secs: None,
+            cache_stale: None,
+            bytes: 128,
+            error_code: None,
+            redirect_count: 0,
+            final_host: None,
+            injected_auth_header: None,
+            sanitized_headers: vec![],
+        });
+        let scope = NetScope {
+            allowed_hosts: vec!["api.ejemplo.org".into(), "unused.ejemplo.org".into()],
+            allowed_local_hosts: vec![],
+            allowed_methods: vec!["GET".into()],
+            allow_local_http: false,
+            allow_user_urls: false,
+            allow_cache: false,
+            approved_user_hosts: vec![],
+            auth_profiles: BTreeMap::new(),
+        };
+        let map = lim.build_host_usage_map("org.a", Some(&scope));
+        assert_eq!(map.len(), 2);
+        assert!(map
+            .iter()
+            .any(|m| m.host == "api.ejemplo.org" && m.contacted && m.request_count == 1));
+        assert!(map
+            .iter()
+            .any(|m| m.host == "unused.ejemplo.org" && !m.contacted));
+        assert_eq!(lim.clear_offline_queue(Some("org.a")), 1);
+        assert!(lim.list_offline_queue(Some("org.a")).is_empty());
     }
 }

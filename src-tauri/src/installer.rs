@@ -33,6 +33,93 @@ pub struct InstallInspection {
     pub high_impact_permissions: Vec<String>,
     pub added_permissions: Vec<String>,
     pub removed_permissions: Vec<String>,
+    pub added_net_hosts: Vec<String>,
+    pub removed_net_hosts: Vec<String>,
+}
+
+/// Fase 6 #252: Rich "Acerca de" metadata & integrity hash for an installed module.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModuleAboutInfo {
+    pub module_id: String,
+    pub name: String,
+    pub summary: String,
+    pub version: String,
+    pub author: Option<String>,
+    pub license: Option<String>,
+    pub min_host_version: String,
+    pub python_api: String,
+    pub dependencies: Vec<String>,
+    pub package_sha256: String,
+    pub installed_at: String,
+    pub capabilities_summary: Vec<String>,
+    pub allowed_net_hosts: Vec<String>,
+}
+
+/// Fase 6 #252: Builds the "Acerca de" capability and SHA-256 package summary for an installed app.
+pub fn build_module_about_info(paths: &AppPaths, module_id: &str) -> HostResult<ModuleAboutInfo> {
+    use sha2::{Digest, Sha256};
+
+    let store = PermissionsStore::load(&paths.permissions_path())?;
+    let rec = store
+        .modules
+        .get(module_id)
+        .ok_or_else(|| HostError::not_found("Aplicación no instalada."))?;
+
+    let manifest_raw = fs::read_to_string(paths.module_manifest_path(module_id))
+        .map_err(|_| HostError::not_found("No se encontró el manifiesto instalado."))?;
+    let manifest: ModuleManifest = toml::from_str(&manifest_raw)
+        .map_err(|_| HostError::invalid_params("Manifiesto instalado con formato inválido."))?;
+
+    let ver_dir = paths.module_version_dir(module_id, &rec.version);
+    let mut rel_files: Vec<PathBuf> = Vec::new();
+    fn collect_files(base: &Path, cur: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = fs::read_dir(cur) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    collect_files(base, &p, out);
+                } else if p.is_file() {
+                    if let Ok(rel) = p.strip_prefix(base) {
+                        out.push(rel.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    collect_files(&ver_dir, &ver_dir, &mut rel_files);
+    rel_files.sort();
+    let mut hasher = Sha256::new();
+    for rel in &rel_files {
+        hasher.update(rel.to_string_lossy().replace('\\', "/").as_bytes());
+        hasher.update(b"\0");
+        if let Ok(bytes) = fs::read(ver_dir.join(rel)) {
+            hasher.update(&bytes);
+        }
+        hasher.update(b"\n");
+    }
+    let package_sha256 = hex::encode(hasher.finalize());
+
+    let mut allowed_net_hosts = Vec::new();
+    if let Some(ref net) = rec.granted_scopes.net {
+        allowed_net_hosts.extend(net.allowed_hosts.iter().cloned());
+        allowed_net_hosts.extend(net.allowed_local_hosts.iter().cloned());
+    }
+
+    Ok(ModuleAboutInfo {
+        module_id: manifest.module.id,
+        name: manifest.module.name,
+        summary: manifest.module.summary,
+        version: rec.version.clone(),
+        author: manifest.module.author,
+        license: manifest.module.license,
+        min_host_version: manifest.module.min_host_version,
+        python_api: manifest.runtime.python_api,
+        dependencies: manifest.runtime.dependencies,
+        package_sha256,
+        installed_at: rec.installed_at.clone(),
+        capabilities_summary: rec.granted_scopes.human_readable_summaries(),
+        allowed_net_hosts,
+    })
 }
 
 /// Validates a relative path inside a ZIP archive (rejects `..`, root, prefixes, backslashes).
@@ -248,6 +335,8 @@ pub fn inspect_local_zip(
 
     let mut added_permissions = Vec::new();
     let mut removed_permissions = Vec::new();
+    let mut added_net_hosts = Vec::new();
+    let mut removed_net_hosts = Vec::new();
 
     if let Some(existing) = store.modules.get(&manifest.module.id) {
         let old_ver = Version::parse(&existing.version).unwrap_or_else(|_| Version::new(0, 0, 0));
@@ -273,6 +362,36 @@ pub fn inspect_local_zip(
                 removed_permissions.push(s.clone());
             }
         }
+
+        // Fase 6 #289: Specifically highlight new/removed [permissions.net] hosts on upgrade
+        let collect_hosts = |net_opt: Option<&crate::config::NetScope>| -> Vec<String> {
+            let mut out = Vec::new();
+            if let Some(n) = net_opt {
+                for h in &n.allowed_hosts {
+                    if !out.contains(h) {
+                        out.push(h.clone());
+                    }
+                }
+                for h in &n.allowed_local_hosts {
+                    if !out.contains(h) {
+                        out.push(h.clone());
+                    }
+                }
+            }
+            out
+        };
+        let old_hosts = collect_hosts(existing.granted_scopes.net.as_ref());
+        let new_hosts = collect_hosts(scopes.net.as_ref());
+        for h in &new_hosts {
+            if !old_hosts.contains(h) {
+                added_net_hosts.push(h.clone());
+            }
+        }
+        for h in &old_hosts {
+            if !new_hosts.contains(h) {
+                removed_net_hosts.push(h.clone());
+            }
+        }
     }
 
     Ok(InstallInspection {
@@ -288,6 +407,8 @@ pub fn inspect_local_zip(
         high_impact_permissions,
         added_permissions,
         removed_permissions,
+        added_net_hosts,
+        removed_net_hosts,
     })
 }
 
@@ -712,7 +833,18 @@ max_size_mb = 50
         let insp2 = inspect_local_zip(&paths, &v2_zip, &lock).unwrap();
         assert!(insp2.is_upgrade);
         assert!(insp2.requires_reconsent);
+        // Fase 6 #289: New host explicitly highlighted
+        assert_eq!(insp2.added_net_hosts, vec!["api.dolarapi.com".to_string()]);
         confirm_install_local_zip(&paths, &v2_zip, &lock).unwrap();
+
+        // Fase 6 #252: About info includes version, deps & deterministic SHA-256
+        let about = build_module_about_info(&paths, "org.ejemplo.demo").unwrap();
+        assert_eq!(about.version, "1.1.0");
+        assert_eq!(about.package_sha256.len(), 64);
+        assert_eq!(
+            about.allowed_net_hosts,
+            vec!["api.dolarapi.com".to_string()]
+        );
 
         // Downgrade back to v1.0.0 rejected
         assert!(inspect_local_zip(&paths, &v1_zip, &lock).is_err());
