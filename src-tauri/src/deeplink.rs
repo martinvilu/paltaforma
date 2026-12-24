@@ -295,6 +295,38 @@ pub fn create_app_shortcut(
     )
 }
 
+/// Fase 10 #460: Wraps a PNG icon inside a standards-compliant Windows `.ico` container (Vista+ PNG-in-ICO).
+pub fn build_ico_from_png(png_bytes: &[u8]) -> HostResult<Vec<u8>> {
+    if png_bytes.len() < 24 || !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(HostError::invalid_params(
+            "Ícono PNG inválido para generar .ico.",
+        ));
+    }
+    let width = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    let height = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+    let w_byte = if width >= 256 { 0u8 } else { width as u8 };
+    let h_byte = if height >= 256 { 0u8 } else { height as u8 };
+    let data_len = png_bytes.len() as u32;
+    let offset = 22u32; // 6-byte ICONDIR + 16-byte ICONDIRENTRY
+
+    let mut out = Vec::with_capacity(22 + png_bytes.len());
+    // ICONDIR
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // Type = ICO
+    out.extend_from_slice(&1u16.to_le_bytes()); // Count = 1
+                                                // ICONDIRENTRY
+    out.push(w_byte);
+    out.push(h_byte);
+    out.push(0); // ColorCount
+    out.push(0); // Reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // Planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // BitCount
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(png_bytes);
+    Ok(out)
+}
+
 /// Fase 5 #209: Creates a desktop shortcut optionally launching the target app in read-only Safe Mode.
 #[allow(unused_variables)]
 pub fn create_app_shortcut_with_mode(

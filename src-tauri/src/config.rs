@@ -305,6 +305,53 @@ pub struct GlobalSettings {
     pub persist_net_audit_7d: bool,
     #[serde(default)]
     pub stability_telemetry: BTreeMap<String, AppStabilityEntry>,
+    // Fase 10 QoL (#451, #452, #455, #456, #473, #486, #492)
+    #[serde(default)]
+    pub sidebar_open: bool,
+    #[serde(default)]
+    pub last_seen_host_version: Option<String>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub custom_theme_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub user_macros: Vec<UserMacro>,
+    #[serde(default)]
+    pub registry_subscriptions: Vec<RegistrySubscription>,
+    #[serde(default)]
+    pub last_monthly_integrity_check: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct UserMacro {
+    pub id: String,
+    pub name: String,
+    pub steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RegistrySubscription {
+    pub label: String,
+    pub url: String,
+    pub pubkey: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct NamedBranding {
+    #[serde(default)]
+    pub organization: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub footer: String,
+    #[serde(default)]
+    pub logo_slot: Option<String>,
+    #[serde(default = "default_logo_align")]
+    pub logo_align: String,
+    #[serde(default = "default_logo_height_mm")]
+    pub logo_height_mm: f32,
+    #[serde(default)]
+    pub watermark: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -452,6 +499,13 @@ impl Default for GlobalSettings {
             persist_encrypted_drafts: false,
             persist_net_audit_7d: false,
             stability_telemetry: BTreeMap::new(),
+            sidebar_open: false,
+            last_seen_host_version: None,
+            onboarding_completed: false,
+            custom_theme_vars: BTreeMap::new(),
+            user_macros: Vec::new(),
+            registry_subscriptions: Vec::new(),
+            last_monthly_integrity_check: None,
         }
     }
 }
@@ -854,6 +908,21 @@ pub struct PrintProfile {
     // Fase 8 #379: Scale wide tables to fit within 1 page width
     #[serde(default)]
     pub fit_to_page_width: bool,
+    // Fase 10 #476 & #478: Visual branding studio (logo position/size) & multiple named brandings per profile
+    #[serde(default = "default_logo_align")]
+    pub logo_align: String,
+    #[serde(default = "default_logo_height_mm")]
+    pub logo_height_mm: f32,
+    #[serde(default)]
+    pub named_brandings: BTreeMap<String, NamedBranding>,
+}
+
+fn default_logo_align() -> String {
+    "left".to_string()
+}
+
+fn default_logo_height_mm() -> f32 {
+    12.0
 }
 
 fn default_print_font_size_pt() -> f32 {
@@ -914,6 +983,9 @@ impl Default for PrintProfile {
             header_divider: true,
             footer_divider: true,
             fit_to_page_width: false,
+            logo_align: default_logo_align(),
+            logo_height_mm: default_logo_height_mm(),
+            named_brandings: BTreeMap::new(),
         }
     }
 }
@@ -2177,6 +2249,96 @@ pub fn clamp_window_state_to_monitors(
     }
 }
 
+/// Fase 10 #455: Validates a local `theme.json` strictly allowing only CSS hex color overrides
+/// for approved shell tokens (no arbitrary CSS, URLs, or expressions).
+pub fn validate_custom_theme_json(raw: &str) -> HostResult<BTreeMap<String, String>> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "--bg",
+        "--surface",
+        "--border",
+        "--text",
+        "--muted",
+        "--primary",
+        "--primary-hover",
+        "--danger",
+    ];
+    let v: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|_| HostError::invalid_params("theme.json no es un JSON válido."))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| HostError::invalid_params("theme.json debe ser un objeto JSON."))?;
+    let mut out = BTreeMap::new();
+    for (k, val) in obj {
+        let key_norm = if k.starts_with("--") {
+            k.clone()
+        } else {
+            format!("--{k}")
+        };
+        if !ALLOWED_KEYS.contains(&key_norm.as_str()) {
+            continue;
+        }
+        let Some(s) = val.as_str() else {
+            return Err(HostError::invalid_params(format!(
+                "El color '{k}' en theme.json debe ser una cadena hex (#RRGGBB)."
+            )));
+        };
+        let trimmed = s.trim();
+        let bytes = trimmed.as_bytes();
+        let valid_hex = (bytes.len() == 4 || bytes.len() == 7)
+            && bytes[0] == b'#'
+            && bytes[1..].iter().all(|b| b.is_ascii_hexdigit());
+        if !valid_hex {
+            return Err(HostError::invalid_params(format!(
+                "Color inválido '{trimmed}' para '{k}' (usá formato #RGB o #RRGGBB)."
+            )));
+        }
+        out.insert(key_norm, trimmed.to_string());
+    }
+    if out.is_empty() {
+        return Err(HostError::invalid_params(
+            "theme.json no contiene colores válidos (--bg, --surface, --text, --primary, etc.).",
+        ));
+    }
+    Ok(out)
+}
+
+/// Fase 10 #453: Exports a shareable personal catalog of installed apps & versions (no local data/paths).
+pub fn export_personal_apps_catalog(paths: &AppPaths) -> HostResult<serde_json::Value> {
+    let store = PermissionsStore::load(&paths.permissions_path())?;
+    let apps: Vec<serde_json::Value> = store
+        .modules
+        .values()
+        .map(|m| {
+            serde_json::json!({
+                "module_id": m.module_id,
+                "name": m.name,
+                "version": m.version,
+                "category": m.category,
+                "summary": m.summary,
+                "ui_mode": m.ui_mode,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "schema": "paltaforma.personal-catalog/v1",
+        "exported_at": chrono::Utc::now().to_rfc3339(),
+        "host_version": HOST_VERSION,
+        "count": apps.len(),
+        "apps": apps,
+    }))
+}
+
+/// Fase 10 #491: Detects Portable Mode when `paltaforma.portable` exists next to the executable
+/// (or inside `exe_dir`), returning `(data_dir, is_portable)`.
+pub fn resolve_portable_data_dir(default_dir: PathBuf, exe_dir: Option<&Path>) -> (PathBuf, bool) {
+    if let Some(dir) = exe_dir {
+        if dir.join("paltaforma.portable").exists() {
+            return (dir.join("paltaforma-data"), true);
+        }
+    }
+    (default_dir, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2414,5 +2576,25 @@ mod tests {
         let clamped = clamp_window_state_to_monitors(&offscreen, &monitors);
         assert!(clamped.x.unwrap() >= 0 && clamped.x.unwrap() < 1920);
         assert_eq!(clamped.width, 1200);
+
+        // Fase 10 #455, #453, #491: Validated theme.json, personal catalog & portable mode detection
+        let theme_ok = validate_custom_theme_json(
+            r##"{"--primary":"#1d4ed8","bg":"#ffffff","ignored":"bad"}"##,
+        )
+        .unwrap();
+        assert_eq!(theme_ok["--primary"], "#1d4ed8");
+        assert_eq!(theme_ok["--bg"], "#ffffff");
+        assert!(validate_custom_theme_json(r##"{"--bg":"url(javascript:alert(1))"}"##).is_err());
+
+        let cat = export_personal_apps_catalog(&paths).unwrap();
+        assert_eq!(cat["count"], 1);
+
+        let port_dir = dir.path().join("pendrive");
+        fs::create_dir_all(&port_dir).unwrap();
+        fs::write(port_dir.join("paltaforma.portable"), b"1").unwrap();
+        let (resolved, is_port) =
+            resolve_portable_data_dir(dir.path().join("std"), Some(&port_dir));
+        assert!(is_port);
+        assert_eq!(resolved, port_dir.join("paltaforma-data"));
     }
 }

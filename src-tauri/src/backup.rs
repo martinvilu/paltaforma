@@ -1762,6 +1762,278 @@ pub fn export_audit_readonly_bundle(
     Ok(manifest)
 }
 
+/// Fase 10 #474: GFS (Grandfather-Father-Son) backup retention keeping the latest `weekly_keep`
+/// recent snapshots PLUS 1 snapshot per distinct calendar month (`YYYYMM`) up to `monthly_keep`.
+pub fn rotate_auto_backups_gfs(
+    backup_dir: &Path,
+    prefix: &str,
+    weekly_keep: usize,
+    monthly_keep: usize,
+) -> usize {
+    let Ok(rd) = fs::read_dir(backup_dir) else {
+        return 0;
+    };
+    let mut files: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let name = p.file_name()?.to_str()?.to_string();
+            if name.starts_with(prefix) && name.ends_with(".appbackup") {
+                Some((name, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    // Sort newest first (lexicographic descending on YYYYMMDDTHHMMSSZ suffix)
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (name, _) in files.iter().take(weekly_keep.max(1)) {
+        kept.insert(name.clone());
+    }
+    let mut seen_months: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (name, _) in &files {
+        if seen_months.len() >= monthly_keep {
+            break;
+        }
+        let rest = name.strip_prefix(prefix).unwrap_or(name);
+        if rest.len() >= 6 && rest[..6].bytes().all(|b| b.is_ascii_digit()) {
+            let ym = rest[..6].to_string();
+            if seen_months.insert(ym) {
+                kept.insert(name.clone());
+            }
+        }
+    }
+
+    let mut removed = 0usize;
+    for (name, p) in &files {
+        if !kept.contains(name) && fs::remove_file(p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Fase 10 #471: Packs all of `paltaforma` (`config/` + `modules/`) into a single encrypted
+/// master migration bundle (`.paltamaster`) for moving to a new computer.
+pub fn export_master_migration_bundle(
+    paths: &AppPaths,
+    dest_path: &Path,
+    passphrase: Option<&str>,
+) -> HostResult<serde_json::Value> {
+    let mut buf = Cursor::new(Vec::<u8>::new());
+    let mut sha_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut file_count = 0usize;
+
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        fn add_tree(
+            zip: &mut ZipWriter<&mut Cursor<Vec<u8>>>,
+            opts: SimpleFileOptions,
+            root: &Path,
+            rel_prefix: &str,
+            cur: &Path,
+            sha_map: &mut BTreeMap<String, String>,
+            file_count: &mut usize,
+        ) -> HostResult<()> {
+            let Ok(rd) = fs::read_dir(cur) else {
+                return Ok(());
+            };
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for p in entries {
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let dname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if dname == "net_cache" {
+                        continue;
+                    }
+                    add_tree(zip, opts, root, rel_prefix, &p, sha_map, file_count)?;
+                } else if meta.is_file() {
+                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if fname == "running.lock" || fname.ends_with("-shm") || fname.ends_with("-wal")
+                    {
+                        continue;
+                    }
+                    let Ok(rel) = p.strip_prefix(root) else {
+                        continue;
+                    };
+                    let key = format!("{rel_prefix}/{}", rel.to_string_lossy().replace('\\', "/"));
+                    let bytes = if fname.ends_with(".db") {
+                        let tmp = root.join(format!("._mig_{}.db", *file_count));
+                        if online_backup_file(&p, &tmp).is_ok() {
+                            let b = fs::read(&tmp).unwrap_or_default();
+                            let _ = fs::remove_file(&tmp);
+                            b
+                        } else {
+                            fs::read(&p).unwrap_or_default()
+                        }
+                    } else {
+                        fs::read(&p).unwrap_or_default()
+                    };
+                    sha_map.insert(key.clone(), sha256_hex(&bytes));
+                    zip.start_file(&key, opts).map_err(|_| {
+                        HostError::backend("No se pudo escribir archivo en paquete maestro.")
+                    })?;
+                    zip.write_all(&bytes).map_err(|_| {
+                        HostError::backend("No se pudo volcar archivo en paquete maestro.")
+                    })?;
+                    *file_count += 1;
+                }
+            }
+            Ok(())
+        }
+
+        add_tree(
+            &mut zip,
+            opts,
+            &paths.config_dir(),
+            "config",
+            &paths.config_dir(),
+            &mut sha_map,
+            &mut file_count,
+        )?;
+        add_tree(
+            &mut zip,
+            opts,
+            &paths.modules_dir(),
+            "modules",
+            &paths.modules_dir(),
+            &mut sha_map,
+            &mut file_count,
+        )?;
+
+        let manifest = serde_json::json!({
+            "format": "paltaforma-master-migration-v1",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "host_version": crate::config::HOST_VERSION,
+            "file_count": file_count,
+            "sha256": sha_map,
+        });
+        let man_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|_| HostError::backend("No se pudo serializar manifest-master.json."))?;
+        zip.start_file("manifest-master.json", opts)
+            .map_err(|_| HostError::backend("No se pudo escribir manifest-master.json."))?;
+        zip.write_all(&man_bytes)
+            .map_err(|_| HostError::backend("No se pudo guardar manifest-master.json."))?;
+        zip.finish()
+            .map_err(|_| HostError::backend("No se pudo cerrar el paquete maestro."))?;
+    }
+
+    let raw_zip = buf.into_inner();
+    let final_bytes = match passphrase.filter(|s| !s.is_empty()) {
+        Some(pass) => encrypt_backup_bytes(&raw_zip, pass)?,
+        None => raw_zip,
+    };
+    let size_bytes = final_bytes.len() as u64;
+    crate::plugins::write_file_atomic(dest_path, &final_bytes)?;
+    Ok(serde_json::json!({
+        "file_count": file_count,
+        "size_bytes": size_bytes,
+        "encrypted": passphrase.is_some_and(|s| !s.is_empty()),
+    }))
+}
+
+/// Fase 10 #472: Restores a complete master migration bundle (`.paltamaster`) into `paths`,
+/// verifying SHA-256 checksums and rejecting zip-slip entries.
+pub fn restore_master_migration_bundle(
+    paths: &AppPaths,
+    src_path: &Path,
+    passphrase: Option<&str>,
+) -> HostResult<serde_json::Value> {
+    let raw = fs::read(src_path)
+        .map_err(|_| HostError::not_found("No se pudo leer el paquete maestro de migración."))?;
+    let zip_bytes = if raw.starts_with(ENC_MAGIC) {
+        let pass = passphrase.filter(|s| !s.is_empty()).ok_or_else(|| {
+            HostError::invalid_params("Este paquete maestro está cifrado; ingresá la contraseña.")
+        })?;
+        decrypt_backup_bytes(&raw, pass)?
+    } else {
+        raw
+    };
+
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).map_err(|_| {
+        HostError::invalid_params("El paquete maestro no es un archivo ZIP válido.")
+    })?;
+
+    let mut man_raw = String::new();
+    archive
+        .by_name("manifest-master.json")
+        .map_err(|_| {
+            HostError::invalid_params("Falta manifest-master.json en el paquete maestro.")
+        })?
+        .read_to_string(&mut man_raw)
+        .map_err(|_| HostError::invalid_params("manifest-master.json ilegible."))?;
+    let man: serde_json::Value = serde_json::from_str(&man_raw)
+        .map_err(|_| HostError::invalid_params("manifest-master.json inválido."))?;
+    if man.get("format").and_then(|v| v.as_str()) != Some("paltaforma-master-migration-v1") {
+        return Err(HostError::invalid_params(
+            "Formato de paquete maestro no reconocido.",
+        ));
+    }
+    let expected_map = man
+        .get("sha256")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| HostError::invalid_params("Falta tabla sha256 en manifest-master.json."))?;
+
+    // Pre-verify every file entry before writing to disk
+    let mut staged: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|_| HostError::invalid_params("Entrada ZIP corrupta en paquete maestro."))?;
+        let name = entry.name().replace('\\', "/");
+        if name == "manifest-master.json" || entry.is_dir() {
+            continue;
+        }
+        let clean_rel = crate::installer::sanitize_zip_entry_path(&name)?;
+        let clean_key = clean_rel.to_string_lossy().replace('\\', "/");
+        if !(clean_key.starts_with("config/") || clean_key.starts_with("modules/")) {
+            return Err(HostError::permission_denied(format!(
+                "Ruta no permitida en paquete maestro: '{clean_key}'."
+            )));
+        }
+        let mut data = Vec::new();
+        entry
+            .read_to_end(&mut data)
+            .map_err(|_| HostError::backend("No se pudo extraer archivo del paquete maestro."))?;
+        let expected_sha = expected_map
+            .get(&clean_key)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                HostError::invalid_params(format!("Archivo sin checksum: {clean_key}"))
+            })?;
+        if sha256_hex(&data) != expected_sha {
+            return Err(HostError::invalid_params(format!(
+                "Checksum SHA-256 inválido para '{clean_key}' (paquete dañado)."
+            )));
+        }
+        staged.push((paths.root.join(&clean_rel), data));
+    }
+
+    paths.ensure_base_dirs()?;
+    for (dest, data) in &staged {
+        crate::plugins::write_file_atomic(dest, data)?;
+    }
+
+    Ok(serde_json::json!({
+        "restored_files": staged.len(),
+        "host_version": man.get("host_version").cloned().unwrap_or_default(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2115,5 +2387,47 @@ mod tests {
         assert!(audit_dir.join("csv/principal__mov.csv").is_file());
         assert!(audit_dir.join("RESUMEN-AUDITORIA.pdf").is_file());
         assert!(audit_dir.join("manifest-auditoria.json").is_file());
+
+        // Fase 10 #471, #472 & #474: Encrypted master migration bundle + GFS backup rotation
+        let master_pkg = dir.path().join("todo-paltaforma.paltamaster");
+        let exp_m = export_master_migration_bundle(&paths, &master_pkg, Some("clave-maestra-2026"))
+            .unwrap();
+        assert_eq!(exp_m["encrypted"], true);
+        assert!(exp_m["file_count"].as_u64().unwrap() >= 2);
+
+        let dst_dir = tempdir().unwrap();
+        let dst_paths = AppPaths::new(dst_dir.path().to_path_buf());
+        dst_paths.ensure_base_dirs().unwrap();
+        assert!(restore_master_migration_bundle(&dst_paths, &master_pkg, Some("mala")).is_err());
+        let rest_m =
+            restore_master_migration_bundle(&dst_paths, &master_pkg, Some("clave-maestra-2026"))
+                .unwrap();
+        assert!(rest_m["restored_files"].as_u64().unwrap() >= 2);
+        assert!(dst_paths.permissions_path().is_file());
+
+        let gfs_dir = dir.path().join("gfs");
+        fs::create_dir_all(&gfs_dir).unwrap();
+        for name in [
+            "app-auto-20260110T100000Z.appbackup",
+            "app-auto-20260117T100000Z.appbackup",
+            "app-auto-20260214T100000Z.appbackup",
+            "app-auto-20260221T100000Z.appbackup",
+            "app-auto-20260307T100000Z.appbackup",
+            "app-auto-20260314T100000Z.appbackup",
+        ] {
+            fs::write(gfs_dir.join(name), b"x").unwrap();
+        }
+        let removed = rotate_auto_backups_gfs(&gfs_dir, "app-auto-", 2, 3);
+        assert!(removed >= 1);
+        // Must keep newest 2 (March) + at least 1 Feb + 1 Jan
+        assert!(gfs_dir
+            .join("app-auto-20260117T100000Z.appbackup")
+            .is_file());
+        assert!(gfs_dir
+            .join("app-auto-20260221T100000Z.appbackup")
+            .is_file());
+        assert!(gfs_dir
+            .join("app-auto-20260314T100000Z.appbackup")
+            .is_file());
     }
 }

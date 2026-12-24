@@ -102,6 +102,65 @@ pub async fn ping_registered_sidecar(paths: &AppPaths, sidecar_name: &str) -> Ho
     }))
 }
 
+/// Fase 10 #493: Health status of each sidecar registered in `config/sidecars.json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SidecarHealthEntry {
+    pub name: String,
+    pub executable: String,
+    pub exists: bool,
+    pub sha256_ok: bool,
+    pub detail: String,
+}
+
+/// Fase 10 #493: Checks that every registered sidecar binary still exists and matches its pinned SHA-256.
+pub fn check_registered_sidecars_health(paths: &AppPaths) -> Vec<SidecarHealthEntry> {
+    let registry = SidecarRegistry::load(&paths.sidecars_registry_path());
+    let mut out = Vec::new();
+    for (name, entry) in registry.sidecars {
+        let p = Path::new(&entry.executable);
+        if !p.is_file() {
+            out.push(SidecarHealthEntry {
+                name,
+                executable: entry.executable,
+                exists: false,
+                sha256_ok: false,
+                detail: "El binario no existe en la ruta registrada.".to_string(),
+            });
+            continue;
+        }
+        match sha256_file_hex(p) {
+            Ok(actual) if actual.eq_ignore_ascii_case(entry.sha256.trim()) => {
+                out.push(SidecarHealthEntry {
+                    name,
+                    executable: entry.executable,
+                    exists: true,
+                    sha256_ok: true,
+                    detail: "Íntegro (SHA-256 verificado ✓)".to_string(),
+                });
+            }
+            Ok(_) => {
+                out.push(SidecarHealthEntry {
+                    name,
+                    executable: entry.executable,
+                    exists: true,
+                    sha256_ok: false,
+                    detail: "⚠ El binario cambió en disco (SHA-256 no coincide).".to_string(),
+                });
+            }
+            Err(e) => {
+                out.push(SidecarHealthEntry {
+                    name,
+                    executable: entry.executable,
+                    exists: true,
+                    sha256_ok: false,
+                    detail: e.message,
+                });
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Deserialize)]
 struct SidecarCallParams {
     sidecar: String,

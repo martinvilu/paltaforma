@@ -35,6 +35,9 @@ pub struct InstallInspection {
     pub removed_permissions: Vec<String>,
     pub added_net_hosts: Vec<String>,
     pub removed_net_hosts: Vec<String>,
+    // Fase 10 #488: Minisign verification for local `.palta` + sibling `.minisig`
+    pub signature_verified: bool,
+    pub signature_signer: Option<String>,
 }
 
 /// Fase 6 #252: Rich "Acerca de" metadata & integrity hash for an installed module.
@@ -394,6 +397,28 @@ pub fn inspect_local_zip(
         }
     }
 
+    // Fase 10 #488: Check for sibling `<package>.minisig` and verify against trusted subscription pubkeys
+    let mut signature_verified = false;
+    let mut signature_signer: Option<String> = None;
+    let sig_path = PathBuf::from(format!("{}.minisig", zip_path.display()));
+    if sig_path.is_file() {
+        if let (Ok(pkg_bytes), Ok(sig_str)) = (fs::read(zip_path), fs::read_to_string(&sig_path)) {
+            let gs = crate::config::GlobalSettings::load_or_default(&paths.settings_path());
+            let trusted: Vec<(String, String)> = gs
+                .registry_subscriptions
+                .iter()
+                .filter(|s| !s.pubkey.trim().is_empty())
+                .map(|s| (s.label.clone(), s.pubkey.clone()))
+                .collect();
+            if let Some(signer) =
+                crate::registry::verify_package_minisig(&pkg_bytes, &sig_str, &trusted)
+            {
+                signature_verified = true;
+                signature_signer = Some(signer);
+            }
+        }
+    }
+
     Ok(InstallInspection {
         module_id: manifest.module.id,
         name: manifest.module.name,
@@ -402,13 +427,15 @@ pub fn inspect_local_zip(
         is_upgrade,
         previous_version,
         requires_reconsent,
-        unsigned_local_warning: true,
+        unsigned_local_warning: !signature_verified,
         permissions_summary: new_summaries,
         high_impact_permissions,
         added_permissions,
         removed_permissions,
         added_net_hosts,
         removed_net_hosts,
+        signature_verified,
+        signature_signer,
     })
 }
 
