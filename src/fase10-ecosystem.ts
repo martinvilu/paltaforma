@@ -13,6 +13,7 @@ import type {
   ActivePrintJob,
   GlobalSettings,
   InstalledModule,
+  InstallInspection,
   ParsedDeepLink,
   PrintProfile,
 } from "./ipc-types";
@@ -44,6 +45,7 @@ export interface Fase10Context {
   openPrintPreviewModal: (job: ActivePrintJob | null) => Promise<void>;
   refreshPrintPreview: () => Promise<void>;
   openHostPrefsModal: () => void;
+  openInstallConsentModal: (zipPath: string, insp: InstallInspection) => void;
 }
 
 export function initFase10Ecosystem(ctx: Fase10Context) {
@@ -758,6 +760,7 @@ document.getElementById("btn-check-reg-updates")?.addEventListener("click", asyn
         installed_version: string;
         available_version: string;
         download_url: string;
+        sha256: string;
       }>
     >("check_subscribed_registries_updates_cmd");
     box.replaceChildren();
@@ -767,7 +770,30 @@ document.getElementById("btn-check-reg-updates")?.addEventListener("click", asyn
       for (const u of updates) {
         const row = document.createElement("div");
         row.className = "profile-row";
-        row.textContent = `${u.name} (${u.module_id}): v${u.installed_version} → v${u.available_version} [${u.registry_label}]`;
+        const info = document.createElement("span");
+        info.textContent = `${u.name} (${u.module_id}): v${u.installed_version} → v${u.available_version} [${u.registry_label}]`;
+        const btnUpd = document.createElement("button");
+        btnUpd.type = "button";
+        btnUpd.className = "btn btn-sm btn-primary";
+        btnUpd.textContent = "Actualizar";
+        btnUpd.addEventListener("click", async () => {
+          btnUpd.disabled = true;
+          btnUpd.textContent = "Verificando…";
+          try {
+            const [zipPath, insp] = await invoke<[string, InstallInspection]>(
+              "download_and_inspect_registry_update_cmd",
+              { downloadUrl: u.download_url, expectedSha256: u.sha256 }
+            );
+            ctx.dlgHostPrefs.close();
+            ctx.openInstallConsentModal(zipPath, insp);
+          } catch (err: unknown) {
+            ctx.showToast("error", err instanceof Error ? err.message : String(err));
+          } finally {
+            btnUpd.disabled = false;
+            btnUpd.textContent = "Actualizar";
+          }
+        });
+        row.append(info, btnUpd);
         box.appendChild(row);
       }
     }
@@ -777,9 +803,9 @@ document.getElementById("btn-check-reg-updates")?.addEventListener("click", asyn
   }
 });
 
-// #489: Visual corporate ctx.proxy assistant
-document.getElementById("btn-run-ctx.proxy-assistant")?.addEventListener("click", async () => {
-  const box = document.getElementById("ctx.proxy-assistant-box");
+// #489: Visual corporate proxy assistant
+document.getElementById("btn-run-proxy-assistant")?.addEventListener("click", async () => {
+  const box = document.getElementById("proxy-assistant-box");
   if (!box) return;
   try {
     const diag = await invoke<{
@@ -801,7 +827,7 @@ document.getElementById("btn-run-ctx.proxy-assistant")?.addEventListener("click"
       `Proxy corporativo detectado: ${diag.https_proxy_configured ? "Sí" : "No"}`,
       diag.https_proxy_configured
         ? diag.https_proxy_reachable === false
-          ? `Recomendación: ${diag.https_proxy_warning ?? "El ctx.proxy configurado no responde. Verificá tu VPN o activá el modo Sin conexión."}`
+          ? `Recomendación: ${diag.https_proxy_warning ?? "El proxy configurado no responde. Verificá tu VPN o activá el modo Sin conexión."}`
           : "Recomendación: Proxy alcanzable. paltaforma usa los certificados raíz del SO (rustls-platform-verifier) automáticamente."
         : "Recomendación: Conexión directa. Si trabajás en red cerrada, configurá un espejo Pyodide o importá un bundle offline.",
       `Detalle: ${dnsDetail} · Registros auditados: ${diag.audit_entries}`,
@@ -812,7 +838,7 @@ document.getElementById("btn-run-ctx.proxy-assistant")?.addEventListener("click"
       box.appendChild(p);
     }
   } catch (e: unknown) {
-    box.textContent = `No se pudo diagnosticar el ctx.proxy: ${e instanceof Error ? e.message : String(e)}`;
+    box.textContent = `No se pudo diagnosticar el proxy: ${e instanceof Error ? e.message : String(e)}`;
   }
 });
 

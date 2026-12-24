@@ -327,6 +327,32 @@ pub fn build_ico_from_png(png_bytes: &[u8]) -> HostResult<Vec<u8>> {
     Ok(out)
 }
 
+/// Fase 10 #460: Wraps a PNG icon in a valid Apple `.icns` container (`icns` magic + OSType block).
+pub fn build_icns_from_png(png_bytes: &[u8]) -> HostResult<Vec<u8>> {
+    if png_bytes.len() < 24 || !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(HostError::invalid_params(
+            "Ícono PNG inválido para generar .icns.",
+        ));
+    }
+    let width = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    let ostype: &[u8; 4] = if width >= 512 {
+        b"ic09"
+    } else if width >= 256 {
+        b"ic08"
+    } else {
+        b"ic07"
+    };
+    let chunk_len = (8usize + png_bytes.len()) as u32;
+    let total_len = (8usize + chunk_len as usize) as u32;
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(b"icns");
+    out.extend_from_slice(&total_len.to_be_bytes());
+    out.extend_from_slice(ostype);
+    out.extend_from_slice(&chunk_len.to_be_bytes());
+    out.extend_from_slice(png_bytes);
+    Ok(out)
+}
+
 /// Fase 5 #209: Creates a desktop shortcut optionally launching the target app in read-only Safe Mode.
 #[allow(unused_variables)]
 pub fn create_app_shortcut_with_mode(
@@ -356,7 +382,16 @@ pub fn create_app_shortcut_with_mode(
 
     #[cfg(target_os = "windows")]
     let (file_name, content) = {
-        let icon_line = icon_path
+        let resolved_icon = icon_path.and_then(|p| {
+            let png = std::fs::read(p).ok()?;
+            let ico_bytes = build_ico_from_png(&png).ok()?;
+            let ico_dest = target_dir.join(format!("{safe_base}.ico"));
+            write_file_atomic(&ico_dest, &ico_bytes).ok()?;
+            Some(ico_dest)
+        });
+        let icon_line = resolved_icon
+            .as_deref()
+            .or(icon_path)
             .map(|p| format!("IconFile={}\r\nIconIndex=0\r\n", p.display()))
             .unwrap_or_default();
         (
@@ -366,10 +401,20 @@ pub fn create_app_shortcut_with_mode(
     };
 
     #[cfg(target_os = "macos")]
-    let (file_name, content) = (
-        format!("{safe_base}.command"),
-        format!("#!/bin/sh\nopen \"{uri}\"\n"),
-    );
+    let (file_name, content) = {
+        if let Some(p) = icon_path {
+            if let Ok(png) = std::fs::read(p) {
+                if let Ok(icns_bytes) = build_icns_from_png(&png) {
+                    let icns_dest = target_dir.join(format!("{safe_base}.icns"));
+                    let _ = write_file_atomic(&icns_dest, &icns_bytes);
+                }
+            }
+        }
+        (
+            format!("{safe_base}.command"),
+            format!("#!/bin/sh\nopen \"{uri}\"\n"),
+        )
+    };
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let (file_name, content) = {
@@ -472,5 +517,27 @@ mod tests {
         )
         .unwrap();
         assert!(parsed.safe_mode);
+    }
+
+    #[test]
+    fn builds_valid_ico_and_icns_containers_from_png() {
+        let mut fake_png = Vec::new();
+        fake_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        fake_png.extend_from_slice(&13u32.to_be_bytes());
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&256u32.to_be_bytes()); // width
+        fake_png.extend_from_slice(&256u32.to_be_bytes()); // height
+        fake_png.extend_from_slice(&[8, 6, 0, 0, 0]);
+
+        let ico = build_ico_from_png(&fake_png).unwrap();
+        assert_eq!(&ico[0..4], &[0, 0, 1, 0]); // ICONDIR type=ICO
+        assert_eq!(ico[6], 0); // 256px encoded as 0 in ICONDIRENTRY
+        assert_eq!(&ico[22..30], b"\x89PNG\r\n\x1a\n");
+
+        let icns = build_icns_from_png(&fake_png).unwrap();
+        assert_eq!(&icns[0..4], b"icns");
+        assert_eq!(&icns[8..12], b"ic08"); // 256x256 OSType
+        assert_eq!(&icns[16..24], b"\x89PNG\r\n\x1a\n");
+        assert!(build_icns_from_png(b"not-a-png").is_err());
     }
 }

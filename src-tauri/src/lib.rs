@@ -4235,6 +4235,7 @@ pub fn run() {
             restore_private_file_from_trash_cmd,
             get_private_files_type_stats_cmd,
             check_subscribed_registries_updates_cmd,
+            download_and_inspect_registry_update_cmd,
             check_registered_sidecars_health_cmd,
         ])
         .run(tauri::generate_context!())

@@ -358,7 +358,7 @@ document.getElementById("btn-cleanup-orphan-dbs")?.addEventListener("click", asy
       "success",
       rep.removed_profiles > 0
         ? `Limpieza completada: ${rep.removed_profiles} perfil(es) huérfano(s) eliminados (${formatBytes(rep.freed_bytes)} liberados).`
-        : "No se encontraron archivos ni perfiles huérfanos en ctx.getModules()/ ✓"
+        : "No se encontraron archivos ni perfiles huérfanos en modules/ ✓"
     );
     void refreshModulesDiskUsage();
   } catch (e: unknown) {

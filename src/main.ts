@@ -9802,4 +9802,5 @@ const {
   openPrintPreviewModal,
   refreshPrintPreview,
   openHostPrefsModal,
+  openInstallConsentModal,
 });

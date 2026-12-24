@@ -144,4 +144,18 @@ describe("Contrato estático Rust ↔ TypeScript ↔ Templates", () => {
     expect(mainTs).not.toMatch(/\brep\.corrupt_count\b/);
     expect(mainTs).not.toMatch(/\bs\.file_count\b/);
   });
+
+  it("verifica que no queden IDs DOM corruptos con prefijo 'ctx.' en módulos extraídos", async () => {
+    const fs = await loadFs();
+    const badIds: Array<{ file: string; id: string }> = [];
+    for (const file of collectFiles(fs, "src", ".ts", "__tests__")) {
+      const content = fs.readFileSync(file, "utf-8");
+      const re = /getElementById\(\s*["']([^"']*ctx\.[^"']*)["']\s*\)/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(content)) !== null) {
+        badIds.push({ file, id: m[1] });
+      }
+    }
+    expect(badIds).toEqual([]);
+  });
 });

@@ -325,6 +325,75 @@ pub async fn check_subscribed_registries_updates_cmd(
 }
 
 #[tauri::command]
+pub async fn download_and_inspect_registry_update_cmd(
+    state: State<'_, HostState>,
+    download_url: String,
+    expected_sha256: String,
+) -> Result<(String, crate::installer::InstallInspection), HostError> {
+    if state.broker.is_offline_mode() {
+        return Err(HostError::permission_denied(
+            "Modo sin conexión activo: no se puede descargar la actualización.",
+        ));
+    }
+    if !download_url.starts_with("https://") {
+        return Err(HostError::invalid_params(
+            "La URL de actualización debe usar HTTPS.",
+        ));
+    }
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(HostError::invalid_params(
+            "SHA-256 esperado inválido en el catálogo.",
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|_| HostError::backend("No se pudo iniciar cliente HTTP."))?;
+    let resp = client
+        .get(&download_url)
+        .send()
+        .await
+        .map_err(|_| HostError::backend("No se pudo descargar el paquete actualizado."))?;
+    if !resp.status().is_success() {
+        return Err(HostError::backend(format!(
+            "El catálogo respondió HTTP {} al descargar la actualización.",
+            resp.status().as_u16()
+        )));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|_| HostError::backend("Error leyendo los bytes de la actualización."))?;
+    if bytes.len() > 25 * 1024 * 1024 {
+        return Err(HostError::quota_exceeded(
+            "El paquete descargado supera el límite máximo permitido (25 MB).",
+        ));
+    }
+    use sha2::{Digest, Sha256};
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if actual != expected {
+        return Err(HostError::permission_denied(
+            "La suma SHA-256 del paquete descargado no coincide con el catálogo firmado.",
+        ));
+    }
+    let tmp_dir = state.broker.paths.root.join("tmp");
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|_| HostError::backend("No se pudo crear carpeta temporal."))?;
+    let zip_path = tmp_dir.join(format!("update-{}.palta", &actual[..16]));
+    crate::plugins::write_file_atomic(&zip_path, &bytes)?;
+    let paths = state.broker.paths.clone();
+    let lock = state.runtime_lock.clone();
+    let zp_clone = zip_path.clone();
+    let insp = tokio::task::spawn_blocking(move || {
+        crate::installer::inspect_local_zip(&paths, &zp_clone, &lock)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error inspeccionando paquete descargado."))??;
+    Ok((zip_path.to_string_lossy().to_string(), insp))
+}
+
+#[tauri::command]
 pub fn check_registered_sidecars_health_cmd(
     state: State<'_, HostState>,
 ) -> Vec<SidecarHealthEntry> {
