@@ -2016,4 +2016,127 @@ mod tests {
         let after_uninst = ExchangeLinksStore::load(&paths.exchange_links_path()).unwrap();
         assert!(after_uninst.links.is_empty());
     }
+
+    #[tokio::test]
+    async fn e2e_pilot_gestor_gastos_feed_consumed_by_estudio_facturacion() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+
+        let lock = crate::bootstrap::RuntimeLock::embedded().unwrap();
+        let pkgs = lock.allowed_packages_set();
+
+        let src_toml = fs::read_to_string("../examples/gestor-gastos/module.toml").unwrap();
+        let (src_m, src_scopes) =
+            crate::manifest::ModuleManifest::parse_and_validate(&src_toml, &pkgs).unwrap();
+        let dst_toml = fs::read_to_string("../examples/estudio-facturacion/module.toml").unwrap();
+        let (dst_m, dst_scopes) =
+            crate::manifest::ModuleManifest::parse_and_validate(&dst_toml, &pkgs).unwrap();
+
+        let mut store = PermissionsStore::default();
+        store.modules.insert(
+            src_m.module.id.clone(),
+            InstalledModuleRecord {
+                module_id: src_m.module.id.clone(),
+                name: src_m.module.name.clone(),
+                summary: src_m.module.summary.clone(),
+                category: src_m.module.category.clone(),
+                keywords: src_m.module.keywords.clone(),
+                version: src_m.module.version.clone(),
+                entry: src_m.module.entry.clone(),
+                ui_mode: src_m.ui.mode.clone(),
+                iframe_entry: src_m.ui.entry.clone(),
+                icon: src_m.module.icon.clone(),
+                dependencies: vec![],
+                supports_profiles: true,
+                profiles: default_profiles_map(),
+                installed_at: "2026-12-23T00:00:00Z".into(),
+                granted_scopes: src_scopes,
+                exchange_feeds: src_m.validated_exchange_feeds(),
+            },
+        );
+        store.modules.insert(
+            dst_m.module.id.clone(),
+            InstalledModuleRecord {
+                module_id: dst_m.module.id.clone(),
+                name: dst_m.module.name.clone(),
+                summary: dst_m.module.summary.clone(),
+                category: dst_m.module.category.clone(),
+                keywords: dst_m.module.keywords.clone(),
+                version: dst_m.module.version.clone(),
+                entry: dst_m.module.entry.clone(),
+                ui_mode: dst_m.ui.mode.clone(),
+                iframe_entry: dst_m.ui.entry.clone(),
+                icon: dst_m.module.icon.clone(),
+                dependencies: vec![],
+                supports_profiles: true,
+                profiles: default_profiles_map(),
+                installed_at: "2026-12-23T00:00:00Z".into(),
+                granted_scopes: dst_scopes.clone(),
+                exchange_feeds: dst_m.validated_exchange_feeds(),
+            },
+        );
+        store.save(&paths.permissions_path()).unwrap();
+
+        // Populate Gestor de Gastos DB with its real v1+v2 schema
+        let db_path = paths
+            .profile_db_dir(&src_m.module.id, DEFAULT_PROFILE_ID)
+            .join("principal.db");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE gastos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                concepto TEXT NOT NULL,
+                monto REAL NOT NULL,
+                categoria TEXT NOT NULL,
+                fecha TEXT NOT NULL DEFAULT (date('now')),
+                creado_en TEXT DEFAULT CURRENT_TIMESTAMP
+             );
+             CREATE VIEW v_exchange_gastos AS
+             SELECT id, fecha AS date, concepto AS concept, monto AS amount, 'ARS' AS currency, categoria AS category FROM gastos;
+             INSERT INTO gastos (concepto, monto, categoria, fecha) VALUES
+                ('Fibra óptica oficina', 48500.0, 'Servicios', '2026-12-20'),
+                ('Resmas A4', 19200.0, 'Insumos', '2026-12-22');",
+        )
+        .unwrap();
+
+        let link = ExchangeLinksStore::create_link(
+            &paths,
+            &src_m.module.id,
+            DEFAULT_PROFILE_ID,
+            "gastos",
+            &dst_m.module.id,
+            DEFAULT_PROFILE_ID,
+            false,
+        )
+        .unwrap();
+
+        let res = dispatch(
+            paths.clone(),
+            dst_m.module.id.clone(),
+            DEFAULT_PROFILE_ID.into(),
+            dst_scopes.exchange,
+            Arc::new(ExchangeLimiter::new()),
+            "query_feed",
+            json!({
+                "link_id": link.link_id,
+                "filters": [{ "field": "category", "op": "eq", "value": "Servicios" }],
+                "order_by": "date",
+                "order_dir": "desc"
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res["total_returned"], 1);
+        assert_eq!(
+            res["columns"],
+            json!(["id", "date", "concept", "amount", "currency", "category"])
+        );
+        assert_eq!(res["rows"][0][2], "Fibra óptica oficina");
+        assert_eq!(res["rows"][0][3], 48500.0);
+        assert_eq!(res["rows"][0][4], "ARS");
+    }
 }

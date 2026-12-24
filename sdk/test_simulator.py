@@ -308,6 +308,54 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             self.assertNotEqual(r_bad.returncode, 0)
             self.assertIn("currency", r_bad.stderr)
 
+    def test_e2e_estudio_facturacion_consumes_gestor_gastos_feed(self):
+        import importlib.util
+
+        async def run():
+            with install_simulator(profile_id="estudio", profile_label="Estudio") as sim:
+                spec = importlib.util.spec_from_file_location(
+                    "estudio_facturacion_main",
+                    REPO_ROOT / "examples" / "estudio-facturacion" / "main.py",
+                )
+                app_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(app_mod)
+                await app_mod.init()
+
+                # Before linking -> empty table with clear call to action
+                empty = await app_mod.run_action("listar_gastos_vinculados", {})
+                self.assertEqual(empty["type"], "table")
+                self.assertEqual(empty["rows"], [])
+
+                # Register simulated Gestor de Gastos feed matching v_exchange_gastos columns
+                sim.register_fake_feed(
+                    link_id="lnk_gastos_1",
+                    schema="palta.transaction/v1",
+                    label="Gestor de Gastos (Principal)",
+                    columns=["id", "date", "concept", "amount", "currency", "category"],
+                    rows=[
+                        [1, "2026-12-20", "Internet oficina", 45000.0, "ARS", "Servicios"],
+                        [2, "2026-12-22", "Café molido", 18500.0, "ARS", "Insumos"],
+                    ],
+                    filterable_fields=["category", "date", "currency"],
+                    searchable_fields=["concept", "category"],
+                )
+                sim.register_powerbox_choice("palta.transaction/v1", "lnk_gastos_1")
+
+                conn_res = await app_mod.run_action("conectar_gastos", {})
+                self.assertEqual(conn_res["level"], "success")
+                self.assertIn("gastos_vinculados", conn_res["refresh_views"])
+
+                listed = await app_mod.run_action("listar_gastos_vinculados", {})
+                self.assertEqual(len(listed["rows"]), 2)
+                self.assertEqual(listed["rows"][0][2], "Café molido")
+                self.assertEqual(listed["rows"][1][2], "Internet oficina")
+
+                summary = await app_mod.run_action("resumen_gastos_vinculados", {})
+                self.assertEqual(summary["type"], "key_value")
+                self.assertIn("63,500.00", summary["items"][0]["value"])
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()
