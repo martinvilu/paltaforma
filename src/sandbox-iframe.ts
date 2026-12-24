@@ -18,6 +18,9 @@ export interface SandboxedIframeOptions {
   htmlContent: string;
   onAction: (action: string, payload: unknown) => Promise<unknown>;
   title?: string;
+  /** Fase 9 #439: Optional allowlist of declared actions & callback for blocked attempts */
+  allowedActions?: string[];
+  onBlockedAction?: (action: string, reason: string) => void;
 }
 
 export interface SandboxedIframeHandle {
@@ -34,7 +37,10 @@ function wrapWithStrictCsp(rawHtml: string): string {
 }
 
 export function mountSandboxedIframe(options: SandboxedIframeOptions): SandboxedIframeHandle {
-  const { doc, win, container, htmlContent, onAction, title } = options;
+  const { doc, win, container, htmlContent, onAction, title, allowedActions, onBlockedAction } =
+    options;
+  const allowedSet =
+    Array.isArray(allowedActions) && allowedActions.length > 0 ? new Set(allowedActions) : null;
 
   const iframe = doc.createElement("iframe");
   iframe.className = "sandboxed-app-frame";
@@ -50,8 +56,27 @@ export function mountSandboxedIframe(options: SandboxedIframeOptions): Sandboxed
     if (!msg || typeof msg !== "object" || msg.type !== "paltaforma:action") return;
 
     const callId = String(msg.call_id ?? "");
-    const action = String(msg.action ?? "");
+    const action = String(msg.action ?? "").trim();
     const payload = msg.payload ?? {};
+
+    // Fase 9 #439: Guard against invalid or undeclared action names from sandboxed iframes
+    const validName = /^[A-Za-z0-9_.-]{1,80}$/.test(action);
+    if (!validName || (allowedSet && !allowedSet.has(action))) {
+      const reason = !validName
+        ? `Nombre de acción inválido desde sandboxed_iframe: '${action}'.`
+        : `Acción no declarada bloqueada en sandboxed_iframe: '${action}'.`;
+      onBlockedAction?.(action, reason);
+      iframe.contentWindow?.postMessage(
+        {
+          type: "paltaforma:action_result",
+          call_id: callId,
+          ok: false,
+          error: reason,
+        },
+        "*"
+      );
+      return;
+    }
 
     onAction(action, payload)
       .then((data) => {

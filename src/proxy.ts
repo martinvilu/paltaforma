@@ -71,6 +71,8 @@ export interface WorkerProxyOptions {
   createWorker: () => WorkerLike;
   runtimeBaseUrl: string;
   onUnresponsive?: (moduleId: string, profileId: string) => void;
+  /** Fase 9 #441: Progressive watchdog warning at 10s before 15s recovery banner */
+  onSlowOperation?: (moduleId: string, profileId: string, elapsedMs: number) => void;
   onResponsive?: (moduleId: string, profileId: string) => void;
   onWorkerCrash?: (moduleId: string, profileId: string, reason: string) => void;
   onSuspended?: (moduleId: string, profileId: string) => void;
@@ -110,6 +112,7 @@ export interface WorkerProxyOptions {
   getPycCache?: (moduleId: string, sourceSha256: string) => Promise<string | null>;
   savePycCache?: (moduleId: string, sourceSha256: string, bytecodeB64: string) => Promise<void>;
   heartbeatIntervalMs?: number;
+  heartbeatSlowMs?: number;
   heartbeatTimeoutMs?: number;
   unloadTimeoutMs?: number;
   maxWarmWorkers?: number;
@@ -126,6 +129,7 @@ interface ManagedWorker {
   worker: WorkerLike;
   lastUsedAt: number;
   lastPongAt: number;
+  slowNotified: boolean;
   unresponsive: boolean;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
   pendingRpc: Map<string, { resolve: (val: any) => void; reject: (err: Error) => void }>;
@@ -134,7 +138,17 @@ interface ManagedWorker {
 
 export const MAX_ACTIVE_WORKERS = 3; // Phase 2: 1 foreground + up to 2 warm background
 export const HEARTBEAT_INTERVAL_MS = 5_000;
+export const HEARTBEAT_SLOW_MS = 10_000;
 export const HEARTBEAT_TIMEOUT_MS = 15_000;
+
+export interface CapabilityProfileStat {
+  capability: string;
+  method: string;
+  calls: number;
+  errors: number;
+  total_ms: number;
+  max_ms: number;
+}
 export const UNLOAD_TIMEOUT_MS = 2_000;
 export const DEFAULT_IDLE_SUSPEND_MS = 15 * 60 * 1000;
 
@@ -190,7 +204,27 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
   let rpcSeq = 0;
 
   const heartbeatInterval = options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
+  const heartbeatSlowMs = options.heartbeatSlowMs ?? HEARTBEAT_SLOW_MS;
   const heartbeatTimeout = options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
+  // Fase 9 #447: Per-capability IPC profiler stats (count, errors, latency)
+  const capProfile = new Map<string, CapabilityProfileStat>();
+  const recordCapTiming = (
+    capability: string,
+    method: string,
+    elapsedMs: number,
+    ok: boolean
+  ) => {
+    const k = `${capability}::${method}`;
+    let st = capProfile.get(k);
+    if (!st) {
+      st = { capability, method, calls: 0, errors: 0, total_ms: 0, max_ms: 0 };
+      capProfile.set(k, st);
+    }
+    st.calls += 1;
+    if (!ok) st.errors += 1;
+    st.total_ms += elapsedMs;
+    if (elapsedMs > st.max_ms) st.max_ms = elapsedMs;
+  };
   const unloadTimeout = options.unloadTimeoutMs ?? UNLOAD_TIMEOUT_MS;
   let maxWorkers = Math.max(1, options.maxWarmWorkers ?? MAX_ACTIVE_WORKERS);
   let idleSuspendMs = options.idleSuspendMs ?? DEFAULT_IDLE_SUSPEND_MS;
@@ -307,6 +341,7 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       worker,
       lastUsedAt: Date.now(),
       lastPongAt: Date.now(),
+      slowNotified: false,
       unresponsive: false,
       heartbeatTimer: null,
       pendingRpc: new Map(),
@@ -319,8 +354,9 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
 
     const markAlive = () => {
       entry.lastPongAt = Date.now();
-      if (entry.unresponsive) {
+      if (entry.unresponsive || entry.slowNotified) {
         entry.unresponsive = false;
+        entry.slowNotified = false;
         options.onResponsive?.(moduleId, profileId);
       }
     };
@@ -462,9 +498,16 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
         };
 
         entry.activeCapabilityIds.add(requestId);
+        const capT0 = Date.now();
         options.bridge
           .invokeCapability(sanitizedRequest)
           .then(async (response) => {
+            recordCapTiming(
+              sanitizedRequest.capability,
+              sanitizedRequest.method,
+              Math.max(0, Date.now() - capT0),
+              Boolean(response.ok)
+            );
             // QoL #71: Interactive allow_user_urls approval & seamless retry
             const errDetails = response.error?.details as Record<string, unknown> | undefined;
             if (
@@ -594,9 +637,14 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
 
     entry.lastPongAt = Date.now();
     entry.heartbeatTimer = setInterval(() => {
-      if (Date.now() - entry.lastPongAt > heartbeatTimeout && !entry.unresponsive) {
+      const elapsed = Date.now() - entry.lastPongAt;
+      if (elapsed > heartbeatTimeout && !entry.unresponsive) {
         entry.unresponsive = true;
+        entry.slowNotified = true;
         options.onUnresponsive?.(moduleId, profileId);
+      } else if (elapsed > heartbeatSlowMs && !entry.slowNotified && !entry.unresponsive) {
+        entry.slowNotified = true;
+        options.onSlowOperation?.(moduleId, profileId, elapsed);
       }
       worker.postMessage({ type: "ping" });
     }, heartbeatInterval);
@@ -871,6 +919,14 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     }
   }
 
+  function getCapabilityProfile(): CapabilityProfileStat[] {
+    return Array.from(capProfile.values()).sort((a, b) => b.total_ms - a.total_ms);
+  }
+
+  function resetCapabilityProfile(): void {
+    capProfile.clear();
+  }
+
   return {
     openModule,
     closeModule,
@@ -890,6 +946,8 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     getActiveModuleIds,
     getActiveInstances,
     getDetailedInstances,
+    getCapabilityProfile,
+    resetCapabilityProfile,
     updateConfig,
     prewarmIdleWorker,
     sweepIdleWorkers,
