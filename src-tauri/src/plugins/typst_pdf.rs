@@ -226,6 +226,8 @@ pub fn get_builtin_template_source(template_id: &str) -> HostResult<String> {
         "@platform/report:1.0" => TEMPLATE_REPORT_1_0,
         "@platform/receipt:1.0" => TEMPLATE_RECEIPT_1_0,
         "@platform/letter:1.0" => TEMPLATE_LETTER_1_0,
+        "@platform/invoice:1.0" => TEMPLATE_INVOICE_1_0,
+        "@platform/labels:1.0" => TEMPLATE_LABELS_1_0,
         _ => {
             return Err(HostError::not_found(format!(
                 "Plantilla integrada desconocida: '{template_id}'."
@@ -298,6 +300,7 @@ pub fn preview_template_draft(
     );
     let warned = typst::compile::<PagedDocument>(&world);
     let document = warned.output.map_err(|errs| {
+        let mut line_col: Option<(usize, usize)> = None;
         let diag = errs
             .first()
             .map(|e| {
@@ -313,13 +316,18 @@ pub fn preview_template_draft(
                             .next()
                             .map(|s| s.chars().count() + 1)
                             .unwrap_or(1);
+                        line_col = Some((line, col));
                         format!("Línea {line}, col {col}: ")
                     })
                     .unwrap_or_default();
                 format!("{loc}{}", e.message)
             })
             .unwrap_or_else(|| "Error de compilación Typst.".to_string());
-        HostError::new(E_RENDER_ERROR, diag, false)
+        let mut err = HostError::new(E_RENDER_ERROR, diag, false);
+        if let Some((line, col)) = line_col {
+            err = err.with_details(json!({ "line": line, "column": col }));
+        }
+        err
     })?;
     render_svg_preview_pages(&document, Some([1, 3]), None)
 }
@@ -482,6 +490,9 @@ const PAGE_PREAMBLE: &str = r#"
 #let wm_text = meta.at("watermark", default: none)
 
 #let paper_cfg = meta.at("paper", default: "a4")
+#let margin_preset = meta.at("margins", default: "normal")
+#let margin_x = if margin_preset == "narrow" { 10mm } else if margin_preset == "wide" { 26mm } else { 18mm }
+#let margin_y = if margin_preset == "narrow" { 12mm } else if margin_preset == "wide" { 26mm } else { 20mm }
 #let is_ticket_80 = paper_cfg == "ticket-80mm"
 #let is_ticket_58 = paper_cfg == "ticket-58mm"
 #let is_landscape = paper_cfg == "a4-landscape" or paper_cfg == "us-letter-landscape"
@@ -506,7 +517,7 @@ const TEMPLATE_TABLE_1_0: &str = r#"
   width: if is_ticket_80 { 80mm } else if is_ticket_58 { 58mm } else { auto },
   height: if is_ticket_80 or is_ticket_58 { auto } else { auto },
   flipped: is_landscape,
-  margin: if is_ticket_80 { (x: 4mm, y: 6mm) } else if is_ticket_58 { (x: 3mm, y: 5mm) } else { (x: 18mm, y: 20mm) },
+  margin: if is_ticket_80 { (x: 4mm, y: 6mm) } else if is_ticket_58 { (x: 3mm, y: 5mm) } else { (x: margin_x, y: margin_y) },
   footer: context [
     #set text(size: 8pt, fill: luma(110))
     #if show_brand and brand_footer != "" [#brand_footer] else [#meta.title]
@@ -562,7 +573,7 @@ const TEMPLATE_REPORT_1_0: &str = r#"
 #set page(
   paper: if is_ticket_80 or is_ticket_58 { "a4" } else { base_paper },
   flipped: is_landscape,
-  margin: (x: 18mm, y: 20mm),
+  margin: (x: margin_x, y: margin_y),
   footer: context [
     #set text(size: 8pt, fill: luma(110))
     #if show_brand and brand_footer != "" [#brand_footer] else [#meta.title]
@@ -771,6 +782,123 @@ const TEMPLATE_LETTER_1_0: &str = r#"
   #v(10mm)
   *#fmt_cell(data.signature)*
 ]
+"#;
+
+/// Fase 3 #126: Built-in professional invoice / quote template with subtotals & IVA
+const TEMPLATE_INVOICE_1_0: &str = r#"
+#set page(
+  paper: if is_ticket_80 or is_ticket_58 { "a4" } else { base_paper },
+  flipped: is_landscape,
+  margin: (x: margin_x, y: margin_y),
+  footer: context [
+    #set text(size: 8pt, fill: luma(110))
+    #if show_brand and brand_footer != "" [#brand_footer] else [#meta.title]
+    #h(1fr) Página #counter(page).display("1 de 1", both: true)
+  ],
+)
+#set text(size: 9.5pt)
+
+#let issuer = data.at("issuer", default: if show_brand and brand_org != "" { brand_org } else { meta.title })
+#grid(
+  columns: (1fr, auto),
+  align: top,
+  [
+    #if show_brand and brand_logo != none [#image("/_assets/" + brand_logo, height: 12mm) #v(2mm)]
+    #text(size: 14pt, weight: "bold")[#fmt_cell(issuer)]
+    #if data.at("issuer_sub", default: brand_sub) != "" [\ #text(size: 8.5pt, fill: luma(95))[#fmt_cell(data.at("issuer_sub", default: brand_sub))]]
+    #if data.at("issuer_tax_id", default: none) != none [\ CUIT: #fmt_cell(data.issuer_tax_id)]
+  ],
+  align(right)[
+    #rect(inset: 8pt, radius: 4pt, stroke: 0.7pt + luma(160))[
+      #text(size: 12pt, weight: "bold")[#fmt_cell(data.at("doc_type", default: "PRESUPUESTO"))] \
+      *N.º:* #fmt_cell(data.at("invoice_number", default: "0001-00000001")) \
+      *Fecha:* #fmt_cell(data.at("date", default: datetime.today().display("[year]-[month]-[day]")))
+    ]
+  ]
+)
+#v(4mm)
+#line(length: 100%, stroke: 0.5pt + luma(190))
+#v(3mm)
+
+#if data.at("customer", default: none) != none [
+  *Cliente:* #fmt_cell(data.customer)
+  #if data.at("customer_tax_id", default: none) != none [ · *CUIT/DNI:* #fmt_cell(data.customer_tax_id)]
+  #if data.at("customer_address", default: none) != none [\ *Domicilio:* #fmt_cell(data.customer_address)]
+  #v(4mm)
+]
+
+#let items = data.at("items", default: ())
+#if items.len() > 0 {
+  table(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    stroke: (x: none, y: 0.5pt + luma(210)),
+    inset: 6pt,
+    table.header(
+      text(weight: "bold")[Descripción],
+      text(weight: "bold")[Cant.],
+      text(weight: "bold")[Precio unit.],
+      text(weight: "bold")[Subtotal],
+    ),
+    ..items.map(it => (
+      fmt_cell(it.at("description", default: "")),
+      fmt_cell(it.at("qty", default: 1)),
+      fmt_cell(it.at("unit_price", default: "")),
+      fmt_cell(it.at("subtotal", default: it.at("amount", default: ""))),
+    )).flatten()
+  )
+}
+
+#v(5mm)
+#align(right)[
+  #rect(width: 68mm, inset: 8pt, radius: 4pt, stroke: 0.5pt + luma(200))[
+    #if data.at("subtotal", default: none) != none [Subtotal #h(1fr) #fmt_cell(data.subtotal) \ ]
+    #if data.at("iva_label", default: none) != none or data.at("iva", default: none) != none [
+      #fmt_cell(data.at("iva_label", default: "IVA (21%)")) #h(1fr) #fmt_cell(data.at("iva", default: "-")) \
+    ]
+    #line(length: 100%, stroke: 0.5pt + luma(160))
+    #v(1.5mm)
+    #text(size: 11.5pt, weight: "bold")[TOTAL #h(1fr) #fmt_cell(data.at("total", default: "-"))]
+  ]
+]
+#if data.at("notes", default: none) != none [
+  #v(6mm)
+  #text(size: 8.5pt, fill: luma(90))[#fmt_cell(data.notes)]
+]
+"#;
+
+/// Fase 3 #127: Built-in adhesive label grid template (e.g. 3×8, 2×5)
+const TEMPLATE_LABELS_1_0: &str = r#"
+#set page(
+  paper: if is_ticket_80 or is_ticket_58 { "a4" } else { base_paper },
+  flipped: is_landscape,
+  margin: (x: 8mm, y: 10mm),
+)
+#set text(size: 8.5pt)
+
+#let cols = calc.max(1, calc.min(6, int(data.at("columns", default: 3))))
+#let labels = data.at("labels", default: ())
+
+#if labels.len() > 0 {
+  grid(
+    columns: range(cols).map(_ => 1fr),
+    gutter: 4mm,
+    ..labels.map(item => rect(
+      width: 100%,
+      inset: 6pt,
+      radius: 3pt,
+      stroke: 0.4pt + luma(195),
+      [
+        #text(weight: "bold", size: 9.5pt)[#fmt_cell(item.at("title", default: ""))]
+        #if item.at("subtitle", default: none) != none [\ #text(size: 8pt, fill: luma(85))[#fmt_cell(item.subtitle)]]
+        #if item.at("code", default: none) != none [\ #text(size: 8pt)[#fmt_cell(item.code)]]
+        #if item.at("price", default: none) != none [\ #align(right)[#text(weight: "bold", size: 10pt)[#fmt_cell(item.price)]]]
+      ]
+    ))
+  )
+} else {
+  [Sin etiquetas para imprimir.]
+}
 "#;
 
 struct EmbeddedFonts {
@@ -1014,6 +1142,14 @@ pub struct ExportPdfOptions {
     pub include_branding: Option<bool>,
     #[serde(default)]
     pub watermark: Option<String>,
+    #[serde(default = "default_margins")]
+    pub margins: String,
+    #[serde(default)]
+    pub page_selection: Option<String>,
+}
+
+fn default_margins() -> String {
+    "normal".to_string()
 }
 
 fn default_title() -> String {
@@ -1043,6 +1179,8 @@ impl Default for ExportPdfOptions {
             pdf_standard: default_pdf_standard(),
             include_branding: None,
             watermark: None,
+            margins: default_margins(),
+            page_selection: None,
         }
     }
 }
@@ -1128,6 +1266,8 @@ fn compile_document(
         "@platform/report:1.0" => (TEMPLATE_REPORT_1_0.to_string(), true),
         "@platform/receipt:1.0" => (TEMPLATE_RECEIPT_1_0.to_string(), true),
         "@platform/letter:1.0" => (TEMPLATE_LETTER_1_0.to_string(), true),
+        "@platform/invoice:1.0" => (TEMPLATE_INVOICE_1_0.to_string(), true),
+        "@platform/labels:1.0" => (TEMPLATE_LABELS_1_0.to_string(), true),
         other
             if allow_custom_templates
                 && other.starts_with("templates/")
@@ -1191,9 +1331,14 @@ fn compile_document(
         None
     };
 
+    let margins = match options.margins.as_str() {
+        "narrow" | "wide" => options.margins.as_str(),
+        _ => "normal",
+    };
     let meta_bytes = serde_json::to_vec(&json!({
         "title": options.title,
         "paper": options.paper,
+        "margins": margins,
         "locale": options.locale,
         "profile": profile_id,
         "watermark": watermark,
@@ -1236,6 +1381,66 @@ fn compile_document(
     }
 
     Ok(document)
+}
+
+/// Fase 3 #130: Parses a human page-selection string like `"1-3, 5"` into sorted 1-based indices.
+pub fn parse_page_selection(expr: &str, total_pages: usize) -> HostResult<Vec<usize>> {
+    let mut selected = std::collections::BTreeSet::new();
+    for part in expr.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = token.split_once('-') {
+            let start: usize = a.trim().parse().map_err(|_| {
+                HostError::invalid_params(format!("Rango de páginas inválido: '{token}'."))
+            })?;
+            let end: usize = b.trim().parse().map_err(|_| {
+                HostError::invalid_params(format!("Rango de páginas inválido: '{token}'."))
+            })?;
+            if start == 0 || end < start || start > total_pages {
+                return Err(HostError::invalid_params(format!(
+                    "Rango de páginas fuera de límites (1..={total_pages}): '{token}'."
+                )));
+            }
+            for p in start..=end.min(total_pages) {
+                selected.insert(p);
+            }
+        } else {
+            let p: usize = token.parse().map_err(|_| {
+                HostError::invalid_params(format!("Número de página inválido: '{token}'."))
+            })?;
+            if p == 0 || p > total_pages {
+                return Err(HostError::invalid_params(format!(
+                    "Página {p} fuera de rango (1..={total_pages})."
+                )));
+            }
+            selected.insert(p);
+        }
+    }
+    if selected.is_empty() {
+        return Err(HostError::invalid_params(
+            "El rango de páginas seleccionado no incluye ninguna página válida.",
+        ));
+    }
+    Ok(selected.into_iter().collect())
+}
+
+fn export_pdf_bytes_with_selection(
+    document: &PagedDocument,
+    pdf_standard: &str,
+    page_selection: Option<&str>,
+) -> HostResult<Vec<u8>> {
+    if let Some(expr) = page_selection.map(str::trim).filter(|s| !s.is_empty()) {
+        let indices = parse_page_selection(expr, document.pages.len())?;
+        let mut filtered = document.clone();
+        filtered.pages = indices
+            .into_iter()
+            .filter_map(|p| document.pages.get(p - 1).cloned())
+            .collect();
+        return export_pdf_bytes(&filtered, pdf_standard);
+    }
+    export_pdf_bytes(document, pdf_standard)
 }
 
 fn export_pdf_bytes(document: &PagedDocument, pdf_standard: &str) -> HostResult<Vec<u8>> {
@@ -1424,7 +1629,11 @@ pub async fn dispatch(
                     MAX_TYPST_JSON_BYTES,
                 )?;
                 let page_count = doc.pages.len();
-                let pdf_bytes = export_pdf_bytes(&doc, &p.options.pdf_standard)?;
+                let pdf_bytes = export_pdf_bytes_with_selection(
+                    &doc,
+                    &p.options.pdf_standard,
+                    p.options.page_selection.as_deref(),
+                )?;
                 let size_bytes = pdf_bytes.len();
                 let saved = save_dialog_atomic(
                     dialogs.as_ref(),
@@ -1617,6 +1826,7 @@ mod tests {
             pdf_standard: "1.7".into(),
             include_branding: Some(false),
             watermark: None,
+            ..Default::default()
         };
         let table_data = json!({
             "title": "Historial",
@@ -1651,6 +1861,40 @@ mod tests {
             compile_platform_pdf("@platform/receipt:1.0", &receipt_data, &receipt_opts).unwrap();
         assert_eq!(rec_pages, 1);
         assert!(rec_pdf.starts_with(b"%PDF-1.7"));
+
+        // Fase 3 #126 & #127: Built-in invoice & labels templates + #129 margins + #130 page_selection
+        let inv_opts = ExportPdfOptions {
+            margins: "narrow".into(),
+            ..opts.clone()
+        };
+        let inv_data = json!({
+            "doc_type": "PRESUPUESTO",
+            "invoice_number": "0001-00000099",
+            "customer": "Estudio Sur",
+            "items": [{"description": "Consultoría", "qty": 2, "unit_price": "$ 10.000", "subtotal": "$ 20.000"}],
+            "subtotal": "$ 20.000",
+            "iva": "$ 4.200",
+            "total": "$ 24.200"
+        });
+        let (inv_pdf, inv_pages) =
+            compile_platform_pdf("@platform/invoice:1.0", &inv_data, &inv_opts).unwrap();
+        assert_eq!(inv_pages, 1);
+        assert!(inv_pdf.starts_with(b"%PDF-1.7"));
+
+        let lbl_data = json!({
+            "columns": 3,
+            "labels": [
+                {"title": "Yerba 1kg", "code": "SKU-001", "price": "$ 4.500"},
+                {"title": "Café 500g", "code": "SKU-002", "price": "$ 8.900"}
+            ]
+        });
+        let (lbl_pdf, lbl_pages) =
+            compile_platform_pdf("@platform/labels:1.0", &lbl_data, &opts).unwrap();
+        assert_eq!(lbl_pages, 1);
+        assert!(lbl_pdf.starts_with(b"%PDF-1.7"));
+
+        assert_eq!(parse_page_selection("1-2, 4", 5).unwrap(), vec![1, 2, 4]);
+        assert!(parse_page_selection("0-2", 5).is_err());
 
         // Letter on A4 with PDF/A-2b standard
         let letter_opts = ExportPdfOptions {

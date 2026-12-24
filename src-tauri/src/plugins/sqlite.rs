@@ -336,11 +336,25 @@ fn check_wal_and_quota(
 pub struct DbBackupEntry {
     pub file_name: String,
     pub db_alias: String,
+    pub reason: String,
     pub size_bytes: u64,
     pub modified_at: String,
 }
 
-/// Lists automatic pre-migration / pre-upgrade `.db` snapshots for `(module_id, profile_id)` (QoL #49).
+fn infer_backup_reason(file_name: &str) -> String {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.contains("prerestore") || lower.contains("restore") {
+        "pre-restauración".to_string()
+    } else if lower.contains("prevacuum") || lower.contains("vacuum") {
+        "pre-VACUUM".to_string()
+    } else if lower.contains("preupgrade") || lower.contains("upgrade") {
+        "pre-actualización".to_string()
+    } else {
+        "pre-migración".to_string()
+    }
+}
+
+/// Lists automatic pre-migration / pre-upgrade `.db` snapshots for `(module_id, profile_id)` (QoL #49 & #121).
 pub fn list_db_backups(paths: &AppPaths, module_id: &str, profile_id: &str) -> Vec<DbBackupEntry> {
     let dir = paths.profile_backups_dir(module_id, profile_id);
     let mut items = Vec::new();
@@ -358,6 +372,7 @@ pub fn list_db_backups(paths: &AppPaths, module_id: &str, profile_id: &str) -> V
                 .next()
                 .unwrap_or("principal")
                 .to_string();
+            let reason = infer_backup_reason(&file_name);
             let meta = fs::metadata(&p).ok();
             let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let modified_at = meta
@@ -367,6 +382,7 @@ pub fn list_db_backups(paths: &AppPaths, module_id: &str, profile_id: &str) -> V
             items.push(DbBackupEntry {
                 file_name,
                 db_alias,
+                reason,
                 size_bytes,
                 modified_at,
             });
@@ -1055,8 +1071,67 @@ pub async fn dispatch(
                             "cancelled": saved.is_none(),
                         }))
                     }
+                    "jsonl" => {
+                        // Fase 3 #122: Export table as JSON Lines (.jsonl)
+                        let table = p.table.as_deref().ok_or_else(|| {
+                            HostError::invalid_params(
+                                "Para exportar en formato 'jsonl' tenés que especificar el parámetro 'table'.",
+                            )
+                        })?;
+                        let conn = open_db(&db_path, scope, false)?;
+                        let exists: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1)",
+                                [table],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| map_sqlite_error(e, false, false))?;
+                        if !exists {
+                            return Err(HostError::not_found(format!(
+                                "La tabla '{table}' no existe en la base '{}'.",
+                                p.db
+                            )));
+                        }
+                        let escaped_ident = format!("\"{}\"", table.replace('"', "\"\""));
+                        let mut stmt = conn
+                            .prepare(&format!("SELECT * FROM {escaped_ident}"))
+                            .map_err(|e| map_sqlite_error(e, false, false))?;
+                        let headers: Vec<String> =
+                            stmt.column_names().into_iter().map(String::from).collect();
+                        let col_count = headers.len();
+
+                        let mut out = String::new();
+                        let mut rows = stmt.query([]).map_err(|e| map_sqlite_error(e, false, false))?;
+                        while let Some(row) = rows.next().map_err(|e| map_sqlite_error(e, false, false))? {
+                            let mut obj = serde_json::Map::with_capacity(col_count);
+                            for (i, col_name) in headers.iter().enumerate() {
+                                let v = row.get_ref(i).map_err(|e| map_sqlite_error(e, false, false))?;
+                                obj.insert(col_name.clone(), sql_ref_to_json(v));
+                            }
+                            let line = serde_json::to_string(&Value::Object(obj))
+                                .map_err(|_| HostError::backend("No se pudo serializar fila JSONL."))?;
+                            out.push_str(&line);
+                            out.push('\n');
+                        }
+
+                        let saved = save_dialog_atomic(
+                            dialogs.as_ref(),
+                            "Exportar tabla a JSON Lines",
+                            &format!("{table}.jsonl"),
+                            "export.jsonl",
+                            &[".jsonl".to_string()],
+                            out.as_bytes(),
+                        )?;
+                        if let Some(ref dest) = saved {
+                            ui_sink.emit_file_exported(&module_id, "Tabla JSONL exportada", dest);
+                        }
+                        Ok(json!({
+                            "exported": saved.is_some(),
+                            "cancelled": saved.is_none(),
+                        }))
+                    }
                     _ => Err(HostError::invalid_params(
-                        "Formato inválido en export_file (Fase 1 admite 'sqlite' o 'csv').",
+                        "Formato inválido en export_file (se admite 'sqlite', 'csv' o 'jsonl').",
                     )),
                 }
             }
@@ -1067,6 +1142,64 @@ pub async fn dispatch(
     })
     .await
     .map_err(|_| HostError::backend("Error al ejecutar hilo de SQLite."))?
+}
+
+/// Fase 2 #75: Runs `PRAGMA quick_check` on every SQLite `.db` file in a profile.
+pub fn quick_check_profile_dbs(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> HostResult<Vec<Value>> {
+    let db_dir = paths.profile_db_dir(module_id, profile_id);
+    let mut results = Vec::new();
+    let Ok(entries) = fs::read_dir(&db_dir) else {
+        return Ok(results);
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("db") || !p.is_file() {
+            continue;
+        }
+        let alias = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("db")
+            .to_string();
+        match Connection::open_with_flags(
+            &p,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(conn) => {
+                let mut stmt = conn
+                    .prepare("PRAGMA quick_check;")
+                    .map_err(|e| map_sqlite_error(e, false, false))?;
+                let messages: Vec<String> = stmt
+                    .query_map([], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error(e, false, false))?
+                    .flatten()
+                    .collect();
+                let ok = messages.len() == 1 && messages[0].eq_ignore_ascii_case("ok");
+                let user_version: i64 = conn
+                    .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                    .unwrap_or(0);
+                results.push(json!({
+                    "db_alias": alias,
+                    "ok": ok,
+                    "user_version": user_version,
+                    "messages": messages,
+                }));
+            }
+            Err(err) => {
+                results.push(json!({
+                    "db_alias": alias,
+                    "ok": false,
+                    "user_version": 0,
+                    "messages": [format!("No se pudo abrir la base: {err}")],
+                }));
+            }
+        }
+    }
+    Ok(results)
 }
 
 fn format_csv_row(fields: &[String]) -> String {

@@ -49,6 +49,10 @@ impl AppPaths {
         self.config_dir().join("permissions.json")
     }
 
+    pub fn crash_sentinel_path(&self) -> PathBuf {
+        self.config_dir().join("running.lock")
+    }
+
     pub fn runtime_dir(&self) -> PathBuf {
         self.root.join("runtime")
     }
@@ -203,6 +207,18 @@ pub struct GlobalSettings {
     pub prewarm_worker: bool,
     #[serde(default)]
     pub bootstrap_mirror_url: Option<String>,
+    #[serde(default = "default_launcher_view_mode")]
+    pub launcher_view_mode: String,
+    #[serde(default)]
+    pub open_last_app_on_start: bool,
+    #[serde(default)]
+    pub high_contrast: bool,
+    #[serde(default)]
+    pub pinned_initial_views: BTreeMap<String, String>,
+}
+
+fn default_launcher_view_mode() -> String {
+    "grid".to_string()
 }
 
 fn default_idle_suspend_minutes() -> u32 {
@@ -249,6 +265,10 @@ impl Default for GlobalSettings {
             offline_mode: false,
             prewarm_worker: false,
             bootstrap_mirror_url: None,
+            launcher_view_mode: default_launcher_view_mode(),
+            open_last_app_on_start: false,
+            high_contrast: false,
+            pinned_initial_views: BTreeMap::new(),
         }
     }
 }
@@ -269,6 +289,9 @@ impl GlobalSettings {
         }
         if !matches!(self.density.as_str(), "comfortable" | "compact") {
             self.density = "comfortable".to_string();
+        }
+        if !matches!(self.launcher_view_mode.as_str(), "grid" | "list") {
+            self.launcher_view_mode = "grid".to_string();
         }
         self.font_scale = self.font_scale.clamp(90, 125);
         self.recent_sessions.truncate(5);
@@ -725,6 +748,10 @@ pub struct ProfileRecord {
     #[serde(default)]
     pub color: Option<String>,
     #[serde(default)]
+    pub emoji: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
     pub last_backup_at: Option<String>,
 }
 
@@ -737,6 +764,8 @@ pub fn default_profiles_map() -> BTreeMap<String, ProfileRecord> {
             label: DEFAULT_PROFILE_LABEL.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             color: Some("#2d6a4f".to_string()),
+            emoji: None,
+            notes: None,
             last_backup_at: None,
         },
     );
@@ -803,6 +832,8 @@ impl InstalledModuleRecord {
                     label: DEFAULT_PROFILE_LABEL.to_string(),
                     created_at: chrono::Utc::now().to_rfc3339(),
                     color: Some("#2d6a4f".to_string()),
+                    emoji: None,
+                    notes: None,
                     last_backup_at: None,
                 },
             );
@@ -880,6 +911,8 @@ pub fn create_profile(
         label: clean_label.to_string(),
         created_at: chrono::Utc::now().to_rfc3339(),
         color: None,
+        emoji: None,
+        notes: None,
         last_backup_at: None,
     };
     rec.profiles.insert(profile_id.to_string(), profile.clone());
@@ -902,6 +935,33 @@ pub fn update_profile_color(
         .get_mut(profile_id)
         .ok_or_else(|| HostError::not_found(format!("El perfil '{profile_id}' no existe.")))?;
     prof.color = color.filter(|c| !c.trim().is_empty());
+    let updated = prof.clone();
+    store.save(&paths.permissions_path())?;
+    Ok(updated)
+}
+
+/// Fase 2 #72 & Fase 3 #124: Updates optional short emoji/tag and notes for a profile.
+pub fn update_profile_meta(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    emoji: Option<String>,
+    notes: Option<String>,
+) -> HostResult<ProfileRecord> {
+    let mut store = PermissionsStore::load(&paths.permissions_path())?;
+    let rec = store.modules.get_mut(module_id).ok_or_else(|| {
+        HostError::not_found(format!("La aplicación '{module_id}' no está instalada."))
+    })?;
+    let prof = rec
+        .profiles
+        .get_mut(profile_id)
+        .ok_or_else(|| HostError::not_found(format!("El perfil '{profile_id}' no existe.")))?;
+    prof.emoji = emoji
+        .map(|s| s.trim().chars().take(8).collect::<String>())
+        .filter(|s| !s.is_empty());
+    prof.notes = notes
+        .map(|s| s.trim().chars().take(240).collect::<String>())
+        .filter(|s| !s.is_empty());
     let updated = prof.clone();
     store.save(&paths.permissions_path())?;
     Ok(updated)
@@ -933,26 +993,36 @@ pub struct ProfileStorageStats {
     pub db_tables: usize,
     pub db_rows: u64,
     pub sqlite_quota_mb: u32,
+    pub schema_versions: BTreeMap<String, i64>,
     pub last_backup_at: Option<String>,
 }
 
-fn count_sqlite_tables_and_rows(db_dir: &Path) -> (usize, u64) {
+fn count_sqlite_tables_rows_and_versions(db_dir: &Path) -> (usize, u64, BTreeMap<String, i64>) {
     let Ok(entries) = fs::read_dir(db_dir) else {
-        return (0, 0);
+        return (0, 0, BTreeMap::new());
     };
     let mut tables = 0usize;
     let mut rows = 0u64;
+    let mut versions = BTreeMap::new();
     for e in entries.flatten() {
         let p = e.path();
         if p.extension().and_then(|x| x.to_str()) != Some("db") || !p.is_file() {
             continue;
         }
+        let alias = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("db")
+            .to_string();
         let Ok(conn) = rusqlite::Connection::open_with_flags(
             &p,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         ) else {
             continue;
         };
+        if let Ok(ver) = conn.query_row("PRAGMA user_version;", [], |r| r.get::<_, i64>(0)) {
+            versions.insert(alias, ver);
+        }
         let Ok(mut stmt) = conn.prepare(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         ) else {
@@ -975,7 +1045,7 @@ fn count_sqlite_tables_and_rows(db_dir: &Path) -> (usize, u64) {
             }
         }
     }
-    (tables, rows)
+    (tables, rows, versions)
 }
 
 fn dir_tree_bytes(dir: &Path) -> u64 {
@@ -1007,7 +1077,7 @@ pub fn compute_profile_storage_stats(
     let net_cache_bytes = dir_tree_bytes(&paths.profile_net_cache_dir(module_id, profile_id));
     let backups_bytes = dir_tree_bytes(&paths.profile_backups_dir(module_id, profile_id));
     let assets_bytes = dir_tree_bytes(&paths.profile_assets_dir(module_id, profile_id));
-    let (db_tables, db_rows) = count_sqlite_tables_and_rows(&db_dir);
+    let (db_tables, db_rows, schema_versions) = count_sqlite_tables_rows_and_versions(&db_dir);
     let mod_rec = PermissionsStore::load(&paths.permissions_path())
         .ok()
         .and_then(|s| s.modules.get(module_id).cloned());
@@ -1037,8 +1107,51 @@ pub fn compute_profile_storage_stats(
         db_tables,
         db_rows,
         sqlite_quota_mb,
+        schema_versions,
         last_backup_at,
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileStorageComparison {
+    pub profile_id: String,
+    pub label: String,
+    pub emoji: Option<String>,
+    pub db_bytes: u64,
+    pub files_bytes: u64,
+    pub total_bytes: u64,
+    pub db_rows: u64,
+}
+
+/// Fase 2 #73: Compares storage usage across all profiles of a module.
+pub fn compare_module_profiles_storage(
+    paths: &AppPaths,
+    module_id: &str,
+) -> Vec<ProfileStorageComparison> {
+    let Ok(store) = PermissionsStore::load(&paths.permissions_path()) else {
+        return Vec::new();
+    };
+    let Some(rec) = store.modules.get(module_id) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<ProfileStorageComparison> = rec
+        .profiles
+        .values()
+        .map(|p| {
+            let st = compute_profile_storage_stats(paths, module_id, &p.profile_id);
+            ProfileStorageComparison {
+                profile_id: p.profile_id.clone(),
+                label: p.label.clone(),
+                emoji: p.emoji.clone(),
+                db_bytes: st.db_bytes,
+                files_bytes: st.files_bytes,
+                total_bytes: st.total_bytes,
+                db_rows: st.db_rows,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|a| std::cmp::Reverse(a.total_bytes));
+    rows
 }
 
 pub fn clear_profile_net_cache(paths: &AppPaths, module_id: &str, profile_id: &str) -> u64 {

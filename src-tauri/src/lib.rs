@@ -18,10 +18,11 @@ use crate::backup::{
 use crate::bootstrap::{check_bootstrap_status, run_bootstrap, BootstrapStatus, RuntimeLock};
 use crate::broker::{CapabilityBroker, LaunchInfo};
 use crate::config::{
-    clear_profile_net_cache, compute_profile_storage_stats, create_profile, delete_profile,
-    duplicate_profile, mark_profile_backup_now, rename_profile, update_profile_color, AppPaths,
-    GlobalSettings, InstalledModuleRecord, PermissionsStore, PrintProfile, ProfileRecord,
-    ProfileStorageStats, SidecarTrustLevel, WindowState, DEFAULT_PROFILE_ID, HOST_VERSION,
+    clear_profile_net_cache, compare_module_profiles_storage, compute_profile_storage_stats,
+    create_profile, delete_profile, duplicate_profile, mark_profile_backup_now, rename_profile,
+    update_profile_color, update_profile_meta, AppPaths, GlobalSettings, InstalledModuleRecord,
+    PermissionsStore, PrintProfile, ProfileRecord, ProfileStorageComparison, ProfileStorageStats,
+    SidecarTrustLevel, WindowState, DEFAULT_PROFILE_ID, HOST_VERSION,
 };
 use crate::deeplink::{
     create_app_shortcut, parse_paltaforma_uri, register_os_scheme_handler, ParsedDeepLink,
@@ -34,18 +35,22 @@ use crate::installer::{
 use crate::logger::log_event;
 use crate::manifest::ModuleManifest;
 use crate::plugins::files::{
-    delete_private_file_for_profile, list_granted_folders_for_profile,
-    list_private_files_for_profile, read_private_file_for_profile,
+    delete_private_file_for_profile, delete_private_files_batch_for_profile,
+    list_granted_folders_for_profile, list_private_files_for_profile,
+    read_private_file_for_profile, read_private_file_preview_for_profile,
+    rename_granted_folder_for_profile, resolve_granted_folder_path,
     revoke_granted_folder_for_profile, PersistentFolderStatus, PrivateFileInfo,
 };
 use crate::plugins::host::UiEventSink;
 use crate::plugins::net::{
-    check_auth_secret_configured, delete_auth_secret, network_diagnostics, store_auth_secret,
+    check_auth_secret_configured, check_local_hosts_reachability, delete_auth_secret,
+    invalidate_net_cache_for_host, network_diagnostics, store_auth_secret, HostNetStats,
     NetAuditEntry,
 };
 use crate::plugins::sidecar::{sha256_file_hex, SidecarRegistry, SidecarRegistryEntry};
 use crate::plugins::sqlite::{
-    list_db_backups, optimize_profile_databases, restore_db_backup, DbBackupEntry,
+    list_db_backups, optimize_profile_databases, quick_check_profile_dbs, restore_db_backup,
+    DbBackupEntry,
 };
 use crate::plugins::typst_pdf::{
     compile_to_temp_pdf, delete_profile_template, get_builtin_template_source,
@@ -203,6 +208,7 @@ pub struct HostState {
     pub runtime_lock: RuntimeLock,
     pub bootstrap_cancel: Mutex<Option<CancellationToken>>,
     pub pending_deeplink: Mutex<Option<ParsedDeepLink>>,
+    pub previous_crash_session: Mutex<Option<Value>>,
 }
 
 #[tauri::command]
@@ -1209,24 +1215,145 @@ fn reorder_favorite_modules(
 }
 
 #[tauri::command]
-fn force_exit_app(app: AppHandle) {
+fn force_exit_app(app: AppHandle, state: State<'_, HostState>) {
+    let _ = std::fs::remove_file(state.broker.paths.crash_sentinel_path());
     app.exit(0);
 }
 
 #[tauri::command]
+fn take_crash_sentinel(state: State<'_, HostState>) -> Option<Value> {
+    state.previous_crash_session.lock().unwrap().take()
+}
+
+#[tauri::command]
 fn record_recent_session(
+    app: AppHandle,
     state: State<'_, HostState>,
     module_id: String,
     profile_id: Option<String>,
 ) -> Result<GlobalSettings, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
     let path = state.broker.paths.settings_path();
     let mut s = GlobalSettings::load_or_default(&path);
-    s.record_recent(
-        &module_id,
-        profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID),
-    );
+    s.record_recent(&module_id, pid);
     s.save(&path)?;
+    // Fase 2 #93: Record active session in crash sentinel so abrupt crash can offer Safe Mode
+    let sentinel_payload = json!({
+        "module_id": module_id,
+        "profile_id": pid,
+        "started_at": chrono::Utc::now().to_rfc3339(),
+    });
+    if let Ok(bytes) = serde_json::to_vec(&sentinel_payload) {
+        let _ =
+            crate::plugins::write_file_atomic(&state.broker.paths.crash_sentinel_path(), &bytes);
+    }
+    rebuild_tray_menu(&app);
     Ok(s)
+}
+
+#[tauri::command]
+async fn compare_profiles_storage(
+    state: State<'_, HostState>,
+    module_id: String,
+) -> Result<Vec<ProfileStorageComparison>, HostError> {
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || compare_module_profiles_storage(&paths, &module_id))
+        .await
+        .map_err(|_| HostError::backend("Error al comparar perfiles."))
+}
+
+#[tauri::command]
+async fn update_app_profile_meta(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: String,
+    emoji: Option<String>,
+    notes: Option<String>,
+) -> Result<ProfileRecord, HostError> {
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        update_profile_meta(&paths, &module_id, &profile_id, emoji, notes)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al actualizar metadatos del perfil."))?
+}
+
+/// Fase 2 #74: Exports only `print_profile.json` + `templates/` (without SQLite DBs) as a reusable ZIP.
+#[tauri::command]
+async fn export_profile_config_template(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<bool, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let suggested = format!("plantilla-{pid}.zip");
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Exportar configuración y plantillas del perfil (sin DB)")
+        .set_file_name(&suggested)
+        .add_filter("Plantilla de perfil (.zip)", &["zip"])
+        .save_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(false);
+    };
+    let dest = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de destino inválida."))?;
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let pp_path = paths.profile_print_profile_path(&module_id, &pid);
+            if pp_path.is_file() {
+                if let Ok(raw) = std::fs::read(&pp_path) {
+                    let _ = zip.start_file("print_profile.json", opts);
+                    let _ = zip.write_all(&raw);
+                }
+            }
+            let tpl_dir = paths.profile_templates_dir(&module_id, &pid);
+            if let Ok(entries) = std::fs::read_dir(&tpl_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        if let (Some(name), Ok(raw)) =
+                            (p.file_name().and_then(|n| n.to_str()), std::fs::read(&p))
+                        {
+                            let _ = zip.start_file(format!("templates/{name}"), opts);
+                            let _ = zip.write_all(&raw);
+                        }
+                    }
+                }
+            }
+            zip.finish()
+                .map_err(|_| HostError::backend("Error al empaquetar configuración del perfil."))?;
+        }
+        crate::plugins::write_file_atomic(&dest, buf.get_ref())?;
+        Ok::<(), HostError>(())
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al exportar configuración del perfil."))??;
+    Ok(true)
+}
+
+/// Fase 2 #75: Runs `PRAGMA quick_check` on every SQLite database in the active profile.
+#[tauri::command]
+async fn quick_check_profile_dbs_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Vec<Value>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || quick_check_profile_dbs(&paths, &module_id, &pid))
+        .await
+        .map_err(|_| HostError::backend("Error al verificar integridad SQLite."))?
 }
 
 // ===== QoL Category 5: Profiles, Storage & Backups (#41-#50) =====
@@ -1499,6 +1626,69 @@ fn revoke_granted_folder(
 }
 
 #[tauri::command]
+fn rename_granted_folder(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    folder_id: String,
+    new_label: String,
+) -> Result<bool, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    rename_granted_folder_for_profile(&state.broker.paths, &module_id, pid, &folder_id, &new_label)
+}
+
+#[tauri::command]
+fn open_granted_folder_in_explorer(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    folder_id: String,
+) -> Result<(), HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    let dir = resolve_granted_folder_path(&state.broker.paths, &module_id, pid, &folder_id)?;
+    app.opener()
+        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|_| HostError::backend("No se pudo abrir la carpeta en el explorador."))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn read_private_file_preview(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    key: String,
+) -> Result<Value, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    read_private_file_preview_for_profile(&state.broker.paths, &module_id, pid, &key)
+}
+
+#[tauri::command]
+fn delete_private_files_batch(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    keys: Vec<String>,
+) -> Result<usize, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    delete_private_files_batch_for_profile(&state.broker.paths, &module_id, pid, &keys)
+}
+
+#[tauri::command]
+async fn handle_file_drop_detailed(
+    state: State<'_, HostState>,
+    instance_token: String,
+    file_paths: Vec<String>,
+) -> Result<Value, HostError> {
+    let broker = state.broker.clone();
+    let paths: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
+    tokio::task::spawn_blocking(move || broker.handle_file_drop_detailed(&instance_token, paths))
+        .await
+        .map_err(|_| HostError::backend("Error al procesar archivos arrastrados."))?
+}
+
+#[tauri::command]
 fn list_private_files(
     state: State<'_, HostState>,
     module_id: String,
@@ -1656,6 +1846,87 @@ fn revoke_approved_net_host(
 #[tauri::command]
 async fn get_network_diagnostics(state: State<'_, HostState>) -> Result<Value, HostError> {
     Ok(network_diagnostics(&state.broker.net_limiter, state.broker.is_offline_mode()).await)
+}
+
+#[tauri::command]
+fn approve_net_host_session(
+    state: State<'_, HostState>,
+    module_id: String,
+    host: String,
+) -> Result<(), HostError> {
+    let clean = host.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.contains('/') || clean.contains('*') {
+        return Err(HostError::invalid_params("Nombre de host inválido."));
+    }
+    state
+        .broker
+        .net_limiter
+        .approve_session_host(&module_id, &clean);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_network_host_stats(
+    state: State<'_, HostState>,
+    module_id: Option<String>,
+) -> Vec<HostNetStats> {
+    state.broker.net_limiter.stats_by_host(module_id.as_deref())
+}
+
+#[tauri::command]
+fn invalidate_host_net_cache(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    host: String,
+) -> usize {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    invalidate_net_cache_for_host(&state.broker.paths, &module_id, pid, &host)
+}
+
+#[tauri::command]
+async fn check_local_hosts_reachability_cmd(hosts: Vec<String>) -> Result<Vec<Value>, HostError> {
+    Ok(check_local_hosts_reachability(&hosts).await)
+}
+
+/// Fase 2 #96: Computes latest modification timestamp (epoch ms) of Python/TOML/HTML files in a Dev folder.
+#[tauri::command]
+fn check_dev_dir_mtime(dir_path: String) -> Result<u64, HostError> {
+    let root = PathBuf::from(&dir_path);
+    if !root.is_dir() {
+        return Ok(0);
+    }
+    fn walk_max_ms(dir: &std::path::Path, best: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                    if !matches!(n, ".git" | "__pycache__" | "node_modules" | ".venv") {
+                        walk_max_ms(&p, best);
+                    }
+                }
+            } else if p.is_file() {
+                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    if matches!(ext, "py" | "toml" | "html" | "js" | "css" | "typ") {
+                        if let Ok(m) = std::fs::metadata(&p).and_then(|m| m.modified()) {
+                            if let Ok(dur) = m.duration_since(std::time::UNIX_EPOCH) {
+                                let ms = dur.as_millis() as u64;
+                                if ms > *best {
+                                    *best = ms;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut best = 0u64;
+    walk_max_ms(&root, &mut best);
+    Ok(best)
 }
 
 #[tauri::command]
@@ -1935,7 +2206,7 @@ fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
         .ok()?;
     builder = builder.item(&show_item).item(&palette_item);
 
-    // QoL #16: Dynamic list of active app instances in System Tray
+    // QoL #16, Fase 2 #60 & #91: Dynamic list of active app instances + Recent sessions in System Tray
     if let Some(state) = app.try_state::<HostState>() {
         let active = state.broker.list_active_instances();
         if !active.is_empty() {
@@ -1944,7 +2215,7 @@ fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
             }
             for (mod_id, pid, plabel) in active.into_iter().take(8) {
                 let item_id = format!("open::{mod_id}::{pid}");
-                let label = format!("Abrir: {mod_id} ({plabel})");
+                let label = format!("Activa: {mod_id} ({plabel})");
                 if let Ok(mi) = MenuItemBuilder::with_id(item_id, label).build(app) {
                     builder = builder.item(&mi);
                 }
@@ -1954,6 +2225,21 @@ fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
                     .build(app)
             {
                 builder = builder.item(&close_all);
+            }
+        }
+
+        // Fase 2 #60: Recent sessions submenu/items in tray
+        let settings = GlobalSettings::load_or_default(&state.broker.paths.settings_path());
+        if !settings.recent_sessions.is_empty() {
+            if let Ok(sep) = PredefinedMenuItem::separator(app) {
+                builder = builder.item(&sep);
+            }
+            for rec in settings.recent_sessions.iter().take(5) {
+                let item_id = format!("recent::{}::{}", rec.module_id, rec.profile_id);
+                let label = format!("Reciente: {} ({})", rec.module_id, rec.profile_id);
+                if let Ok(mi) = MenuItemBuilder::with_id(item_id, label).build(app) {
+                    builder = builder.item(&mi);
+                }
             }
         }
     }
@@ -1969,6 +2255,16 @@ fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
 fn rebuild_tray_menu(app: &AppHandle) {
     if let (Some(tray), Some(menu)) = (app.tray_by_id("main-tray"), build_tray_menu(app)) {
         let _ = tray.set_menu(Some(menu));
+        // Fase 2 #91: Show warm worker count in tray tooltip
+        if let Some(state) = app.try_state::<HostState>() {
+            let active_count = state.broker.list_active_instances().len();
+            let s = GlobalSettings::load_or_default(&state.broker.paths.settings_path());
+            let tip = format!(
+                "paltaforma · Workers tibios: {}/{}",
+                active_count, s.max_warm_workers
+            );
+            let _ = tray.set_tooltip(Some(&tip));
+        }
     }
 }
 
@@ -1991,8 +2287,13 @@ fn setup_system_tray(app: &AppHandle) {
                 "close_all" => {
                     let _ = app.emit("paltaforma://tray-close-all", json!({}));
                 }
-                "quit" => app.exit(0),
-                other if other.starts_with("open::") => {
+                "quit" => {
+                    if let Some(st) = app.try_state::<HostState>() {
+                        let _ = std::fs::remove_file(st.broker.paths.crash_sentinel_path());
+                    }
+                    app.exit(0);
+                }
+                other if other.starts_with("open::") || other.starts_with("recent::") => {
                     let parts: Vec<&str> = other.splitn(3, "::").collect();
                     if parts.len() == 3 {
                         focus_main_window(app);
@@ -2060,6 +2361,25 @@ pub fn run() {
                 .skip(1)
                 .find(|a| a.starts_with("paltaforma://"))
                 .and_then(|uri| parse_paltaforma_uri(&uri).ok());
+            // Fase 2 #59: Start minimized to System Tray when launched with `--minimized`
+            let start_minimized = std::env::args().skip(1).any(|a| a == "--minimized");
+
+            // Fase 2 #93: Detect unexpected prior shutdown via crash sentinel (`config/running.lock`)
+            let sentinel_path = paths.crash_sentinel_path();
+            let previous_crash_session = if sentinel_path.is_file() {
+                std::fs::read_to_string(&sentinel_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .or_else(|| Some(json!({ "recovered": true })))
+            } else {
+                None
+            };
+            let _ = crate::plugins::write_file_atomic(
+                &sentinel_path,
+                serde_json::to_vec(&json!({ "started_at": chrono::Utc::now().to_rfc3339() }))
+                    .unwrap_or_default()
+                    .as_slice(),
+            );
 
             let runtime_lock = RuntimeLock::embedded()?;
             let dialogs = Arc::new(TauriDialogProvider {
@@ -2083,6 +2403,11 @@ pub fn run() {
                     }
                 }
             }
+            if start_minimized {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
 
             let broker = Arc::new(CapabilityBroker::new(paths.clone(), dialogs, ui_sink));
             broker.set_offline_mode(settings.offline_mode);
@@ -2098,6 +2423,7 @@ pub fn run() {
                 runtime_lock,
                 bootstrap_cancel: Mutex::new(None),
                 pending_deeplink: Mutex::new(initial_deeplink),
+                previous_crash_session: Mutex::new(previous_crash_session),
             });
 
             setup_system_tray(app.handle());
@@ -2129,15 +2455,53 @@ pub fn run() {
                     let _ = window.hide();
                     return;
                 }
-                // Fase 1 #10: Confirm before exiting if background tasks or bootstrap are active
+                // Fase 1 #10 & Fase 3 #125: Confirm before exiting if tasks are active OR an overdue auto-backup is pending
                 let busy_count = state.broker.in_flight_count()
                     + usize::from(state.bootstrap_cancel.lock().unwrap().is_some());
-                if busy_count > 0 {
+                let pending_autobackup: Option<(String, String)> = if s.auto_backup_dir.is_some()
+                    && s.auto_backup_interval_days > 0
+                {
+                    s.recent_sessions.first().and_then(|recent| {
+                        let store =
+                            PermissionsStore::load(&state.broker.paths.permissions_path()).ok()?;
+                        let prof = store
+                            .modules
+                            .get(&recent.module_id)?
+                            .profiles
+                            .get(&recent.profile_id)?;
+                        let overdue = match &prof.last_backup_at {
+                            None => true,
+                            Some(iso) => chrono::DateTime::parse_from_rfc3339(iso)
+                                .ok()
+                                .map(|dt| {
+                                    chrono::Utc::now()
+                                        .signed_duration_since(dt.with_timezone(&chrono::Utc))
+                                        .num_days()
+                                        >= i64::from(s.auto_backup_interval_days)
+                                })
+                                .unwrap_or(true),
+                        };
+                        if overdue {
+                            Some((recent.module_id.clone(), recent.profile_id.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                if busy_count > 0 || pending_autobackup.is_some() {
                     api.prevent_close();
                     let _ = window.emit(
                         "paltaforma://confirm-exit",
-                        json!({ "active_tasks": busy_count }),
+                        json!({
+                            "active_tasks": busy_count,
+                            "pending_autobackup": pending_autobackup.map(|(m, p)| json!({ "module_id": m, "profile_id": p })),
+                        }),
                     );
+                } else {
+                    // Clean shutdown: remove crash sentinel
+                    let _ = std::fs::remove_file(state.broker.paths.crash_sentinel_path());
                 }
             }
         })
@@ -2166,7 +2530,11 @@ pub fn run() {
             duplicate_app_profile,
             delete_app_profile,
             update_app_profile_color,
+            update_app_profile_meta,
             get_profile_storage_stats,
+            compare_profiles_storage,
+            export_profile_config_template,
+            quick_check_profile_dbs_cmd,
             clear_profile_cache,
             get_print_profile,
             save_print_profile,
@@ -2192,20 +2560,29 @@ pub fn run() {
             delete_auth_profile_secret,
             check_auth_profile_status,
             approve_net_host,
+            approve_net_host_session,
             revoke_approved_net_host,
             set_offline_mode,
             get_network_audit,
             clear_network_audit,
+            get_network_host_stats,
+            invalidate_host_net_cache,
+            check_local_hosts_reachability_cmd,
             read_profile_logo,
             remove_profile_logo,
             get_network_diagnostics,
             list_granted_folders,
             revoke_granted_folder,
+            rename_granted_folder,
+            open_granted_folder_in_explorer,
             list_private_files,
+            read_private_file_preview,
             delete_private_file,
+            delete_private_files_batch,
             export_private_file_dialog,
             reveal_in_explorer,
             handle_file_drop,
+            handle_file_drop_detailed,
             create_backup_dialog,
             restore_backup_dialog,
             pick_and_inspect_backup,
@@ -2219,6 +2596,7 @@ pub fn run() {
             open_logs_folder,
             pick_and_load_local_dev_dir,
             reload_local_dev_dir,
+            check_dev_dir_mtime,
             verify_signed_registry_files,
             check_host_update,
             get_global_settings,
@@ -2226,6 +2604,7 @@ pub fn run() {
             toggle_favorite_module,
             reorder_favorite_modules,
             force_exit_app,
+            take_crash_sentinel,
             record_recent_session,
         ])
         .run(tauri::generate_context!())

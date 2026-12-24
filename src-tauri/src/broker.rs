@@ -368,6 +368,56 @@ impl CapabilityBroker {
         Ok(registered)
     }
 
+    /// Fase 2 #83: Processes mixed dropped files and returns both accepted handles and per-file rejection reasons.
+    pub fn handle_file_drop_detailed(
+        &self,
+        instance_token: &str,
+        file_paths: Vec<PathBuf>,
+    ) -> HostResult<Value> {
+        let inst = self
+            .instances
+            .lock()
+            .unwrap()
+            .get(instance_token)
+            .cloned()
+            .ok_or_else(|| {
+                HostError::invalid_params("instance_token desconocido o instancia cerrada.")
+            })?;
+        let store = PermissionsStore::load(&self.paths.permissions_path())?;
+        let record = store.modules.get(&inst.module_id).ok_or_else(|| {
+            HostError::permission_denied("La aplicación fue desinstalada o sus permisos revocados.")
+        })?;
+        let scope = record.granted_scopes.files.as_ref().ok_or_else(|| {
+            HostError::permission_denied("La aplicación no tiene permiso para abrir archivos.")
+        })?;
+
+        let mut accepted = Vec::new();
+        let mut rejected = Vec::new();
+        for path in file_paths {
+            let display = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("archivo")
+                .to_string();
+            match self.file_handles.register_dropped_file(
+                &inst.module_id,
+                &inst.profile_id,
+                path,
+                scope,
+            ) {
+                Ok(item) => accepted.push(item),
+                Err(err) => rejected.push(json!({
+                    "name": display,
+                    "reason": err.message,
+                })),
+            }
+        }
+        Ok(json!({
+            "accepted": accepted,
+            "rejected": rejected,
+        }))
+    }
+
     /// Native binary IPC channel (`[uint32 LE header_len][JSON][raw bytes]`) avoiding base64 overhead
     /// for high-throughput `native.files` binary transfers (SPEC.md §3.4).
     pub async fn handle_binary_call(&self, body: Vec<u8>) -> HostResult<Vec<u8>> {

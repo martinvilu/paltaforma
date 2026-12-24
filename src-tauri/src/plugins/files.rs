@@ -639,10 +639,61 @@ pub fn decode_windows_1252(bytes: &[u8]) -> String {
     out
 }
 
-/// Parses up to 5 preview rows from CSV text, auto-detecting `,`, `;`, or `\t` delimiter (QoL #66).
+/// Fase 3 #132: Detects predominant date format in sampled CSV cells (`DD/MM/YYYY`, `YYYY-MM-DD`, `MM/DD/YYYY`).
+pub fn detect_csv_date_format(rows: &[Vec<String>]) -> Option<&'static str> {
+    let mut iso = 0usize;
+    let mut dmy = 0usize;
+    let mut mdy = 0usize;
+    for row in rows {
+        for cell in row {
+            let s = cell.trim();
+            let b = s.as_bytes();
+            if b.len() == 10
+                && b[4] == b'-'
+                && b[7] == b'-'
+                && b[0..4].iter().all(|c| c.is_ascii_digit())
+                && b[5..7].iter().all(|c| c.is_ascii_digit())
+                && b[8..10].iter().all(|c| c.is_ascii_digit())
+            {
+                iso += 1;
+            } else if b.len() == 10
+                && (b[2] == b'/' || b[2] == b'-')
+                && b[5] == b[2]
+                && b[0..2].iter().all(|c| c.is_ascii_digit())
+                && b[3..5].iter().all(|c| c.is_ascii_digit())
+                && b[6..10].iter().all(|c| c.is_ascii_digit())
+            {
+                let first: u32 = s[0..2].parse().unwrap_or(0);
+                let second: u32 = s[3..5].parse().unwrap_or(0);
+                if first > 12 && second <= 12 {
+                    dmy += 2;
+                } else if second > 12 && first <= 12 {
+                    mdy += 2;
+                } else if (1..=31).contains(&first) && (1..=12).contains(&second) {
+                    dmy += 1;
+                }
+            }
+        }
+    }
+    if iso == 0 && dmy == 0 && mdy == 0 {
+        None
+    } else if iso >= dmy && iso >= mdy {
+        Some("YYYY-MM-DD")
+    } else if mdy > dmy {
+        Some("MM/DD/YYYY")
+    } else {
+        Some("DD/MM/YYYY")
+    }
+}
+
+/// Parses up to 5 preview rows from CSV text, stripping UTF-8 BOM, normalizing CRLF/CR (#133),
+/// and auto-detecting `,`, `;`, or `\t` delimiter (QoL #66).
 pub fn parse_csv_preview(text: &str) -> (char, Vec<String>, Vec<Vec<String>>) {
-    let clean = text.trim_start_matches('\u{feff}');
-    let first_line = clean.lines().next().unwrap_or("");
+    let normalized = text
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let first_line = normalized.lines().next().unwrap_or("");
     let comma = first_line.matches(',').count();
     let semi = first_line.matches(';').count();
     let tab = first_line.matches('\t').count();
@@ -684,7 +735,7 @@ pub fn parse_csv_preview(text: &str) -> (char, Vec<String>, Vec<Vec<String>>) {
         fields
     }
 
-    let mut lines = clean.lines().filter(|l| !l.trim().is_empty());
+    let mut lines = normalized.lines().filter(|l| !l.trim().is_empty());
     let headers = lines
         .next()
         .map(|l| split_csv_line(l, delimiter))
@@ -741,6 +792,52 @@ pub fn revoke_granted_folder_for_profile(
     st.folders.retain(|f| f.folder_id != folder_id);
     st.save(&store_path)?;
     Ok(st.folders.len() < before)
+}
+
+/// Fase 3 #135: Renames the human-readable label of a persistent folder in host Settings UI.
+pub fn rename_granted_folder_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    folder_id: &str,
+    new_label: &str,
+) -> HostResult<bool> {
+    let clean = new_label.trim();
+    if clean.is_empty() || clean.len() > 80 {
+        return Err(HostError::invalid_params(
+            "La etiqueta de carpeta debe tener entre 1 y 80 caracteres.",
+        ));
+    }
+    let store_path = paths.profile_folders_path(module_id, profile_id);
+    let mut st = FoldersStoreFile::load(&store_path);
+    let Some(entry) = st.folders.iter_mut().find(|f| f.folder_id == folder_id) else {
+        return Ok(false);
+    };
+    entry.display_name = clean.to_string();
+    st.save(&store_path)?;
+    Ok(true)
+}
+
+/// Fase 3 #134: Resolves the real OS path of a persistent folder strictly for trusted host explorer opening.
+pub fn resolve_granted_folder_path(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    folder_id: &str,
+) -> HostResult<PathBuf> {
+    let st = FoldersStoreFile::load(&paths.profile_folders_path(module_id, profile_id));
+    let entry = st
+        .folders
+        .into_iter()
+        .find(|f| f.folder_id == folder_id)
+        .ok_or_else(|| HostError::not_found("La carpeta persistente no existe."))?;
+    let p = PathBuf::from(&entry.root_path);
+    if !p.is_dir() {
+        return Err(HostError::not_found(
+            "La carpeta fue movida o eliminada del sistema operativo.",
+        ));
+    }
+    Ok(p)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -826,6 +923,59 @@ pub fn read_private_file_for_profile(
         return Err(HostError::not_found("El archivo privado no existe."));
     }
     fs::read(&target).map_err(|_| HostError::backend("No se pudo leer el archivo privado."))
+}
+
+/// Fase 2 #81: Reads a read-only text preview (up to 256 KB) of a private file for "Mis datos".
+pub fn read_private_file_preview_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    key: &str,
+) -> HostResult<Value> {
+    const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+    let rel = validate_private_key(key)?;
+    let target = paths.profile_files_dir(module_id, profile_id).join(rel);
+    if !target.is_file() {
+        return Err(HostError::not_found("El archivo privado no existe."));
+    }
+    let meta = fs::metadata(&target)
+        .map_err(|_| HostError::backend("No se pudo consultar el archivo privado."))?;
+    let total_size = meta.len();
+    let mut f = open_nofollow(&target)
+        .map_err(|_| HostError::backend("No se pudo abrir el archivo privado."))?;
+    let mut buf = vec![0u8; MAX_PREVIEW_BYTES.min(total_size as usize)];
+    let n = f
+        .read(&mut buf)
+        .map_err(|_| HostError::backend("No se pudo leer el archivo privado."))?;
+    buf.truncate(n);
+    if buf.contains(&0) {
+        return Err(HostError::invalid_params(
+            "Este archivo parece binario y no se puede previsualizar como texto.",
+        ));
+    }
+    let text = String::from_utf8(buf.clone()).unwrap_or_else(|_| decode_windows_1252(&buf));
+    Ok(json!({
+        "key": key,
+        "text": text,
+        "size_bytes": total_size,
+        "truncated": (n as u64) < total_size,
+    }))
+}
+
+/// Fase 2 #82: Deletes multiple private files in a single batch operation.
+pub fn delete_private_files_batch_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    keys: &[String],
+) -> HostResult<usize> {
+    let mut deleted = 0usize;
+    for key in keys {
+        if delete_private_file_for_profile(paths, module_id, profile_id, key)? {
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
 }
 
 fn guess_mime(ext: &str) -> &'static str {
@@ -1705,10 +1855,12 @@ pub async fn dispatch(
                 Err(_) => (decode_windows_1252(&buf), "windows-1252"),
             };
             let (delimiter, headers, rows) = parse_csv_preview(&text);
+            let detected_date_format = detect_csv_date_format(&rows);
             Ok(json!({
                 "display_name": entry.display_name,
                 "delimiter": delimiter.to_string(),
                 "detected_encoding": detected_encoding,
+                "detected_date_format": detected_date_format,
                 "headers": headers,
                 "rows": rows,
             }))

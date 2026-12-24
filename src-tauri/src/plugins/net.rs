@@ -15,7 +15,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -62,8 +62,19 @@ pub struct NetAuditEntry {
     pub host: String,
     pub status: Option<u16>,
     pub from_cache: bool,
+    pub cache_age_secs: Option<u64>,
     pub bytes: usize,
     pub error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostNetStats {
+    pub host: String,
+    pub requests: usize,
+    pub cache_hits: usize,
+    pub cache_hit_rate_pct: u32,
+    pub total_bytes: usize,
+    pub errors: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +113,8 @@ pub struct NetLimiter {
     per_module: Mutex<HashMap<String, Arc<Semaphore>>>,
     rate_buckets: Mutex<HashMap<(String, String, String), TokenBucket>>,
     audit_log: Mutex<VecDeque<NetAuditEntry>>,
+    /// Fase 2 #87: Session-only approved hosts (in memory only, never persisted to permissions.json)
+    session_approved_hosts: Mutex<HashSet<(String, String)>>,
 }
 
 struct OnceSemaphore(Arc<Semaphore>);
@@ -176,6 +189,57 @@ impl NetLimiter {
             Some(m) => log.retain(|e| e.module_id != m),
             None => log.clear(),
         }
+    }
+
+    /// Fase 2 #87: Approves a host in memory only for the current host session.
+    pub fn approve_session_host(&self, module_id: &str, host: &str) {
+        self.session_approved_hosts
+            .lock()
+            .unwrap()
+            .insert((module_id.to_string(), host.trim().to_ascii_lowercase()));
+    }
+
+    pub fn is_session_host_approved(&self, module_id: &str, host: &str) -> bool {
+        self.session_approved_hosts
+            .lock()
+            .unwrap()
+            .contains(&(module_id.to_string(), host.to_ascii_lowercase()))
+    }
+
+    /// Fase 3 #137: Aggregated network statistics grouped by host.
+    pub fn stats_by_host(&self, module_id: Option<&str>) -> Vec<HostNetStats> {
+        let log = self.audit_log.lock().unwrap();
+        let mut agg: BTreeMap<String, (usize, usize, usize, usize)> = BTreeMap::new();
+        for e in log.iter() {
+            if module_id.is_some_and(|m| e.module_id != m) {
+                continue;
+            }
+            let entry = agg.entry(e.host.clone()).or_insert((0, 0, 0, 0));
+            entry.0 += 1;
+            if e.from_cache {
+                entry.1 += 1;
+            }
+            entry.2 += e.bytes;
+            if e.error_code.is_some() {
+                entry.3 += 1;
+            }
+        }
+        let mut out: Vec<HostNetStats> = agg
+            .into_iter()
+            .map(|(host, (requests, cache_hits, total_bytes, errors))| {
+                let rate = (cache_hits * 100).checked_div(requests).unwrap_or(0) as u32;
+                HostNetStats {
+                    host,
+                    requests,
+                    cache_hits,
+                    cache_hit_rate_pct: rate,
+                    total_bytes,
+                    errors,
+                }
+            })
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.requests));
+        out
     }
 }
 
@@ -294,6 +358,7 @@ fn validate_target_url(
     raw: &str,
     scope: &NetScope,
     is_redirect: bool,
+    session_approved: bool,
 ) -> HostResult<(Url, String, bool)> {
     let url = Url::parse(raw).map_err(|_| HostError::invalid_params("URL inválida."))?;
     let host = url
@@ -367,10 +432,11 @@ fn validate_target_url(
         .iter()
         .any(|pat| host_matches_pattern(&host, pat))
         || (scope.allow_user_urls
-            && scope
-                .approved_user_hosts
-                .iter()
-                .any(|h| h.eq_ignore_ascii_case(&host)));
+            && (session_approved
+                || scope
+                    .approved_user_hosts
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(&host))));
 
     if !allowed {
         return Err(if is_redirect {
@@ -538,6 +604,105 @@ struct CachedMeta {
     etag: Option<String>,
     last_modified: Option<String>,
     stored_at: String,
+}
+
+fn compute_cache_age_secs(stored_at: &str) -> Option<u64> {
+    let dt = chrono::DateTime::parse_from_rfc3339(stored_at).ok()?;
+    let secs = chrono::Utc::now()
+        .signed_duration_since(dt.with_timezone(&chrono::Utc))
+        .num_seconds();
+    Some(secs.max(0) as u64)
+}
+
+/// Fase 3 #138: Invalidates cached responses belonging strictly to `target_host`.
+pub fn invalidate_net_cache_for_host(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    target_host: &str,
+) -> usize {
+    let cache_dir = paths.profile_net_cache_dir(module_id, profile_id);
+    let Ok(entries) = fs::read_dir(&cache_dir) else {
+        return 0;
+    };
+    let want = target_host.trim().to_ascii_lowercase();
+    let mut removed = 0usize;
+    for e in entries.flatten() {
+        let p = e.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".meta.json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<CachedMeta>(&raw) else {
+            continue;
+        };
+        let host_match = Url::parse(&meta.final_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .is_some_and(|h| h == want);
+        if host_match {
+            let key = fname.trim_end_matches(".meta.json");
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(cache_dir.join(format!("{key}.body")));
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Fase 3 #140: Probes TCP reachability for declared `allowed_local_hosts`.
+pub async fn check_local_hosts_reachability(hosts: &[String]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(hosts.len());
+    for raw in hosts {
+        let (host, port) = if let Some((h, p)) = raw.rsplit_once(':') {
+            (h.trim_matches(['[', ']']), p.parse::<u16>().unwrap_or(443))
+        } else {
+            (raw.trim_matches(['[', ']']), 443)
+        };
+        let start = Instant::now();
+        let reachable = tokio::time::timeout(
+            Duration::from_millis(1500),
+            tokio::net::TcpStream::connect((host, port)),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_some();
+        out.push(json!({
+            "host": raw,
+            "reachable": reachable,
+            "latency_ms": start.elapsed().as_millis() as u64,
+        }));
+    }
+    out
+}
+
+fn map_reqwest_error(e: &reqwest::Error) -> HostError {
+    if e.is_timeout() {
+        return HostError::timeout("La petición HTTPS excedió el tiempo límite.");
+    }
+    // Fase 3 #139: Friendly TLS / certificate / system clock diagnostic message
+    let msg_lower = e.to_string().to_ascii_lowercase();
+    if msg_lower.contains("cert")
+        || msg_lower.contains("tls")
+        || msg_lower.contains("ssl")
+        || msg_lower.contains("expired")
+        || msg_lower.contains("handshake")
+        || msg_lower.contains("unknown issuer")
+    {
+        return HostError::backend(
+            "Error de certificado TLS: el certificado del servidor puede estar vencido, no ser confiable o el reloj del sistema estar desajustado.",
+        );
+    }
+    if e.is_connect() {
+        return HostError::new(E_OFFLINE, "No se pudo establecer la conexión HTTPS.", true);
+    }
+    HostError::backend("Error en la conexión HTTPS/TLS.")
 }
 
 fn cache_key_hex(url: &str, response_type: &str) -> String {
@@ -799,8 +964,13 @@ async fn handle_request(
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(500, MAX_TIMEOUT_MS);
 
+    let initial_host_hint = Url::parse(&p.url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let session_ok = limiter.is_session_host_approved(&module_id, &initial_host_hint);
     let (mut current_url, mut current_host, mut current_is_local) =
-        validate_target_url(&p.url, &scope, false)?;
+        validate_target_url(&p.url, &scope, false, session_ok)?;
     if !p.query.is_empty() {
         let mut pairs = current_url.query_pairs_mut();
         for (k, v) in &p.query {
@@ -855,6 +1025,7 @@ async fn handle_request(
     if offline_mode {
         if let Some((cmeta, cbody)) = cached {
             let data = parse_response_body(&p.response_type, &cbody)?;
+            let age_secs = compute_cache_age_secs(&cmeta.stored_at);
             limiter.record_audit(NetAuditEntry {
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 module_id,
@@ -863,6 +1034,7 @@ async fn handle_request(
                 host: current_host,
                 status: Some(cmeta.status),
                 from_cache: true,
+                cache_age_secs: age_secs,
                 bytes: cbody.len(),
                 error_code: None,
             });
@@ -872,6 +1044,7 @@ async fn handle_request(
                 "data": data,
                 "final_url": cmeta.final_url,
                 "from_cache": true,
+                "cache_age_secs": age_secs,
             }));
         }
         limiter.record_audit(NetAuditEntry {
@@ -882,6 +1055,7 @@ async fn handle_request(
             host: current_host,
             status: None,
             from_cache: false,
+            cache_age_secs: None,
             bytes: 0,
             error_code: Some(E_OFFLINE.to_string()),
         });
@@ -970,6 +1144,7 @@ async fn handle_request(
             Err(e) if e.code == E_OFFLINE && p.cache_mode == "prefer_cache_offline" => {
                 if let Some((cmeta, cbody)) = cached {
                     let data = parse_response_body(&p.response_type, &cbody)?;
+                    let age_secs = compute_cache_age_secs(&cmeta.stored_at);
                     limiter.record_audit(NetAuditEntry {
                         timestamp: chrono::Utc::now().to_rfc3339(),
                         module_id,
@@ -978,6 +1153,7 @@ async fn handle_request(
                         host: current_host,
                         status: Some(cmeta.status),
                         from_cache: true,
+                        cache_age_secs: age_secs,
                         bytes: cbody.len(),
                         error_code: None,
                     });
@@ -987,6 +1163,7 @@ async fn handle_request(
                         "data": data,
                         "final_url": cmeta.final_url,
                         "from_cache": true,
+                        "cache_age_secs": age_secs,
                     }));
                 }
                 limiter.record_audit(NetAuditEntry {
@@ -997,6 +1174,7 @@ async fn handle_request(
                     host: current_host,
                     status: None,
                     from_cache: false,
+                    cache_age_secs: None,
                     bytes: 0,
                     error_code: Some(e.code.to_string()),
                 });
@@ -1011,6 +1189,7 @@ async fn handle_request(
                     host: current_host,
                     status: None,
                     from_cache: false,
+                    cache_age_secs: None,
                     bytes: 0,
                     error_code: Some(e.code.to_string()),
                 });
@@ -1046,16 +1225,11 @@ async fn handle_request(
                         tokio::time::sleep(Duration::from_millis(350)).await;
                         continue;
                     }
-                    let mapped = if e.is_timeout() {
-                        HostError::timeout("La petición HTTPS excedió el tiempo límite.")
-                    } else if e.is_connect() {
-                        HostError::new(E_OFFLINE, "No se pudo establecer la conexión HTTPS.", true)
-                    } else {
-                        HostError::backend("Error en la conexión HTTPS/TLS.")
-                    };
+                    let mapped = map_reqwest_error(&e);
                     if mapped.code == E_OFFLINE && p.cache_mode == "prefer_cache_offline" {
                         if let Some((cmeta, cbody)) = cached {
                             let data = parse_response_body(&p.response_type, &cbody)?;
+                            let age_secs = compute_cache_age_secs(&cmeta.stored_at);
                             limiter.record_audit(NetAuditEntry {
                                 timestamp: chrono::Utc::now().to_rfc3339(),
                                 module_id,
@@ -1064,6 +1238,7 @@ async fn handle_request(
                                 host: current_host,
                                 status: Some(cmeta.status),
                                 from_cache: true,
+                                cache_age_secs: age_secs,
                                 bytes: cbody.len(),
                                 error_code: None,
                             });
@@ -1073,6 +1248,7 @@ async fn handle_request(
                                 "data": data,
                                 "final_url": cmeta.final_url,
                                 "from_cache": true,
+                                "cache_age_secs": age_secs,
                             }));
                         }
                     }
@@ -1084,6 +1260,7 @@ async fn handle_request(
                         host: current_host,
                         status: None,
                         from_cache: false,
+                        cache_age_secs: None,
                         bytes: 0,
                         error_code: Some(mapped.code.to_string()),
                     });
@@ -1096,6 +1273,7 @@ async fn handle_request(
         if status == reqwest::StatusCode::NOT_MODIFIED {
             if let Some((cmeta, cbody)) = cached {
                 let data = parse_response_body(&p.response_type, &cbody)?;
+                let age_secs = compute_cache_age_secs(&cmeta.stored_at);
                 limiter.record_audit(NetAuditEntry {
                     timestamp: chrono::Utc::now().to_rfc3339(),
                     module_id,
@@ -1104,6 +1282,7 @@ async fn handle_request(
                     host: current_host,
                     status: Some(cmeta.status),
                     from_cache: true,
+                    cache_age_secs: age_secs,
                     bytes: cbody.len(),
                     error_code: None,
                 });
@@ -1113,6 +1292,7 @@ async fn handle_request(
                     "data": data,
                     "final_url": cmeta.final_url,
                     "from_cache": true,
+                    "cache_age_secs": age_secs,
                 }));
             }
         }
@@ -1139,8 +1319,13 @@ async fn handle_request(
             let next_url = current_url.join(loc).map_err(|_| {
                 HostError::new(E_REDIRECT_BLOCKED, "URL de redirección inválida.", false)
             })?;
+            let next_host_hint = next_url
+                .host_str()
+                .map(|h| h.to_ascii_lowercase())
+                .unwrap_or_default();
+            let redir_session_ok = limiter.is_session_host_approved(&module_id, &next_host_hint);
             let (validated_url, next_host, next_is_local) =
-                validate_target_url(next_url.as_str(), &scope, true)?;
+                validate_target_url(next_url.as_str(), &scope, true, redir_session_ok)?;
             let next_origin = (
                 validated_url.scheme().to_string(),
                 next_host.clone(),
@@ -1217,6 +1402,7 @@ async fn handle_request(
             host: current_host,
             status: Some(status.as_u16()),
             from_cache: false,
+            cache_age_secs: None,
             bytes: buf.len(),
             error_code: None,
         });
@@ -1270,8 +1456,13 @@ async fn handle_download_and_save(
         .timeout_ms
         .unwrap_or(DEFAULT_TIMEOUT_MS * 2)
         .clamp(1000, MAX_TIMEOUT_MS);
+    let dl_host_hint = Url::parse(&p.url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let dl_session_ok = limiter.is_session_host_approved(&module_id, &dl_host_hint);
     let (mut current_url, mut current_host, mut current_is_local) =
-        validate_target_url(&p.url, &scope, false)?;
+        validate_target_url(&p.url, &scope, false, dl_session_ok)?;
     limiter.check_rate_limit(&module_id, &profile_id, &current_host)?;
 
     let mut req_headers = HeaderMap::new();
@@ -1374,8 +1565,13 @@ async fn handle_download_and_save(
             let next_url = current_url
                 .join(loc)
                 .map_err(|_| HostError::new(E_REDIRECT_BLOCKED, "URL inválida.", false))?;
+            let redir_host_hint = next_url
+                .host_str()
+                .map(|h| h.to_ascii_lowercase())
+                .unwrap_or_default();
+            let redir_session_ok = limiter.is_session_host_approved(&module_id, &redir_host_hint);
             let (validated, next_host, next_is_local) =
-                validate_target_url(next_url.as_str(), &scope, true)?;
+                validate_target_url(next_url.as_str(), &scope, true, redir_session_ok)?;
             let next_origin = (
                 validated.scheme().to_string(),
                 next_host.clone(),
@@ -1463,6 +1659,7 @@ async fn handle_download_and_save(
             host: current_host,
             status: Some(status.as_u16()),
             from_cache: false,
+            cache_age_secs: None,
             bytes: total_bytes as usize,
             error_code: None,
         });
@@ -1568,23 +1765,33 @@ mod tests {
             allowed_local_hosts: vec!["localhost:8080".into(), "192.168.1.50".into()],
             allow_local_http: true,
         };
-        assert!(validate_target_url("https://api.dolarapi.com/v1", &scope, false).is_ok());
-        assert!(validate_target_url("https://api.miempresa.ar/datos", &scope, false).is_ok());
+        assert!(validate_target_url("https://api.dolarapi.com/v1", &scope, false, false).is_ok());
+        assert!(
+            validate_target_url("https://api.miempresa.ar/datos", &scope, false, false).is_ok()
+        );
+        // Fase 2 #87: Session-only approved host succeeds without touching approved_user_hosts
+        assert!(validate_target_url("https://temporal.sitio.ar/x", &scope, false, true).is_ok());
         // Phase 3 allowed_local_hosts works for declared LAN/localhost while ALWAYS blocking 169.254.169.254
         let (_, _, is_local) =
-            validate_target_url("http://localhost:8080/health", &scope, false).unwrap();
+            validate_target_url("http://localhost:8080/health", &scope, false, false).unwrap();
         assert!(is_local);
         let (_, _, is_lan) =
-            validate_target_url("http://192.168.1.50/status", &scope, false).unwrap();
+            validate_target_url("http://192.168.1.50/status", &scope, false, false).unwrap();
         assert!(is_lan);
         assert_eq!(
-            validate_target_url("http://169.254.169.254/latest/meta-data/", &scope, false)
-                .unwrap_err()
-                .code,
+            validate_target_url(
+                "http://169.254.169.254/latest/meta-data/",
+                &scope,
+                false,
+                false
+            )
+            .unwrap_err()
+            .code,
             E_SSRF_BLOCKED
         );
         // Unapproved user host returns requires_prompt = true
-        let err = validate_target_url("https://nuevo.sitio.ar/x", &scope, false).unwrap_err();
+        let err =
+            validate_target_url("https://nuevo.sitio.ar/x", &scope, false, false).unwrap_err();
         assert_eq!(err.code, E_HOST_NOT_ALLOWED);
         assert_eq!(err.details.unwrap()["requires_prompt"], true);
     }

@@ -3,12 +3,34 @@ use crate::error::{HostError, HostResult};
 use crate::plugins::write_file_atomic;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const MAX_APP_SETTINGS_BYTES: usize = 256 * 1024; // 256 KB
 pub const MAX_APP_SETTINGS_KEYS: usize = 100;
 pub const MAX_APP_SETTINGS_DEPTH: usize = 8;
+pub const PROGRESS_THROTTLE_MS: u64 = 60; // Fase 3 #145
+
+fn should_emit_progress(module_id: &str, fraction: f64) -> bool {
+    // Always let start (0.0) and completion (1.0) pass through immediately
+    if fraction <= 0.0 || fraction >= 1.0 {
+        return true;
+    }
+    static LAST_EMIT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = LAST_EMIT.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    let now = Instant::now();
+    let min_gap = Duration::from_millis(PROGRESS_THROTTLE_MS);
+    if let Some(prev) = guard.get(module_id) {
+        if now.duration_since(*prev) < min_gap {
+            return false;
+        }
+    }
+    guard.insert(module_id.to_string(), now);
+    true
+}
 
 /// Event sink for `host.ui.progress`, `host.ui.notify`, and host-only file export notifications.
 pub trait UiEventSink: Send + Sync {
@@ -75,7 +97,9 @@ pub async fn dispatch(
             } else {
                 0.0
             };
-            sink.emit_progress(&module_id, clamped, &p.message);
+            if should_emit_progress(&module_id, clamped) {
+                sink.emit_progress(&module_id, clamped, &p.message);
+            }
             Ok(json!({ "ok": true }))
         }
         "ui_notify" => {

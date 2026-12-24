@@ -14,6 +14,7 @@ pub const MAX_DEEPLINK_VALUE_LEN: usize = 512;
 pub struct ParsedDeepLink {
     pub module_id: String,
     pub profile_id: String,
+    pub tab: Option<String>,
     pub action: Option<String>,
     pub params: BTreeMap<String, String>,
     pub raw_uri: String,
@@ -47,6 +48,7 @@ pub fn parse_paltaforma_uri(raw: &str) -> HostResult<ParsedDeepLink> {
     validate_module_id(&module_id)?;
 
     let mut profile_id = DEFAULT_PROFILE_ID.to_string();
+    let mut tab: Option<String> = None;
     let mut action: Option<String> = None;
     let mut params = BTreeMap::new();
 
@@ -62,6 +64,19 @@ pub fn parse_paltaforma_uri(raw: &str) -> HostResult<ParsedDeepLink> {
             "profile" => {
                 validate_profile_id(val)?;
                 profile_id = val.to_string();
+            }
+            "tab" => {
+                if val.is_empty()
+                    || val.len() > 64
+                    || !val
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return Err(HostError::invalid_params(
+                        "Identificador de pestaña inválido en enlace paltaforma://.",
+                    ));
+                }
+                tab = Some(val.to_string());
             }
             "action" => {
                 if val.is_empty()
@@ -90,6 +105,7 @@ pub fn parse_paltaforma_uri(raw: &str) -> HostResult<ParsedDeepLink> {
     Ok(ParsedDeepLink {
         module_id,
         profile_id,
+        tab,
         action,
         params,
         raw_uri: trimmed.to_string(),
