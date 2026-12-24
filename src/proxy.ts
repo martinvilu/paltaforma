@@ -93,6 +93,22 @@ export interface WorkerProxyOptions {
     action: string,
     elapsedMs: number
   ) => void;
+  /** Fase 6 #291: Boot profiling telemetry (cold/warm, wheels load, module import, .pyc hit) */
+  onBootTelemetry?: (
+    moduleId: string,
+    profileId: string,
+    telemetry: {
+      cold_boot: boolean;
+      wheels_load_ms: number;
+      module_import_ms: number;
+      total_ms: number;
+      pyc_cache_hit: boolean;
+      wheels_count: number;
+    }
+  ) => void;
+  /** Fase 6 #292: Optional host-side `.pyc` bytecode cache per module + source hash */
+  getPycCache?: (moduleId: string, sourceSha256: string) => Promise<string | null>;
+  savePycCache?: (moduleId: string, sourceSha256: string, bytecodeB64: string) => Promise<void>;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
   unloadTimeoutMs?: number;
@@ -535,12 +551,46 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       options.onWorkerCrash?.(moduleId, profileId, reason);
     });
 
-    await callWorkerRpc(entry, "boot", {
+    // Fase 6 #292: Compute entry source hash and consult host .pyc bytecode cache if configured
+    let entrySha256: string | null = null;
+    let cachedBytecodeB64: string | null = null;
+    if (options.getPycCache && globalThis.crypto?.subtle) {
+      try {
+        const rawBytes = await options.bridge.readRuntimeAsset(
+          `/inst/${launch.ephemeral_prefix}/${launch.entry}`
+        );
+        const copy = new Uint8Array(rawBytes);
+        const digest = await globalThis.crypto.subtle.digest("SHA-256", copy);
+        entrySha256 = Array.from(new Uint8Array(digest))
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
+        cachedBytecodeB64 = await options.getPycCache(moduleId, entrySha256);
+      } catch {
+        // non-fatal cache lookup failure
+      }
+    }
+
+    const bootRes = await callWorkerRpc(entry, "boot", {
       runtimeBaseUrl: options.runtimeBaseUrl,
       ephemeralPrefix: launch.ephemeral_prefix,
       entryFile: launch.entry,
       dependencies: launch.dependencies ?? [],
+      cachedBytecodeB64,
     });
+
+    if (bootRes?.telemetry) {
+      options.onBootTelemetry?.(moduleId, profileId, bootRes.telemetry);
+    }
+    if (
+      entrySha256 &&
+      !bootRes?.pyc_cache_hit &&
+      typeof bootRes?.generated_bytecode_b64 === "string" &&
+      options.savePycCache
+    ) {
+      void options
+        .savePycCache(moduleId, entrySha256, bootRes.generated_bytecode_b64)
+        .catch(() => {});
+    }
 
     entry.lastPongAt = Date.now();
     entry.heartbeatTimer = setInterval(() => {

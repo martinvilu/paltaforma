@@ -2936,3 +2936,177 @@ summary:focus-visible,
     padding: 0.9rem 1rem;
   }
 }
+
+/* ── Fase 6 QoL (#251–#295) ──────────────────────────────────────────────── */
+
+/* #294 Configurable line-height scale */
+html[data-line-height="relaxed"] body {
+  line-height: 1.75;
+}
+html[data-line-height="relaxed"] .md-document-body,
+html[data-line-height="relaxed"] textarea,
+html[data-line-height="relaxed"] p {
+  line-height: 1.82;
+}
+
+/* #295 Configurable UI font family */
+html[data-font-family="mono"] body {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+html[data-font-family="readable"] body {
+  font-family: "Atkinson Hyperlegible", "Verdana", "Tahoma", system-ui, sans-serif;
+  letter-spacing: 0.015em;
+}
+
+/* #261 Multi-step form stepper */
+.form-stepper-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.65rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  margin-bottom: 0.75rem;
+}
+.stepper-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.stepper-pill {
+  font-size: 0.78rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.stepper-pill.is-active {
+  background: var(--primary);
+  color: #ffffff;
+  border-color: var(--primary);
+  font-weight: 600;
+}
+.stepper-pill.is-done {
+  background: color-mix(in srgb, var(--primary) 16%, transparent);
+  color: var(--text);
+  border-color: var(--primary);
+}
+
+/* #262 Autocomplete combobox */
+.autocomplete-wrap {
+  position: relative;
+}
+.autocomplete-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  z-index: 20;
+  margin: 2px 0 0;
+  padding: 0.25rem 0;
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.14);
+  max-height: 220px;
+  overflow-y: auto;
+}
+.autocomplete-item {
+  padding: 0.4rem 0.65rem;
+  cursor: pointer;
+  font-size: 0.88rem;
+}
+.autocomplete-item:hover,
+.autocomplete-item.active {
+  background: var(--primary);
+  color: #ffffff;
+}
+
+/* #263 Collapsible group header rows in data_table */
+.table-group-row td {
+  background: color-mix(in srgb, var(--primary) 8%, var(--bg));
+  font-weight: 600;
+  padding: 0.35rem 0.5rem;
+}
+.table-group-toggle {
+  background: transparent;
+  border: 0;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+}
+.table-groupby-select {
+  font-size: 0.82rem;
+  padding: 0.25rem 0.45rem;
+}
+
+/* #267 Markdown footnotes & definition lists */
+.md-deflist {
+  margin: 0.65rem 0;
+}
+.md-deflist dt {
+  font-weight: 600;
+  margin-top: 0.4rem;
+}
+.md-deflist dd {
+  margin-left: 1.25rem;
+  color: var(--muted);
+}
+.md-footnotes {
+  margin-top: 1.1rem;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+.md-footnotes ol {
+  padding-left: 1.25rem;
+}
+.md-fn-ref a {
+  text-decoration: none;
+  font-weight: 600;
+}
+
+/* #268 Typewriter scrolling indicator */
+textarea.typewriter-active {
+  scroll-behavior: smooth;
+}
+
+/* #269/#270 Calendar heatmap, Funnel & Gauge charts */
+.calendar-heatmap-svg .heatmap-cell {
+  cursor: pointer;
+  transition: opacity 0.12s ease;
+}
+.calendar-heatmap-svg .heatmap-cell:hover {
+  opacity: 0.8;
+}
+.gauge-value-label {
+  fill: var(--text);
+}
+
+/* #282 CSV manual preview controls */
+.csv-preview-controls {
+  margin-bottom: 0.45rem;
+  flex-wrap: wrap;
+}
+
+/* #283 Private files folder tree */
+.priv-tree-folder {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.35rem 0.55rem;
+  margin-bottom: 0.35rem;
+}
+.priv-tree-folder summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.86rem;
+}
+
+/* #258 Command palette sub-menu header */
+.palette-sub-header {
+  cursor: pointer;
+  color: var(--primary);
+}

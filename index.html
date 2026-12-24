@@ -40,6 +40,9 @@
             Instalar (.palta)
           </button>
           <button id="btn-templates" type="button" class="btn btn-sm" hidden>Plantillas</button>
+          <button id="btn-last-report" type="button" class="btn btn-sm" title="Reabrir último informe Typst generado en este perfil" hidden>
+            📄 Último informe
+          </button>
           <button id="btn-print-settings" type="button" class="btn btn-sm" hidden>Impresión</button>
           <button id="btn-prefetch-offline" type="button" class="btn btn-sm btn-ghost" title="Precargar datos de red para trabajar sin conexión" hidden>
             ↓ Offline
@@ -130,6 +133,11 @@
                 <button id="btn-view-grid" type="button" class="btn btn-sm" aria-pressed="true" title="Vista cuadrícula">⊞ Cuadrícula</button>
                 <button id="btn-view-list" type="button" class="btn btn-sm" aria-pressed="false" title="Vista lista compacta">☰ Lista</button>
               </div>
+              <select id="launcher-sort" aria-label="Ordenar aplicaciones">
+                <option value="recent">Orden: Recientes</option>
+                <option value="most_used">Orden: Más usadas</option>
+                <option value="alpha">Orden: Alfabético (A–Z)</option>
+              </select>
               <input
                 id="launcher-search"
                 type="search"
@@ -189,6 +197,16 @@
         </div>
         <div class="status-bar-right">
           <span id="privacy-badge" class="status-pill" hidden></span>
+          <span id="offline-queue-pill" class="status-pill" hidden></span>
+          <button
+            id="btn-dnd-toggle"
+            type="button"
+            class="status-btn"
+            aria-pressed="false"
+            title="Silenciar notificaciones emergentes (Modo No molestar)"
+          >
+            🔔 Avisos
+          </button>
           <button
             id="btn-offline-toggle"
             type="button"
@@ -259,6 +277,7 @@
       </p>
       <div id="install-summary"></div>
       <div id="install-diff-box" class="inspect-box" hidden></div>
+      <div id="install-new-hosts" class="high-impact-box" hidden></div>
       <div id="install-high-impact" class="high-impact-box" hidden></div>
       <h2>Permisos solicitados</h2>
       <ul id="install-permissions"></ul>
@@ -385,6 +404,24 @@
         <button id="btn-save-preset" type="button" class="btn btn-sm">Guardar preset</button>
         <button id="btn-delete-preset" type="button" class="btn btn-sm btn-ghost" hidden>Borrar preset</button>
         <button id="btn-preview-refresh" type="button" class="btn btn-sm">Actualizar</button>
+        <label class="inline-option" title="Impresora destino detectada en el SO">
+          <span>Impresora</span>
+          <select id="preview-printer">
+            <option value="">Predeterminada del SO</option>
+          </select>
+        </label>
+        <label class="inline-option" title="Cantidad de copias">
+          <span>Copias</span>
+          <input id="preview-copies" type="number" min="1" max="99" value="1" style="width: 54px" />
+        </label>
+        <label class="inline-option" title="Modo de impresión simple o doble faz">
+          <span>Faz</span>
+          <select id="preview-duplex">
+            <option value="one-sided">Simple faz</option>
+            <option value="two-sided-long-edge">Doble faz (largo)</option>
+            <option value="two-sided-short-edge">Doble faz (corto)</option>
+          </select>
+        </label>
         <button id="btn-preview-print" type="button" class="btn btn-sm">Imprimir</button>
         <button id="btn-preview-export" type="button" class="btn btn-primary btn-sm">Guardar PDF</button>
       </div>
@@ -480,6 +517,15 @@
         >
           Mis datos y respaldos
         </button>
+        <button
+          id="tab-settings-about"
+          type="button"
+          role="tab"
+          class="dialog-tab"
+          aria-selected="false"
+        >
+          Acerca de
+        </button>
       </div>
 
       <div id="panel-settings-config" role="tabpanel" aria-labelledby="tab-settings-config">
@@ -488,6 +534,11 @@
           <label class="inline-option">
             <input id="settings-app-offline-toggle" type="checkbox" />
             <span>Sin conexión solo para esta aplicación (bloqueo temporal de red individual)</span>
+          </label>
+          <label class="inline-option">
+            <span>Timeout máximo de red para esta app (5–60 s):</span>
+            <input id="settings-app-timeout" type="number" min="5" max="60" value="30" style="width: 72px" />
+            <button id="btn-save-app-timeout" type="button" class="btn btn-sm">Guardar</button>
           </label>
           <div id="settings-permissions" class="stack"></div>
 
@@ -519,6 +570,17 @@
             <span id="settings-net-diag-out" class="muted"></span>
           </div>
           <div id="settings-lan-diag-out" class="muted" hidden></div>
+
+          <hr />
+          <h2>Mapa de hosts permitidos vs. contactados</h2>
+          <div id="settings-host-usage-map" class="stack"></div>
+
+          <hr />
+          <div class="inline-actions" style="justify-content: space-between">
+            <h2 style="margin: 0">Cola offline cooperativa (peticiones pendientes)</h2>
+            <button id="btn-clear-offline-queue" type="button" class="btn btn-sm btn-ghost">Vaciar cola</button>
+          </div>
+          <div id="settings-offline-queue" class="stack"></div>
 
           <hr />
           <h2>Estadísticas y caché por dominio</h2>
@@ -612,6 +674,28 @@
             <div id="profiles-storage-compare" class="stack" style="margin-top: 0.5rem"></div>
           </details>
 
+          <details class="branding-details">
+            <summary>Estadísticas por tabla SQLite (filas y páginas)</summary>
+            <div id="sqlite-table-stats" class="stack" style="margin-top: 0.5rem"></div>
+          </details>
+
+          <details class="branding-details">
+            <summary>Consola SQLite avanzada (solo lectura · SELECT)</summary>
+            <div class="stack" style="margin-top: 0.5rem">
+              <div class="inline-actions">
+                <label class="inline-option">
+                  <span>Base:</span>
+                  <input id="ro-sql-db" type="text" value="principal" style="width: 120px" />
+                </label>
+                <button id="btn-run-ro-sql" type="button" class="btn btn-sm btn-primary">Ejecutar SELECT</button>
+                <button id="btn-export-ro-sql-csv" type="button" class="btn btn-sm" hidden>Exportar resultado CSV</button>
+              </div>
+              <textarea id="ro-sql-input" class="code-textarea" rows="3" placeholder="SELECT name, type FROM sqlite_master WHERE type='table';"></textarea>
+              <div id="ro-sql-meta" class="muted"></div>
+              <div id="ro-sql-result" class="table-region"></div>
+            </div>
+          </details>
+
           <hr />
           <h2>Copia de seguridad completa (.appbackup)</h2>
           <div class="stack">
@@ -657,8 +741,12 @@
               <button id="btn-rekey-backup" type="button" class="btn btn-sm" title="Reemplazar la contraseña de un .appbackup sin restaurarlo">
                 Cambiar clave de respaldo
               </button>
+              <button id="btn-diff-backups" type="button" class="btn btn-sm" title="Comparar metadatos, tablas y archivos entre dos respaldos .appbackup">
+                Comparar dos respaldos
+              </button>
             </div>
             <div id="backup-inspect-box" class="inspect-box" hidden></div>
+            <div id="backup-diff-box" class="inspect-box" hidden></div>
           </div>
 
           <hr />
@@ -701,6 +789,9 @@
             <div class="inline-actions">
               <button id="btn-export-private-zip" type="button" class="btn btn-sm" title="Comprimir y descargar todos los archivos privados en un .zip">
                 Exportar todos (.zip)
+              </button>
+              <button id="btn-private-tree-view" type="button" class="btn btn-sm" aria-pressed="true" title="Alternar vista en árbol por subcarpetas">
+                🌳 Árbol
               </button>
               <button id="btn-delete-selected-priv" type="button" class="btn btn-sm btn-danger" hidden>
                 Borrar seleccionados (0)
@@ -748,6 +839,13 @@
               </div>
             </details>
           </section>
+        </div>
+      </div>
+
+      <div id="panel-settings-about" role="tabpanel" aria-labelledby="tab-settings-about" hidden>
+        <div class="dialog-tabpanel-body stack">
+          <h2>Acerca de esta aplicación</h2>
+          <div id="settings-about-content" class="stack"></div>
         </div>
       </div>
 
@@ -950,9 +1048,30 @@
             <span>Escala tipográfica accesible (<output id="pref-font-scale-out">100%</output>)</span>
             <input id="pref-font-scale" type="range" min="90" max="125" step="5" value="100" />
           </label>
+          <div class="inline-actions">
+            <label class="form-field" style="flex: 1">
+              <span>Espaciado de renglón</span>
+              <select id="pref-line-height">
+                <option value="normal">Normal</option>
+                <option value="relaxed">Amplio (lectura cómoda)</option>
+              </select>
+            </label>
+            <label class="form-field" style="flex: 1">
+              <span>Tipografía de interfaz</span>
+              <select id="pref-font-family">
+                <option value="sans">Sans-serif (predeterminada)</option>
+                <option value="readable">Alta legibilidad</option>
+                <option value="mono">Monospace</option>
+              </select>
+            </label>
+          </div>
           <label class="inline-option">
             <input id="pref-high-contrast" type="checkbox" />
             <span>Modo alto contraste (WCAG AAA)</span>
+          </label>
+          <label class="inline-option">
+            <input id="pref-dnd" type="checkbox" />
+            <span>Modo No molestar (silenciar avisos emergentes; sigue registrando en historial)</span>
           </label>
           <label class="inline-option">
             <input id="pref-minimize-tray" type="checkbox" />
@@ -986,6 +1105,10 @@
               <span class="muted">Recarga Dev</span>
               <input id="pref-key-dev-reload" type="text" placeholder="Ctrl+R" style="width: 130px" />
             </label>
+            <div class="inline-actions">
+              <button id="btn-export-shortcuts" type="button" class="btn btn-sm">Exportar atajos JSON</button>
+              <button id="btn-import-shortcuts" type="button" class="btn btn-sm">Importar atajos JSON</button>
+            </div>
           </div>
 
           <h2>Rendimiento y respaldo</h2>
@@ -1009,6 +1132,29 @@
             <span>Recordatorio de respaldo (días, 0 = desactivado)</span>
             <input id="pref-backup-days" type="number" min="0" max="365" value="14" />
           </label>
+          <label class="form-field">
+            <span>Retención de respaldos automáticos rotativos (2 a 30 copias)</span>
+            <input id="pref-autobackup-retention" type="number" min="2" max="30" value="5" />
+          </label>
+          <label class="inline-option">
+            <input id="pref-autobackup-sched-enabled" type="checkbox" />
+            <span>Programar respaldo semanal automático mientras paltaforma está abierto</span>
+          </label>
+          <div class="inline-actions">
+            <select id="pref-autobackup-weekday" aria-label="Día de respaldo semanal">
+              <option value="0">Domingo</option>
+              <option value="1">Lunes</option>
+              <option value="2">Martes</option>
+              <option value="3">Miércoles</option>
+              <option value="4">Jueves</option>
+              <option value="5" selected>Viernes</option>
+              <option value="6">Sábado</option>
+            </select>
+            <label class="inline-option">
+              <span>Hora (0–23):</span>
+              <input id="pref-autobackup-hour" type="number" min="0" max="23" value="18" style="width: 64px" />
+            </label>
+          </div>
           <label class="form-field">
             <span>Espejo alternativo para bootstrap de Pyodide (opcional)</span>
             <input id="pref-mirror-url" type="url" placeholder="https://mirror.miempresa.ar/static" />
@@ -1037,6 +1183,9 @@
             </button>
           </div>
           <p id="pyodide-verify-out" class="muted" hidden></p>
+          <div id="pyodide-boot-profile" class="inspect-box muted">
+            Perfilado de arranque Pyodide: todavía no se inició ningún Worker en esta sesión.
+          </div>
 
           <details class="branding-details">
             <summary>Visor integrado de logs/host.log</summary>

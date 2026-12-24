@@ -78,6 +78,12 @@ class _Reports:
             p["options"] = options
         return await _call("native.typst", "export_pdf", p)
 
+    async def export_batch(self, template: str, items: list, suggested_name: str, options=None):
+        p = {"template": template, "items": list(items), "suggested_name": suggested_name}
+        if options is not None:
+            p["options"] = options
+        return await _call("native.typst", "export_batch_pdf", p)
+
     async def preview(self, template: str, data: dict, options=None, page_range=None):
         p = {"template": template, "data": data}
         if options is not None:
@@ -103,13 +109,14 @@ class _Reports:
         return await _call("native.typst", "render_from_sqlite", p)
 
 class _Net:
-    async def request(self, method: str, url: str, headers=None, query=None, body=None, response_type="json", timeout_ms=None, auth_profile=None, cache_mode="default"):
-        p = {"method": method, "url": url, "response_type": response_type, "cache_mode": cache_mode}
+    async def request(self, method: str, url: str, headers=None, query=None, body=None, response_type="json", timeout_ms=None, auth_profile=None, cache_mode="default", retryable: bool = False, retry_tag=None):
+        p = {"method": method, "url": url, "response_type": response_type, "cache_mode": cache_mode, "retryable": bool(retryable)}
         if headers is not None: p["headers"] = headers
         if query is not None: p["query"] = query
         if body is not None: p["body"] = body
         if timeout_ms is not None: p["timeout_ms"] = timeout_ms
         if auth_profile is not None: p["auth_profile"] = auth_profile
+        if retry_tag is not None: p["retry_tag"] = retry_tag
         return await _call("native.net", "request", p)
 
     async def get(self, url: str, **kwargs):
@@ -449,6 +456,7 @@ async function bootModule(payload: {
   ephemeralPrefix: string;
   entryFile: string;
   dependencies?: string[];
+  cachedBytecodeB64?: string | null;
 }) {
   installRuntimeFetchShim(payload.runtimeBaseUrl);
 
@@ -479,28 +487,84 @@ async function bootModule(payload: {
     });
   }
 
+  const tBootStart = performance.now();
+  const coldBoot = !pyodide;
+  const tWheelsStart = performance.now();
   const deps = payload.dependencies ?? [];
   if (deps.length > 0) {
     await pyodide.loadPackage(deps);
   }
+  const wheelsLoadMs = Math.round(performance.now() - tWheelsStart);
 
   pyodide.FS.writeFile("/host.py", HOST_SDK_PY);
 
+  const tModStart = performance.now();
   const entryBytes = await requestRuntimeAsset(
     `/inst/${payload.ephemeralPrefix}/${payload.entryFile}`
   );
   const source = new TextDecoder("utf-8").decode(entryBytes);
   pyodide.FS.writeFile("/app_main.py", source);
 
-  await pyodide.runPythonAsync(`
-import sys
+  // Fase 6 #292: Optional bytecode (.pyc/marshal) cache passed by host when available
+  let pycCacheHit = false;
+  let generatedBytecodeB64: string | null = null;
+  const cachedB64 = typeof payload.cachedBytecodeB64 === "string" ? payload.cachedBytecodeB64 : null;
+  if (cachedB64) {
+    pyodide.globals.set("__palta_cached_pyc_b64", cachedB64);
+    pycCacheHit = Boolean(
+      await pyodide.runPythonAsync(`
+import base64, marshal, sys, types
+try:
+    _code = marshal.loads(base64.b64decode(__palta_cached_pyc_b64))
+    _mod = types.ModuleType("app_main")
+    _mod.__file__ = "/app_main.py"
+    sys.modules["app_main"] = _mod
+    exec(_code, _mod.__dict__)
+    _ok = True
+except Exception:
+    sys.modules.pop("app_main", None)
+    _ok = False
+_ok
+`)
+    );
+  }
+
+  if (!pycCacheHit) {
+    generatedBytecodeB64 = await pyodide.runPythonAsync(`
+import base64, marshal, sys
 if "/" not in sys.path:
     sys.path.insert(0, "/")
+with open("/app_main.py", "r", encoding="utf-8") as _f:
+    _src = _f.read()
+_code = compile(_src, "/app_main.py", "exec")
+_b64 = base64.b64encode(marshal.dumps(_code)).decode("ascii")
+import app_main
+_b64
+`);
+  }
+
+  await pyodide.runPythonAsync(`
 import app_main
 if hasattr(app_main, "init"):
     await app_main.init()
 `);
-  return { booted: true };
+  const moduleImportMs = Math.round(performance.now() - tModStart);
+  const totalMs = Math.round(performance.now() - tBootStart);
+
+  // Fase 6 #291: Return boot telemetry (cold/warm, wheels, module import, .pyc hit)
+  return {
+    booted: true,
+    pyc_cache_hit: pycCacheHit,
+    generated_bytecode_b64: generatedBytecodeB64,
+    telemetry: {
+      cold_boot: coldBoot,
+      wheels_load_ms: wheelsLoadMs,
+      module_import_ms: moduleImportMs,
+      total_ms: totalMs,
+      pyc_cache_hit: pycCacheHit,
+      wheels_count: deps.length,
+    },
+  };
 }
 
 self.addEventListener("message", async (event: MessageEvent) => {
