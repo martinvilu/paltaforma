@@ -199,6 +199,115 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             _e, warns, _m = cli_mod.validate_module_dir(sample_dir)
             self.assertTrue(any("permissions.net" in w for w in warns))
 
+    def test_simulator_exchange_and_cli_exchange_validation(self):
+        async def run():
+            with install_simulator(profile_id="estudio", profile_label="Estudio") as sim:
+                import host
+
+                sim.register_fake_feed(
+                    link_id="lnk_clientes",
+                    schema="palta.contact/v1",
+                    label="Agenda (Principal)",
+                    columns=["id", "display_name", "tax_id"],
+                    rows=[
+                        [1, "Acosta SRL", "30-11111111-1"],
+                        [2, "Belgrano SA", "30-22222222-2"],
+                        [3, "Córdoba Coop", "30-33333333-3"],
+                    ],
+                    filterable_fields=["display_name", "tax_id"],
+                    searchable_fields=["display_name"],
+                )
+                sim.register_powerbox_choice("palta.contact/v1", "lnk_clientes")
+
+                req_ok = await host.exchange.request_link("palta.contact/v1", reason="Facturar")
+                self.assertEqual(req_ok, {"linked": True, "link_id": "lnk_clientes"})
+                req_cancel = await host.exchange.request_link("palta.note/v1")
+                self.assertEqual(req_cancel, {"linked": False})
+
+                listed = await host.exchange.list_linked_feeds("palta.contact/v1")
+                self.assertEqual(len(listed["feeds"]), 1)
+                self.assertEqual(listed["feeds"][0]["label"], "Agenda (Principal)")
+
+                desc = await host.exchange.describe_feed("lnk_clientes")
+                self.assertEqual(desc["mode"], "sqlite_view")
+
+                page = await host.exchange.query_feed(
+                    "lnk_clientes",
+                    filters=[{"field": "tax_id", "op": "eq", "value": "30-22222222-2"}],
+                )
+                self.assertEqual(page["total_returned"], 1)
+                self.assertEqual(page["rows"][0][1], "Belgrano SA")
+
+                page_sorted = await host.exchange.query_feed(
+                    "lnk_clientes",
+                    order_by="display_name",
+                    order_dir="desc",
+                    limit=2,
+                    offset=0,
+                )
+                self.assertTrue(page_sorted["truncated"])
+                self.assertEqual(page_sorted["next_offset"], 2)
+                self.assertEqual(page_sorted["rows"][0][1], "Córdoba Coop")
+
+                sim.register_fake_feed(
+                    link_id="lnk_paused",
+                    schema="palta.table/v1",
+                    label="Pausada",
+                    columns=["id"],
+                    rows=[[1]],
+                    status="paused",
+                )
+                with self.assertRaises(host.HostError) as ctx:
+                    await host.exchange.query_feed("lnk_paused")
+                self.assertEqual(ctx.exception.code, "E_LINK_PAUSED")
+
+        asyncio.run(run())
+
+        cli = REPO_ROOT / "scripts" / "paltaforma-cli.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "app-exchange"
+            subprocess.run(
+                [sys.executable, str(cli), "new", "App Exchange", "--dir", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            toml_path = mod_dir / "module.toml"
+            base_toml = toml_path.read_text(encoding="utf-8")
+
+            # Valid provider + consumer manifest passes `paltaforma-cli.py check`
+            valid_ex = (
+                base_toml
+                + '\n[permissions.exchange]\nconsumes = ["palta.contact/v1"]\nmax_links = 4\n'
+                + '\n[exchange.feeds.movimientos]\nschema = "palta.transaction/v1"\nmode = "sqlite_view"\n'
+                + 'db = "principal"\nview = "v_movimientos"\n'
+                + 'columns = ["id", "date", "concept", "amount", "currency"]\n'
+                + 'filterable_fields = ["currency"]\nsearchable_fields = ["concept"]\nmax_rows = 200\n'
+            )
+            toml_path.write_text(valid_ex, encoding="utf-8")
+            r_ok = subprocess.run(
+                [sys.executable, str(cli), "check", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+            # Missing required column for palta.transaction/v1 (`currency`) MUST fail check
+            bad_ex = valid_ex.replace(
+                'columns = ["id", "date", "concept", "amount", "currency"]',
+                'columns = ["id", "date", "concept", "amount"]',
+            ).replace('filterable_fields = ["currency"]', 'filterable_fields = []')
+            toml_path.write_text(bad_ex, encoding="utf-8")
+            r_bad = subprocess.run(
+                [sys.executable, str(cli), "check", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertIn("currency", r_bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

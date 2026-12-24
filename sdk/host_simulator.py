@@ -76,6 +76,8 @@ class SimulatedHost:
         self._handles: dict[str, tuple[str, bytes]] = {}
         self._write_buffers: dict[str, bytearray] = {}
         self._folders: dict[str, dict[str, str]] = {}
+        self._exchange_feeds: dict[str, dict[str, Any]] = {}
+        self._exchange_powerbox_choices: dict[str, str | None] = {}
         self.notifications: list[tuple[str, str]] = []
         self.progress_events: list[tuple[float, str]] = []
         self.exported_reports: list[dict[str, Any]] = []
@@ -86,8 +88,37 @@ class SimulatedHost:
         self.net = _SimNet(self)
         self.files = _SimFiles(self)
         self.sidecar = _SimSidecar(self)
+        self.exchange = _SimExchange(self)
         self.ui = _SimUi(self)
         self.app = _SimApp(self)
+
+    def register_fake_feed(
+        self,
+        link_id: str,
+        schema: str,
+        label: str,
+        columns: list[str],
+        rows: list[list[Any]],
+        filterable_fields: list[str] | None = None,
+        searchable_fields: list[str] | None = None,
+        max_rows: int = 500,
+        status: str = "active",
+    ) -> None:
+        self._exchange_feeds[link_id] = {
+            "link_id": link_id,
+            "schema": schema,
+            "label": label,
+            "status": status,
+            "columns": list(columns),
+            "rows": [list(r) for r in rows],
+            "filterable_fields": list(filterable_fields if filterable_fields is not None else columns),
+            "searchable_fields": list(searchable_fields if searchable_fields is not None else columns),
+            "max_rows": max_rows,
+            "mode": "sqlite_view",
+        }
+
+    def register_powerbox_choice(self, schema: str, link_id: str | None) -> None:
+        self._exchange_powerbox_choices[schema] = link_id
 
     def sqlite(self, alias: str) -> SimulatedSqliteAlias:
         if alias not in self._dbs:
@@ -277,6 +308,127 @@ class _SimUi:
         return {"ok": True}
 
 
+class _SimExchange:
+    def __init__(self, sim: SimulatedHost):
+        self._sim = sim
+
+    async def list_linked_feeds(self, schema: str | None = None) -> dict[str, Any]:
+        feeds = []
+        for f in self._sim._exchange_feeds.values():
+            if schema is not None and f["schema"] != schema:
+                continue
+            feeds.append({
+                "link_id": f["link_id"],
+                "schema": f["schema"],
+                "label": f["label"],
+                "status": f["status"],
+                "columns": list(f["columns"]),
+                "filterable_fields": list(f["filterable_fields"]),
+                "searchable_fields": list(f["searchable_fields"]),
+                "max_rows": f["max_rows"],
+            })
+        return {"feeds": feeds}
+
+    async def describe_feed(self, link_id: str) -> dict[str, Any]:
+        f = self._sim._exchange_feeds.get(link_id)
+        if not f:
+            raise HostError("E_LINK_NOT_FOUND", f"Vínculo no encontrado: {link_id}")
+        return {
+            "link_id": f["link_id"],
+            "schema": f["schema"],
+            "label": f["label"],
+            "status": f["status"],
+            "columns": list(f["columns"]),
+            "filterable_fields": list(f["filterable_fields"]),
+            "searchable_fields": list(f["searchable_fields"]),
+            "max_rows": f["max_rows"],
+            "mode": f["mode"],
+        }
+
+    async def query_feed(
+        self,
+        link_id: str,
+        filters: list[dict[str, Any]] | None = None,
+        search: str | None = None,
+        order_by: str | None = None,
+        order_dir: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> dict[str, Any]:
+        f = self._sim._exchange_feeds.get(link_id)
+        if not f:
+            raise HostError("E_LINK_NOT_FOUND", f"Vínculo no encontrado: {link_id}")
+        if f["status"] == "paused":
+            raise HostError("E_LINK_PAUSED", "Este vínculo está pausado.", recoverable=True)
+
+        cols: list[str] = f["columns"]
+        col_idx = {c: i for i, c in enumerate(cols)}
+        rows: list[list[Any]] = [list(r) for r in f["rows"]]
+
+        for flt in list(filters or []):
+            field = str(flt.get("field", ""))
+            op = str(flt.get("op", ""))
+            val = flt.get("value")
+            if field not in f["filterable_fields"]:
+                raise HostError("E_INVALID_PARAMS", f"Campo no filtrable: {field}")
+            idx = col_idx[field]
+            if op == "eq":
+                rows = [r for r in rows if r[idx] == val]
+            elif op == "neq":
+                rows = [r for r in rows if r[idx] != val]
+            elif op == "gt":
+                rows = [r for r in rows if r[idx] is not None and r[idx] > val]
+            elif op == "gte":
+                rows = [r for r in rows if r[idx] is not None and r[idx] >= val]
+            elif op == "lt":
+                rows = [r for r in rows if r[idx] is not None and r[idx] < val]
+            elif op == "lte":
+                rows = [r for r in rows if r[idx] is not None and r[idx] <= val]
+            elif op == "contains":
+                needle = str(val).lower()
+                rows = [r for r in rows if r[idx] is not None and needle in str(r[idx]).lower()]
+            elif op == "in":
+                if not isinstance(val, list):
+                    raise HostError("E_INVALID_PARAMS", "Operador 'in' requiere lista.")
+                rows = [r for r in rows if r[idx] in val]
+            else:
+                raise HostError("E_INVALID_PARAMS", f"Operador no soportado: {op}")
+
+        if search and search.strip():
+            if not f["searchable_fields"]:
+                raise HostError("E_INVALID_PARAMS", "Fuente sin searchable_fields.")
+            q = search.strip().lower()
+            s_idxs = [col_idx[sf] for sf in f["searchable_fields"]]
+            rows = [r for r in rows if any(r[i] is not None and q in str(r[i]).lower() for i in s_idxs)]
+
+        if order_by:
+            if order_by not in col_idx:
+                raise HostError("E_INVALID_PARAMS", f"Campo de orden inválido: {order_by}")
+            oidx = col_idx[order_by]
+            rev = (order_dir or "asc").lower() == "desc"
+            rows.sort(key=lambda r: (r[oidx] is None, r[oidx]), reverse=rev)
+
+        eff_max = min(int(f["max_rows"]), 500)
+        lim = min(int(limit if limit is not None else eff_max), eff_max)
+        off = int(offset or 0)
+        window = rows[off : off + lim + 1]
+        truncated = len(window) > lim
+        page = window[:lim]
+        return {
+            "columns": list(cols),
+            "rows": page,
+            "truncated": truncated,
+            "total_returned": len(page),
+            "next_offset": (off + len(page)) if (truncated and len(page) > 0) else None,
+        }
+
+    async def request_link(self, schema: str, reason: str | None = None) -> dict[str, Any]:
+        chosen = self._sim._exchange_powerbox_choices.get(schema)
+        if chosen and chosen in self._sim._exchange_feeds:
+            return {"linked": True, "link_id": chosen}
+        return {"linked": False}
+
+
 class _SimApp:
     def __init__(self, sim: SimulatedHost):
         self._sim = sim
@@ -303,6 +455,7 @@ def install_simulator(profile_id: str = "default", profile_label: str = "Princip
     mod.net = sim.net  # type: ignore[attr-defined]
     mod.files = sim.files  # type: ignore[attr-defined]
     mod.sidecar = sim.sidecar  # type: ignore[attr-defined]
+    mod.exchange = sim.exchange  # type: ignore[attr-defined]
     mod.ui = sim.ui  # type: ignore[attr-defined]
     mod.app = sim.app  # type: ignore[attr-defined]
 

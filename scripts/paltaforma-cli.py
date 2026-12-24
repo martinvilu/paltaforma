@@ -512,6 +512,78 @@ def validate_module_dir(mod_dir: Path) -> tuple[list[str], list[str], dict | Non
     if "llm" in perms or "crypto" in perms:
         errors.append("Permisos prohibidos detectados (native.llm / native.crypto no existen en paltaforma).")
 
+    # Fase 4 (SPEC.md §12.4): Validate [permissions.exchange] and [exchange.feeds.*]
+    ex_schema_re = re.compile(r"^[a-z0-9][a-z0-9._-]*\.[a-z0-9._-]+/v[1-9][0-9]*$")
+    sql_ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+    feed_id_re = re.compile(r"^[a-z0-9_-]{1,64}$")
+    std_required_cols = {
+        "palta.contact/v1": ("id", "display_name"),
+        "palta.transaction/v1": ("id", "date", "concept", "amount", "currency"),
+        "palta.note/v1": ("id", "title", "markdown"),
+    }
+
+    ex_perm = perms.get("exchange")
+    if ex_perm is not None:
+        consumes = ex_perm.get("consumes") or []
+        if not isinstance(consumes, list) or not consumes:
+            errors.append("[permissions.exchange].consumes debe declarar al menos un esquema.")
+        else:
+            for sc in consumes:
+                if not ex_schema_re.match(str(sc)) or ".." in str(sc):
+                    errors.append(f"Esquema inválido en [permissions.exchange].consumes: '{sc}'.")
+        max_links = int(ex_perm.get("max_links", 5))
+        if max_links < 1 or max_links > 20:
+            errors.append(f"[permissions.exchange].max_links debe estar entre 1 y 20 (recibido: {max_links}).")
+
+    ex_sec = manifest.get("exchange") or {}
+    ex_feeds = ex_sec.get("feeds") or {}
+    sqlite_perms = perms.get("sqlite") or {}
+    if isinstance(ex_feeds, dict):
+        for fid, fdecl in ex_feeds.items():
+            if not feed_id_re.match(str(fid)):
+                errors.append(f"Identificador de fuente inválido en [exchange.feeds]: '{fid}'.")
+            sc = str(fdecl.get("schema", ""))
+            if not ex_schema_re.match(sc) or ".." in sc:
+                errors.append(f"Esquema inválido en [exchange.feeds.{fid}]: '{sc}'.")
+            mode = str(fdecl.get("mode", "sqlite_view"))
+            if mode not in ("sqlite_view", "python"):
+                errors.append(f"Modo inválido en [exchange.feeds.{fid}]: '{mode}'.")
+            cols = fdecl.get("columns") or []
+            if not isinstance(cols, list) or not cols or len(cols) > 64:
+                errors.append(f"[exchange.feeds.{fid}].columns debe declarar entre 1 y 64 columnas.")
+            else:
+                seen_cols: set[str] = set()
+                for c in cols:
+                    cs = str(c)
+                    if not sql_ident_re.match(cs):
+                        errors.append(f"Identificador de columna inválido '{cs}' en [exchange.feeds.{fid}].")
+                    if cs in seen_cols:
+                        errors.append(f"Columna duplicada '{cs}' en [exchange.feeds.{fid}].")
+                    seen_cols.add(cs)
+                for req_c in std_required_cols.get(sc, ()):
+                    if req_c not in seen_cols:
+                        errors.append(
+                            f"El esquema estándar '{sc}' en [exchange.feeds.{fid}] requiere la columna '{req_c}'."
+                        )
+                for ff in fdecl.get("filterable_fields") or []:
+                    if str(ff) not in seen_cols:
+                        errors.append(f"filterable_fields '{ff}' en [exchange.feeds.{fid}] no figura en columns.")
+                for sf in fdecl.get("searchable_fields") or []:
+                    if str(sf) not in seen_cols:
+                        errors.append(f"searchable_fields '{sf}' en [exchange.feeds.{fid}] no figura en columns.")
+            max_rows = int(fdecl.get("max_rows", 500))
+            if max_rows < 1 or max_rows > 500:
+                errors.append(f"[exchange.feeds.{fid}].max_rows debe estar entre 1 y 500.")
+            if mode == "sqlite_view":
+                db_alias = str(fdecl.get("db", ""))
+                view_name = str(fdecl.get("view", ""))
+                if not db_alias or db_alias not in sqlite_perms:
+                    errors.append(
+                        f"[exchange.feeds.{fid}] (sqlite_view) referencia una base no declarada: '{db_alias}'."
+                    )
+                if not view_name or not sql_ident_re.match(view_name):
+                    errors.append(f"Identificador de vista inválido en [exchange.feeds.{fid}]: '{view_name}'.")
+
     # Fase 3 #147: Permission coverage check scanning Python sources for undeclared host.* calls
     py_sources = ""
     for pyf in sorted(mod_dir.rglob("*.py")):
@@ -532,6 +604,8 @@ def validate_module_dir(mod_dir: Path) -> tuple[list[str], list[str], dict | Non
             warnings.append("El código Python invoca host.files.* pero falta [permissions.files] en module.toml.")
         if "host.sidecar." in py_sources and "sidecar" not in perms:
             warnings.append("El código Python invoca host.sidecar.* pero falta [permissions.sidecar] en module.toml.")
+        if "host.exchange." in py_sources and "exchange" not in perms:
+            warnings.append("El código Python invoca host.exchange.* pero falta [permissions.exchange] en module.toml.")
 
     # Fase 1 #50: Validate total uncompressed size & file count against host package limits
     pkg_files = iter_package_files(mod_dir)
