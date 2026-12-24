@@ -1,0 +1,8 @@
+{
+  "schema": "ar.comprobante/v1",
+  "version": "1.0.0",
+  "description": "Contrato de intercambio de solo lectura entre Paltapps para comprobantes fiscales argentinos.",
+  "required_columns": ["id", "tipo", "punto_venta", "numero", "fecha", "cuit_receptor", "total", "moneda"],
+  "filterable_fields": ["tipo", "fecha", "moneda"],
+  "searchable_fields": ["numero", "cuit_receptor"]
+}

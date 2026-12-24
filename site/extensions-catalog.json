@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "kind": "extensions",
+  "published_at": "2026-12-24T04:50:45Z",
+  "total": 3,
+  "items": [
+    {
+      "id": "ext.exchange.ar-comprobante-v1",
+      "kind": "exchange_schema",
+      "name": "Esquema Exchange: Comprobantes AR v1",
+      "summary": "Contrato contractual de solo lectura (ar.comprobante/v1) para compartir comprobantes entre Paltapps de facturación y contabilidad.",
+      "category": "Intercambio",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "trust_level": "read_only_contract",
+      "min_host_version": "0.3.0",
+      "tags": [
+        "exchange",
+        "facturacion",
+        "esquema",
+        "argentina"
+      ],
+      "file": "extensions/ar-comprobante-v1.schema.json",
+      "download_url": "extensions/ar-comprobante-v1.schema.json",
+      "sha256": "78e3aae1e9b19980d85e2d68228a8bb3cab14a55661589bbaffd21c49f30f12a",
+      "size_bytes": 384
+    },
+    {
+      "id": "ext.sidecar.validador-cuit-cbu",
+      "kind": "sidecar_manifest",
+      "name": "Manifiesto Sidecar: Validador CUIT / CBU",
+      "summary": "Especificación NDJSON JSON-RPC para registrar un sidecar local con verificación SHA-256 para validar CUIT y CBU sin conexión.",
+      "category": "Sidecars",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "trust_level": "sandboxed",
+      "min_host_version": "0.3.0",
+      "tags": [
+        "sidecar",
+        "cuit",
+        "cbu",
+        "offline"
+      ],
+      "file": "extensions/validador-cuit-cbu.sidecar.json",
+      "download_url": "extensions/validador-cuit-cbu.sidecar.json",
+      "sha256": "0c155c4dbf2da336b025d558853a5927c6d25bd68f39b5c02a3227873cd6d1b9",
+      "size_bytes": 563
+    },
+    {
+      "id": "ext.templates.community-pack",
+      "kind": "template_pack",
+      "name": "Paquete comunitario de plantillas Typst (.zip)",
+      "summary": "Colección verificada por SHA-256 con 4 plantillas listas para importar desde el Gestor de plantillas.",
+      "category": "Plantillas",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "trust_level": "verified_sha256",
+      "min_host_version": "0.3.0",
+      "tags": [
+        "typst",
+        "plantillas",
+        "pack",
+        "zip"
+      ],
+      "file": "templates/community-templates-pack.zip",
+      "download_url": "templates/community-templates-pack.zip",
+      "sha256": "12027028e4453c26b7fb4305b03ea0da1445a149f933271c9aeb78ff1fdaa15f",
+      "size_bytes": 3772
+    }
+  ]
+}

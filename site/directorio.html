@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Directorio de Paltapps — paltaforma</title>
+    <title>Directorio de Aplicaciones, Plantillas y Extensiones — paltaforma</title>
     <meta
       name="description"
-      content="Explorá y descargá paquetes .palta verificados por SHA-256 con metadata abierta en registry.json."
+      content="Explorá y descargá aplicaciones (.palta), plantillas Typst (.typ) y extensiones verificadas por SHA-256 desde JSON estáticos en GitHub Pages."
     />
     <link rel="icon" type="image/jpeg" href="assets/icono.jpeg" />
     <link rel="stylesheet" href="styles.css" />
@@ -20,9 +20,11 @@
         </a>
         <nav class="nav-links" aria-label="Navegación principal">
           <a href="index.html">Inicio</a>
-          <a href="directorio.html" aria-current="page">Directorio de Paltapps</a>
+          <a href="directorio.html" aria-current="page">Directorio</a>
           <a href="manual.html">Manual</a>
-          <a href="registry.json">registry.json</a>
+          <a href="apps-catalog.json">apps-catalog.json</a>
+          <a href="templates-catalog.json">templates-catalog.json</a>
+          <a href="extensions-catalog.json">extensions-catalog.json</a>
         </nav>
       </div>
     </header>
@@ -30,13 +32,27 @@
     <main class="container section">
       <div class="toolbar" style="justify-content: space-between">
         <div>
-          <h1 style="margin: 0 0 0.25rem">Directorio de Paltapps</h1>
-          <p id="dir-meta" class="muted" style="margin: 0">Cargando catálogo…</p>
+          <h1 style="margin: 0 0 0.25rem">Directorio abierto de paltaforma</h1>
+          <p id="dir-meta" class="muted" style="margin: 0">Cargando catálogos…</p>
         </div>
         <div class="hero-actions">
-          <a class="btn btn-sm" href="registry.json">Ver registry.json</a>
-          <a class="btn btn-sm" href="paltapps-metadata.json">Ver paltapps-metadata.json</a>
+          <a class="btn btn-sm" href="apps-catalog.json">apps-catalog.json</a>
+          <a class="btn btn-sm" href="templates-catalog.json">templates-catalog.json</a>
+          <a class="btn btn-sm" href="extensions-catalog.json">extensions-catalog.json</a>
+          <a class="btn btn-sm" href="registry.json">registry.json</a>
         </div>
+      </div>
+
+      <div class="chips" role="tablist" aria-label="Tipo de recurso" style="margin-bottom: 1rem">
+        <button id="tab-cat-apps" type="button" role="tab" class="chip" aria-selected="true" aria-pressed="true">
+          Aplicaciones (.palta)
+        </button>
+        <button id="tab-cat-templates" type="button" role="tab" class="chip" aria-selected="false" aria-pressed="false">
+          Plantillas Typst (.typ)
+        </button>
+        <button id="tab-cat-extensions" type="button" role="tab" class="chip" aria-selected="false" aria-pressed="false">
+          Extensiones
+        </button>
       </div>
 
       <div class="toolbar">
@@ -45,7 +61,7 @@
           type="search"
           class="search-input"
           placeholder="Buscá por nombre, descripción, categoría o etiqueta..."
-          aria-label="Buscar Paltapps"
+          aria-label="Buscar en el directorio"
         />
         <select id="dir-privacy" class="select-input" aria-label="Filtrar por privacidad">
           <option value="all">Toda privacidad</option>
@@ -56,13 +72,14 @@
       </div>
 
       <div id="dir-categories" class="chips" role="group" aria-label="Categorías"></div>
+      <div id="dir-bundle-banner" class="card" style="margin-bottom: 1rem" hidden></div>
       <div id="dir-grid" class="grid"></div>
     </main>
 
     <footer class="site-footer">
       <div class="container">
-        Instalación en <strong>paltaforma</strong>: descargá el archivo <code>.palta</code> y arrastralo al lanzador o usá
-        <strong>Instalar (.palta)</strong>. Cada paquete se valida contra zip-slip, zip-bomb y permisos antes de instalarse.
+        Todos los listados se sirven como JSON estáticos verificados por SHA-256 desde GitHub Pages:
+        <code>apps-catalog.json</code>, <code>templates-catalog.json</code> y <code>extensions-catalog.json</code>.
       </div>
     </footer>
 

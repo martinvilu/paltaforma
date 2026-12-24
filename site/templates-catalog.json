@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "kind": "templates",
+  "published_at": "2026-12-24T04:50:45Z",
+  "total": 4,
+  "bundle": {
+    "file": "templates/community-templates-pack.zip",
+    "download_url": "templates/community-templates-pack.zip",
+    "sha256": "12027028e4453c26b7fb4305b03ea0da1445a149f933271c9aeb78ff1fdaa15f",
+    "size_bytes": 3772
+  },
+  "items": [
+    {
+      "id": "recibo-profesional",
+      "name": "Recibo de Honorarios Profesionales",
+      "summary": "Recibo A4 listo para imprimir con membrete, detalle de honorarios, firma gráfica y código QR.",
+      "category": "Contable",
+      "paper": "a4",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "tags": [
+        "recibo",
+        "honorarios",
+        "firma",
+        "qr"
+      ],
+      "compatible_with": [
+        "org.ejemplo.estudio-facturacion"
+      ],
+      "file": "templates/recibo-profesional.typ",
+      "download_url": "templates/recibo-profesional.typ",
+      "sha256": "bf2a569964f2a6ed1da7819a3e57ac5c55c3b3a5bb11da5e65dd06204944aa8f",
+      "size_bytes": 1697
+    },
+    {
+      "id": "acta-reunion",
+      "name": "Acta de Reunión y Compromisos",
+      "summary": "Documento formal con lista de asistentes, temas tratados y tabla de responsables con vencimientos.",
+      "category": "Administración",
+      "paper": "a4",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "tags": [
+        "acta",
+        "reunion",
+        "compromisos"
+      ],
+      "compatible_with": [
+        "org.ejemplo.kitchen-sink"
+      ],
+      "file": "templates/acta-reunion.typ",
+      "download_url": "templates/acta-reunion.typ",
+      "sha256": "8ae9b3a65448acad96bb22c8efb92ec5a36ad5360eaf0ef223ffc275dab6640a",
+      "size_bytes": 1492
+    },
+    {
+      "id": "presupuesto-comercial",
+      "name": "Presupuesto Comercial",
+      "summary": "Cotización con numeración, días de validez, grilla de ítems, total destacado y pie personalizable.",
+      "category": "Comercial",
+      "paper": "a4",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "tags": [
+        "presupuesto",
+        "ventas",
+        "cotizacion"
+      ],
+      "compatible_with": [
+        "org.ejemplo.estudio-facturacion"
+      ],
+      "file": "templates/presupuesto-comercial.typ",
+      "download_url": "templates/presupuesto-comercial.typ",
+      "sha256": "5341e92698f600dba1c2ccfa7f8e424115c51ab97d6bb3321ea0e786e676f97c",
+      "size_bytes": 1887
+    },
+    {
+      "id": "ficha-seguimiento",
+      "name": "Ficha Técnica / Seguimiento",
+      "summary": "Ficha estructurada de pares clave-valor y secciones de evolución para consultorios, talleres o estudios.",
+      "category": "Operaciones",
+      "paper": "a4",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "tags": [
+        "ficha",
+        "seguimiento",
+        "consultorio",
+        "taller"
+      ],
+      "compatible_with": [
+        "org.ejemplo.kitchen-sink"
+      ],
+      "file": "templates/ficha-seguimiento.typ",
+      "download_url": "templates/ficha-seguimiento.typ",
+      "sha256": "c93dfa1120ff18c8f16cabf0ee419d797ce361a92781e8003aca3579f9cdbdee",
+      "size_bytes": 886
+    }
+  ]
+}

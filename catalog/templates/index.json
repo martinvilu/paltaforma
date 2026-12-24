@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "templates": [
+    {
+      "id": "recibo-profesional",
+      "name": "Recibo de Honorarios Profesionales",
+      "summary": "Recibo A4 listo para imprimir con membrete, detalle de honorarios, firma gráfica y código QR.",
+      "category": "Contable",
+      "paper": "a4",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "file": "recibo-profesional.typ",
+      "tags": ["recibo", "honorarios", "firma", "qr"],
+      "compatible_with": ["org.ejemplo.estudio-facturacion"]
+    },
+    {
+      "id": "acta-reunion",
+      "name": "Acta de Reunión y Compromisos",
+      "summary": "Documento formal con lista de asistentes, temas tratados y tabla de responsables con vencimientos.",
+      "category": "Administración",
+      "paper": "a4",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "file": "acta-reunion.typ",
+      "tags": ["acta", "reunion", "compromisos"],
+      "compatible_with": ["org.ejemplo.kitchen-sink"]
+    },
+    {
+      "id": "presupuesto-comercial",
+      "name": "Presupuesto Comercial",
+      "summary": "Cotización con numeración, días de validez, grilla de ítems, total destacado y pie personalizable.",
+      "category": "Comercial",
+      "paper": "a4",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "file": "presupuesto-comercial.typ",
+      "tags": ["presupuesto", "ventas", "cotizacion"],
+      "compatible_with": ["org.ejemplo.estudio-facturacion"]
+    },
+    {
+      "id": "ficha-seguimiento",
+      "name": "Ficha Técnica / Seguimiento",
+      "summary": "Ficha estructurada de pares clave-valor y secciones de evolución para consultorios, talleres o estudios.",
+      "category": "Operaciones",
+      "paper": "a4",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "file": "ficha-seguimiento.typ",
+      "tags": ["ficha", "seguimiento", "consultorio", "taller"],
+      "compatible_with": ["org.ejemplo.kitchen-sink"]
+    }
+  ]
+}

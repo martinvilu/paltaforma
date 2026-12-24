@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "extensions": [
+    {
+      "id": "ext.exchange.ar-comprobante-v1",
+      "kind": "exchange_schema",
+      "name": "Esquema Exchange: Comprobantes AR v1",
+      "summary": "Contrato contractual de solo lectura (ar.comprobante/v1) para compartir comprobantes entre Paltapps de facturación y contabilidad.",
+      "category": "Intercambio",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "trust_level": "read_only_contract",
+      "min_host_version": "0.3.0",
+      "file": "ar-comprobante-v1.schema.json",
+      "tags": ["exchange", "facturacion", "esquema", "argentina"]
+    },
+    {
+      "id": "ext.sidecar.validador-cuit-cbu",
+      "kind": "sidecar_manifest",
+      "name": "Manifiesto Sidecar: Validador CUIT / CBU",
+      "summary": "Especificación NDJSON JSON-RPC para registrar un sidecar local con verificación SHA-256 para validar CUIT y CBU sin conexión.",
+      "category": "Sidecars",
+      "version": "1.0.0",
+      "author": "Comunidad paltaforma",
+      "license": "MIT",
+      "trust_level": "sandboxed",
+      "min_host_version": "0.3.0",
+      "file": "validador-cuit-cbu.sidecar.json",
+      "tags": ["sidecar", "cuit", "cbu", "offline"]
+    }
+  ]
+}

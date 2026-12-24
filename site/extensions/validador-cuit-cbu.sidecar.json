@@ -1,0 +1,11 @@
+{
+  "name": "validador-cuit-cbu",
+  "protocol": "ndjson-jsonrpc-2.0",
+  "trust_level": "sandboxed",
+  "description": "Definición declarativa de sidecar offline para validar dígitos verificadores de CUIT/CUIL y CBU/CVU argentinos.",
+  "methods": [
+    { "name": "ping", "params": {}, "returns": { "ok": true } },
+    { "name": "validate_cuit", "params": { "cuit": "string" }, "returns": { "valid": "boolean", "formatted": "string" } },
+    { "name": "validate_cbu", "params": { "cbu": "string" }, "returns": { "valid": "boolean", "bank_code": "string" } }
+  ]
+}

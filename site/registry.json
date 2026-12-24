@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "published_at": "2026-12-23T21:49:22Z",
+  "published_at": "2026-12-24T04:50:45Z",
   "modules": [
     {
       "module_id": "org.ejemplo.estudio-facturacion",
@@ -10,8 +10,8 @@
       "category": "Demostración Fase 2",
       "min_host_version": "0.2.0",
       "download_url": "packages/org.ejemplo.estudio-facturacion-1.0.0.palta",
-      "sha256": "ba74a724c42a88a08d18d1cf9c8f9131f31096540bac8524bd1666ee1efd375a",
-      "size_bytes": 8814
+      "sha256": "6fbcafbf320791aaf7b9cc1f9379cdbb406bb3a544367bc535cd5886a05675c5",
+      "size_bytes": 9960
     },
     {
       "module_id": "org.ejemplo.gestor-gastos",
@@ -21,8 +21,8 @@
       "category": "Finanzas personales",
       "min_host_version": "0.1.0",
       "download_url": "packages/org.ejemplo.gestor-gastos-1.0.0.palta",
-      "sha256": "c49d0af6cf4ae27a67c0ea954ce51e098cbada292766db4eb6bb8289d9cf6399",
-      "size_bytes": 3231
+      "sha256": "5f4d0693bad4e74099039359f1c65480ff333327cd9f7f409672b320dfbc18a7",
+      "size_bytes": 3483
     },
     {
       "module_id": "org.ejemplo.kitchen-sink",

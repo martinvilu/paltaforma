@@ -48,11 +48,19 @@ flowchart LR
      ```
    - En producción, el workflow firma este archivo generando **`registry.json.minisig`** con una clave privada guardada en los *GitHub Secrets* (`MINISIGN_SECRET_KEY`), mientras la clave pública fijada se verifica dentro de `paltaforma`.
 
-2. **`paltapps-metadata.json` (consumido por el Directorio web `site/directorio.html`):**
+2. **`apps-catalog.json` / `paltapps-metadata.json` (Aplicaciones `.palta`):**
    - Extiende la entrada de cada Paltapp con datos amigables para filtrar y mostrar tarjetas sin obligar al navegador a abrir el `.palta`:
      - `privacy_level`: `"solo_local"` | `"lan"` | `"https"`
      - `permissions_summary`: lista legible en español de permisos declarados en `module.toml`
      - `ui_mode`, `supports_profiles`, `keywords`, `icon_url`, `download_url`, `sha256`, `size_bytes`
+
+3. **`templates-catalog.json` (Plantillas Typst `.typ` y paquete comunitario `.zip`):**
+   - Generado desde `catalog/templates/index.json` + archivos `.typ` en `catalog/templates/`.
+   - Publica cada plantilla descargable individualmente (`site/templates/*.typ`) con su `sha256`, papel, categoría y etiquetas, además de un paquete completo `site/templates/community-templates-pack.zip` verificable por SHA-256 para importar directo en `paltaforma`.
+
+4. **`extensions-catalog.json` (Extensiones de `paltaforma`):**
+   - Generado desde `catalog/extensions/index.json` + artefactos en `catalog/extensions/`.
+   - Lista esquemas de intercambio (`exchange_schema`), manifiestos de sidecars locales (`sidecar_manifest`), paquetes Typst (`typst_package`) y paquetes comunitarios (`template_pack`) con `kind`, `trust_level`, `min_host_version`, `download_url` y `sha256`.
 
 ---
 

@@ -195,7 +195,182 @@ def build_pages_directory(base_url: str, output_dir: Path) -> None:
         json.dumps(metadata_payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    print(f"OK ✓ Generadas {len(metadata_modules)} Paltapps en {output_dir}/registry.json y paltapps-metadata.json")
+
+    # ── Catálogo estático 1: Aplicaciones (`apps-catalog.json`) ──
+    apps_catalog_payload = {
+        "schema_version": 1,
+        "kind": "apps",
+        "host_version": "0.3.0",
+        "published_at": published_at,
+        "registry_url": f"{clean_base}/registry.json" if clean_base else "registry.json",
+        "total": len(metadata_modules),
+        "items": metadata_modules,
+    }
+    (output_dir / "apps-catalog.json").write_text(
+        json.dumps(apps_catalog_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    # ── Catálogo estático 2: Plantillas Typst (`templates-catalog.json` + bundle .zip verificable) ──
+    tpl_src_dir = REPO_ROOT / "catalog" / "templates"
+    tpl_out_dir = output_dir / "templates"
+    tpl_out_dir.mkdir(parents=True, exist_ok=True)
+    templates_items = []
+    if (tpl_src_dir / "index.json").is_file():
+        tpl_idx = json.loads((tpl_src_dir / "index.json").read_text(encoding="utf-8"))
+        for entry in tpl_idx.get("templates") or []:
+            fname = str(entry["file"])
+            src_file = tpl_src_dir / fname
+            if not src_file.is_file():
+                continue
+            dest_file = tpl_out_dir / fname
+            shutil.copy2(src_file, dest_file)
+            raw = dest_file.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()
+            dl_url = f"{clean_base}/templates/{fname}" if clean_base else f"templates/{fname}"
+            templates_items.append(
+                {
+                    "id": str(entry["id"]),
+                    "name": str(entry["name"]),
+                    "summary": str(entry["summary"]),
+                    "category": str(entry.get("category") or "General"),
+                    "paper": str(entry.get("paper") or "a4"),
+                    "version": str(entry.get("version") or "1.0.0"),
+                    "author": str(entry.get("author") or "Comunidad"),
+                    "license": str(entry.get("license") or "MIT"),
+                    "tags": list(entry.get("tags") or []),
+                    "compatible_with": list(entry.get("compatible_with") or []),
+                    "file": f"templates/{fname}",
+                    "download_url": dl_url,
+                    "sha256": sha,
+                    "size_bytes": len(raw),
+                }
+            )
+
+    # Generar paquete comunitario .zip con todas las plantillas + manifest.json (Fase 7 #326)
+    pack_meta = None
+    if templates_items:
+        pack_path = tpl_out_dir / "community-templates-pack.zip"
+        with zipfile.ZipFile(pack_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            pack_manifest = {
+                "schema_version": 1,
+                "name": "Paquete comunitario de plantillas Typst",
+                "published_at": published_at,
+                "templates": [
+                    {"id": t["id"], "file": Path(t["file"]).name, "sha256": t["sha256"]}
+                    for t in templates_items
+                ],
+            }
+            zi_m = zipfile.ZipInfo("manifest.json", date_time=(2026, 1, 1, 0, 0, 0))
+            zi_m.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(zi_m, json.dumps(pack_manifest, indent=2, ensure_ascii=False).encode("utf-8"))
+            for t in templates_items:
+                f_only = Path(t["file"]).name
+                zi = zipfile.ZipInfo(f_only, date_time=(2026, 1, 1, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zf.writestr(zi, (tpl_out_dir / f_only).read_bytes())
+        pack_raw = pack_path.read_bytes()
+        pack_meta = {
+            "file": "templates/community-templates-pack.zip",
+            "download_url": (
+                f"{clean_base}/templates/community-templates-pack.zip"
+                if clean_base
+                else "templates/community-templates-pack.zip"
+            ),
+            "sha256": hashlib.sha256(pack_raw).hexdigest(),
+            "size_bytes": len(pack_raw),
+        }
+
+    templates_catalog_payload = {
+        "schema_version": 1,
+        "kind": "templates",
+        "published_at": published_at,
+        "total": len(templates_items),
+        "bundle": pack_meta,
+        "items": templates_items,
+    }
+    (output_dir / "templates-catalog.json").write_text(
+        json.dumps(templates_catalog_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    # ── Catálogo estático 3: Extensiones (`extensions-catalog.json`) ──
+    ext_src_dir = REPO_ROOT / "catalog" / "extensions"
+    ext_out_dir = output_dir / "extensions"
+    ext_out_dir.mkdir(parents=True, exist_ok=True)
+    extensions_items = []
+    if (ext_src_dir / "index.json").is_file():
+        ext_idx = json.loads((ext_src_dir / "index.json").read_text(encoding="utf-8"))
+        for entry in ext_idx.get("extensions") or []:
+            fname = str(entry["file"])
+            src_file = ext_src_dir / fname
+            if not src_file.is_file():
+                continue
+            dest_file = ext_out_dir / fname
+            shutil.copy2(src_file, dest_file)
+            raw = dest_file.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()
+            dl_url = f"{clean_base}/extensions/{fname}" if clean_base else f"extensions/{fname}"
+            extensions_items.append(
+                {
+                    "id": str(entry["id"]),
+                    "kind": str(entry.get("kind") or "extension"),
+                    "name": str(entry["name"]),
+                    "summary": str(entry["summary"]),
+                    "category": str(entry.get("category") or "General"),
+                    "version": str(entry.get("version") or "1.0.0"),
+                    "author": str(entry.get("author") or "Comunidad"),
+                    "license": str(entry.get("license") or "MIT"),
+                    "trust_level": str(entry.get("trust_level") or "sandboxed"),
+                    "min_host_version": str(entry.get("min_host_version") or "0.3.0"),
+                    "tags": list(entry.get("tags") or []),
+                    "file": f"extensions/{fname}",
+                    "download_url": dl_url,
+                    "sha256": sha,
+                    "size_bytes": len(raw),
+                }
+            )
+
+    # Incluir el paquete comunitario de plantillas también como extensión descargable
+    if pack_meta:
+        extensions_items.append(
+            {
+                "id": "ext.templates.community-pack",
+                "kind": "template_pack",
+                "name": "Paquete comunitario de plantillas Typst (.zip)",
+                "summary": f"Colección verificada por SHA-256 con {len(templates_items)} plantillas listas para importar desde el Gestor de plantillas.",
+                "category": "Plantillas",
+                "version": "1.0.0",
+                "author": "Comunidad paltaforma",
+                "license": "MIT",
+                "trust_level": "verified_sha256",
+                "min_host_version": "0.3.0",
+                "tags": ["typst", "plantillas", "pack", "zip"],
+                "file": pack_meta["file"],
+                "download_url": pack_meta["download_url"],
+                "sha256": pack_meta["sha256"],
+                "size_bytes": pack_meta["size_bytes"],
+            }
+        )
+
+    extensions_catalog_payload = {
+        "schema_version": 1,
+        "kind": "extensions",
+        "published_at": published_at,
+        "total": len(extensions_items),
+        "items": extensions_items,
+    }
+    (output_dir / "extensions-catalog.json").write_text(
+        json.dumps(extensions_catalog_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    print(
+        f"OK ✓ Catálogos generados en {output_dir}: "
+        f"{len(metadata_modules)} apps (apps-catalog.json), "
+        f"{len(templates_items)} plantillas (templates-catalog.json) y "
+        f"{len(extensions_items)} extensiones (extensions-catalog.json)."
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
