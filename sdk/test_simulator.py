@@ -720,6 +720,85 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             self.assertIn("get_ui_schema", bench_json)
             self.assertIn("listar_notas", bench_json["actions"])
 
+    def test_fase8_cli_i18n_workspace_simulator_linters_and_schema(self):
+        """Fase 8 (#396-#400): docs --lang en, IPC 2MB linter, SQL row/timeout linter, init-workspace & JSON Schema."""
+        import json
+
+        # #397 & #398: Simulator IPC 2 MB payload linter, SQLite max_rows > 1000 & SQL timeout linter
+        async def run_sim():
+            with install_simulator() as sim:
+                import host
+
+                db = host.sqlite("principal")
+                await db.execute("CREATE TABLE big (id INTEGER PRIMARY KEY, txt TEXT)")
+                await db.execute("INSERT INTO big (txt) VALUES (?1)", ["ok"])
+
+                # #398: max_rows > 1000 fails in strict_limits mode
+                with self.assertRaises(host.HostError) as ctx_rows:
+                    await db.query("SELECT * FROM big", max_rows=1500)
+                self.assertEqual(ctx_rows.exception.code, "E_INVALID_PARAMS")
+
+                # #397: Payload exceeding 2 MB triggers E_QUOTA_EXCEEDED
+                sim.net_handler = lambda _m, _u, _kw: {"blob": "x" * (2 * 1024 * 1024 + 128)}
+                with self.assertRaises(host.HostError) as ctx_size:
+                    await host.net.get("https://ejemplo.org/giant")
+                self.assertEqual(ctx_size.exception.code, "E_QUOTA_EXCEEDED")
+
+                # #398: Tiny SQL timeout triggers E_TIMEOUT on heavy recursive query
+                sim.sql_timeout_ms = 1
+                with self.assertRaises(host.HostError) as ctx_to:
+                    await db.query(
+                        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 2000000) SELECT SUM(x) FROM cnt"
+                    )
+                self.assertEqual(ctx_to.exception.code, "E_TIMEOUT")
+
+        asyncio.run(run_sim())
+
+        cli = REPO_ROOT / "scripts" / "paltaforma-cli.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            # #396: `paltaforma docs --lang en` produces English technical sheet
+            mod_dir = Path(tmp) / "app-i18n"
+            subprocess.run(
+                [sys.executable, str(cli), "new", "App I18n", "--dir", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            en_doc = Path(tmp) / "SHEET.md"
+            r_en = subprocess.run(
+                [sys.executable, str(cli), "docs", str(mod_dir), "--lang", "en", "--out", str(en_doc)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_en.returncode, 0, r_en.stderr)
+            en_txt = en_doc.read_text(encoding="utf-8")
+            self.assertIn("# Technical Sheet: App I18n", en_txt)
+            self.assertIn("## Declared Permissions", en_txt)
+
+            # #399: `paltaforma init-workspace` initializes multi-module repo structure
+            ws_dir = Path(tmp) / "mi-workspace"
+            r_ws = subprocess.run(
+                [sys.executable, str(cli), "init-workspace", str(ws_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_ws.returncode, 0, r_ws.stderr)
+            self.assertTrue((ws_dir / "apps").is_dir())
+            self.assertTrue((ws_dir / "scripts" / "pack-all.py").is_file())
+            self.assertTrue((ws_dir / ".vscode" / "settings.json").is_file())
+            self.assertTrue((ws_dir / "sdk" / "module-manifest.schema.json").is_file())
+
+        # #400: Official module-manifest.schema.json is valid JSON Schema Draft-07
+        schema_path = REPO_ROOT / "sdk" / "module-manifest.schema.json"
+        self.assertTrue(schema_path.is_file())
+        schema_obj = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.assertEqual(schema_obj["$schema"], "http://json-schema.org/draft-07/schema#")
+        self.assertIn("module", schema_obj["properties"])
+        self.assertIn("permissions", schema_obj["properties"])
+        self.assertIn("@platform/letter-official:1.0", str(schema_obj))
+
 
 if __name__ == "__main__":
     unittest.main()

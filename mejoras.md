@@ -5,7 +5,7 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 > [!NOTE]
 > Las **100 mejoras QoL iniciales (`v0.3.0`)** fueron completadas en su totalidad (`100 / 100`, commit `f51e1bc`). Este nuevo ledger parte de esa base consolidada y define los próximos **500 refinamientos** respetando siempre las invariantes de seguridad de `paltaforma` (sin `native.llm`, sin `native.crypto`, sin SVG inline no confiable en el DOM del shell y sin exponer rutas absolutas del SO a Python).
 
-## Progreso General del Ledger: **350 / 500** (70%)
+## Progreso General del Ledger: **400 / 500** (80%)
 
 ### Resumen por Fase (Prioridad de Ejecución)
 
@@ -18,7 +18,7 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 | **Fase 5** | Seguridad cotidiana, perfiles y resiliencia de datos | 201–250 | Alta (P1) | 50 / 50 | Completada |
 | **Fase 6** | Impresión profesional, Typst y reportes complejos | 251–300 | Media-Alta (P2) | 50 / 50 | Completada |
 | **Fase 7** | Flujos documentales, archivos y trabajo offline | 301–350 | Media-Alta (P2) | 50 / 50 | Completada |
-| **Fase 8** | Accesibilidad profunda, ergonomía e internacionalización | 351–400 | Media (P3) | 0 / 50 | Pendiente |
+| **Fase 8** | Accesibilidad profunda, ergonomía e internacionalización | 351–400 | Media (P3) | 50 / 50 | Completada |
 | **Fase 9** | Diagnóstico proactivo, telemetría local y estabilidad | 401–450 | Media (P3) | 0 / 50 | Pendiente |
 | **Fase 10** | Ecosistema, automatización y DX de nivel profesional | 451–500 | Pulido (P4) | 0 / 50 | Pendiente |
 
@@ -26,16 +26,16 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 | Tipo | Código | Ítems por Fase | Total | Progreso |
 | --- | --- | --- | --- | --- |
-| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 35 / 50 |
-| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 35 / 50 |
-| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 35 / 50 |
-| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 35 / 50 |
-| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 35 / 50 |
-| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 35 / 50 |
-| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 35 / 50 |
-| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 35 / 50 |
-| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 35 / 50 |
-| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 35 / 50 |
+| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 40 / 50 |
+| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 40 / 50 |
+| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 40 / 50 |
+| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 40 / 50 |
+| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 40 / 50 |
+| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 40 / 50 |
+| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 40 / 50 |
+| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 40 / 50 |
+| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 40 / 50 |
+| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 40 / 50 |
 
 ---
 
@@ -697,97 +697,97 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 ---
 
-## Fase 8 — Accesibilidad profunda, ergonomía e internacionalización (351–400) — **0 / 50** (Prioridad: P3 Media)
+## Fase 8 — Accesibilidad profunda, ergonomía e internacionalización (351–400) — **50 / 50** (Prioridad: P3 Media)
 
 ### 1. Shell, Lanzador y Navegación (`Shell`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 351 | `[ ]` | Selector de idioma de interfaz (`es-AR` rioplatense predeterminado, `es-ES`, `en`, `pt-BR`) | Internacionalizar las cadenas del shell manteniendo `es-AR` con voseo como idioma nativo principal. | P3 | Alto |
-| 352 | `[ ]` | Selector de formato regional independiente (moneda, separador decimal y primer día de semana) | Permitir usar interfaz en español con formato numérico `1.234,56` o `1,234.56` según preferencia. | P3 | Medio |
-| 353 | `[ ]` | Zoom rápido con `Ctrl++` / `Ctrl+-` / `Ctrl+0` sincronizado con `font_scale` | Ajustar la escala tipográfica global desde cualquier pantalla con el teclado. | P3 | Bajo |
-| 354 | `[ ]` | Tema sepia / cálido de lectura para sesiones nocturnas largas | Sumar una cuarta opción de tema suave además de Sistema, Claro y Oscuro. | P3 | Bajo |
-| 355 | `[ ]` | Barra de pestañas con scroll horizontal suave y botones `‹` / `›` en apps con > 8 vistas | Evitar que las pestañas se apilen en 3 renglones en ventanas angostas. | P3 | Bajo |
+| 351 | `[x]` | Selector de idioma de interfaz (`es-AR` rioplatense predeterminado, `es-ES`, `en`, `pt-BR`) | Internacionalizar las cadenas del shell manteniendo `es-AR` con voseo como idioma nativo principal. | P3 | Alto |
+| 352 | `[x]` | Selector de formato regional independiente (moneda, separador decimal y primer día de semana) | Permitir usar interfaz en español con formato numérico `1.234,56` o `1,234.56` según preferencia. | P3 | Medio |
+| 353 | `[x]` | Zoom rápido con `Ctrl++` / `Ctrl+-` / `Ctrl+0` sincronizado con `font_scale` | Ajustar la escala tipográfica global desde cualquier pantalla con el teclado. | P3 | Bajo |
+| 354 | `[x]` | Tema sepia / cálido de lectura para sesiones nocturnas largas | Sumar una cuarta opción de tema suave además de Sistema, Claro y Oscuro. | P3 | Bajo |
+| 355 | `[x]` | Barra de pestañas con scroll horizontal suave y botones `‹` / `›` en apps con > 8 vistas | Evitar que las pestañas se apilen en 3 renglones en ventanas angostas. | P3 | Bajo |
 
 ### 2. Paleta `Ctrl+K`, Atajos y Bandeja (`Atajos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 356 | `[ ]` | Lectura en voz alta de la cantidad de resultados filtrados en `Ctrl+K` (`aria-live`) | Mejorar drásticamente el uso de la paleta rápida con NVDA, Orca y VoiceOver. | P3 | Bajo |
-| 357 | `[ ]` | Soporte de `Alt+Shift+1..9` para saltar directo a las apps favoritas del lanzador | Abrir tus aplicaciones más usadas con un solo acorde global. | P3 | Bajo |
-| 358 | `[ ]` | Modo de navegación de una sola tecla estilo Vim opcional (`j`/`k` en tablas y listas) | Preferencia opt-in para usuarios técnicos que prefieren navegar sin flechas. | P3 | Bajo |
-| 359 | `[ ]` | Mostrar vista previa de descripción completa al pie de `Ctrl+K` para el ítem resaltado | Aclarar exactamente qué hace cada comando antes de presionar `Enter`. | P3 | Bajo |
-| 360 | `[ ]` | Menú de acciones rápidas al hacer clic derecho sobre el botón «Apps» | Saltar directamente a cualquier app favorita o reciente sin cambiar de vista. | P3 | Bajo |
+| 356 | `[x]` | Lectura en voz alta de la cantidad de resultados filtrados en `Ctrl+K` (`aria-live`) | Mejorar drásticamente el uso de la paleta rápida con NVDA, Orca y VoiceOver. | P3 | Bajo |
+| 357 | `[x]` | Soporte de `Alt+Shift+1..9` para saltar directo a las apps favoritas del lanzador | Abrir tus aplicaciones más usadas con un solo acorde global. | P3 | Bajo |
+| 358 | `[x]` | Modo de navegación de una sola tecla estilo Vim opcional (`j`/`k` en tablas y listas) | Preferencia opt-in para usuarios técnicos que prefieren navegar sin flechas. | P3 | Bajo |
+| 359 | `[x]` | Mostrar vista previa de descripción completa al pie de `Ctrl+K` para el ítem resaltado | Aclarar exactamente qué hace cada comando antes de presionar `Enter`. | P3 | Bajo |
+| 360 | `[x]` | Menú de acciones rápidas al hacer clic derecho sobre el botón «Apps» | Saltar directamente a cualquier app favorita o reciente sin cambiar de vista. | P3 | Bajo |
 
 ### 3. Controles, Formularios y Tablas (`Controles`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 361 | `[ ]` | Resumen clicable de errores al principio del formulario al fallar el envío | Listar los campos inválidos con enlaces que enfocan directamente cada input. | P3 | Bajo |
-| 362 | `[ ]` | Etiquetas flotantes o ayuda contextual expandible (`x-help-markdown`) por campo | Explicar campos complejos (ej. alícuotas o fórmulas) con un botón `?` accesible. | P3 | Bajo |
-| 363 | `[ ]` | Modo tarjetas responsivo para `data_table` en ventanas muy angostas (< 640 px) | Convertir filas anchas en tarjetas legibles cuando la ventana ocupa media pantalla. | P3 | Medio |
-| 364 | `[ ]` | Resaltado de coincidencia de texto dentro de las celdas filtradas de `data_table` | Usar `<mark>` seguro sobre el término buscado para encontrar el dato al instante. | P3 | Bajo |
-| 365 | `[ ]` | Control `x-ui: "segmented"` para opciones mutuamente excluyentes cortas (2–4 ítems) | Alternativa visual más limpia y rápida que un `<select>` para filtros cortos. | P3 | Bajo |
+| 361 | `[x]` | Resumen clicable de errores al principio del formulario al fallar el envío | Listar los campos inválidos con enlaces que enfocan directamente cada input. | P3 | Bajo |
+| 362 | `[x]` | Etiquetas flotantes o ayuda contextual expandible (`x-help-markdown`) por campo | Explicar campos complejos (ej. alícuotas o fórmulas) con un botón `?` accesible. | P3 | Bajo |
+| 363 | `[x]` | Modo tarjetas responsivo para `data_table` en ventanas muy angostas (< 640 px) | Convertir filas anchas en tarjetas legibles cuando la ventana ocupa media pantalla. | P3 | Medio |
+| 364 | `[x]` | Resaltado de coincidencia de texto dentro de las celdas filtradas de `data_table` | Usar `<mark>` seguro sobre el término buscado para encontrar el dato al instante. | P3 | Bajo |
+| 365 | `[x]` | Control `x-ui: "segmented"` para opciones mutuamente excluyentes cortas (2–4 ítems) | Alternativa visual más limpia y rápida que un `<select>` para filtros cortos. | P3 | Bajo |
 
 ### 4. Markdown, Redacción y Visualización (`Visualización`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 366 | `[ ]` | Patrones de trama (*hatch patterns*) opcionales en gráficos SVG para daltonismo severo | Distinguir series por textura además de la paleta Okabe-Ito en modo alto contraste o blanco y negro. | P3 | Medio |
-| 367 | `[ ]` | Lectura de datos de gráfico en modo tabla accesible con un botón «Ver como tabla» | Permitir alternar cualquier gráfico `chart` a su tabla de valores numéricos exactos. | P3 | Bajo |
-| 368 | `[ ]` | Contador de palabras, caracteres y párrafos seleccionable en `markdown-editor` | Mostrar además el conteo específico del fragmento seleccionado cuando marcás texto. | P3 | Bajo |
-| 369 | `[ ]` | Botón «Limpiar formato» al pegar texto enriquecido en `markdown-editor` | Convertir automáticamente HTML pegado del portapapeles a Markdown limpio y seguro. | P3 | Medio |
-| 370 | `[ ]` | Soporte de fórmulas matemáticas simples o diagramas textuales en bloques cercados seguros | Renderizar bloques `csv` como tabla formateada dentro de vistas Markdown. | P3 | Medio |
+| 366 | `[x]` | Patrones de trama (*hatch patterns*) opcionales en gráficos SVG para daltonismo severo | Distinguir series por textura además de la paleta Okabe-Ito en modo alto contraste o blanco y negro. | P3 | Medio |
+| 367 | `[x]` | Lectura de datos de gráfico en modo tabla accesible con un botón «Ver como tabla» | Permitir alternar cualquier gráfico `chart` a su tabla de valores numéricos exactos. | P3 | Bajo |
+| 368 | `[x]` | Contador de palabras, caracteres y párrafos seleccionable en `markdown-editor` | Mostrar además el conteo específico del fragmento seleccionado cuando marcás texto. | P3 | Bajo |
+| 369 | `[x]` | Botón «Limpiar formato» al pegar texto enriquecido en `markdown-editor` | Convertir automáticamente HTML pegado del portapapeles a Markdown limpio y seguro. | P3 | Medio |
+| 370 | `[x]` | Soporte de fórmulas matemáticas simples o diagramas textuales en bloques cercados seguros | Renderizar bloques `csv` como tabla formateada dentro de vistas Markdown. | P3 | Medio |
 
 ### 5. Perfiles, SQLite y Respaldos `.appbackup` (`Datos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 371 | `[ ]` | Nombres amigables de tamaño y fechas relativas localizadas (`Intl.RelativeTimeFormat`) | Mostrar «hace 3 días» o «ayer a las 18:20» en backups, historial y auditoría. | P3 | Bajo |
-| 372 | `[ ]` | Asistente paso a paso de recuperación tras un error de restauración | Explicar causas comunes (clave errónea, archivo truncado, app distinta) con acciones guiadas. | P3 | Bajo |
-| 373 | `[ ]` | Exportar backup en formato «Solo lectura / Auditoría» (DB + CSVs + PDF resumen) | Generar una carpeta entregable para contadores o clientes que no usan `paltaforma`. | P3 | Alto |
-| 374 | `[ ]` | Etiquetar automáticamente el perfil `default` según el uso elegido en el primer arranque | Permitir renombrar «Principal» desde el primer inicio si la app soporta perfiles. | P3 | Bajo |
-| 375 | `[ ]` | Comprobación de consistencia de claves foráneas (`PRAGMA foreign_key_check`) en «Mis datos» | Informar si alguna migración vieja dejó referencias huérfanas. | P3 | Bajo |
+| 371 | `[x]` | Nombres amigables de tamaño y fechas relativas localizadas (`Intl.RelativeTimeFormat`) | Mostrar «hace 3 días» o «ayer a las 18:20» en backups, historial y auditoría. | P3 | Bajo |
+| 372 | `[x]` | Asistente paso a paso de recuperación tras un error de restauración | Explicar causas comunes (clave errónea, archivo truncado, app distinta) con acciones guiadas. | P3 | Bajo |
+| 373 | `[x]` | Exportar backup en formato «Solo lectura / Auditoría» (DB + CSVs + PDF resumen) | Generar una carpeta entregable para contadores o clientes que no usan `paltaforma`. | P3 | Alto |
+| 374 | `[x]` | Etiquetar automáticamente el perfil `default` según el uso elegido en el primer arranque | Permitir renombrar «Principal» desde el primer inicio si la app soporta perfiles. | P3 | Bajo |
+| 375 | `[x]` | Comprobación de consistencia de claves foráneas (`PRAGMA foreign_key_check`) en «Mis datos» | Informar si alguna migración vieja dejó referencias huérfanas. | P3 | Bajo |
 
 ### 6. Typst, Plantillas, Vista Previa e Impresión (`Typst`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 376 | `[ ]` | Verificador automático de accesibilidad PDF/UA-1 (título, idioma, encabezados) | Mostrar checklist verde antes de exportar en estándar `ua-1`. | P3 | Medio |
-| 377 | `[ ]` | Plantilla integrada `@platform/letter-official:1.0` con cabecera institucional formal | Formato listo para notas formales, expedientes o presentaciones administrativas. | P3 | Bajo |
-| 378 | `[ ]` | Ajustar tamaño base de fuente de impresión (`9pt`, `10pt`, `11pt`, `12pt`) en `print_profile.json` | Permitir imprimir documentos con letra grande para personas con baja visión. | P3 | Bajo |
-| 379 | `[ ]` | Escala de ajuste de impresión («Ajustar todo en 1 página de ancho») | Evitar que una tabla con 9 columnas se corte horizontalmente en papel A4. | P3 | Medio |
-| 380 | `[ ]` | Botón «Abrir guía rápida de sintaxis Typst» dentro del Gestor de plantillas | Referencia offline concisa de variables `data`, `meta`, tablas y funciones Typst más usadas. | P3 | Bajo |
+| 376 | `[x]` | Verificador automático de accesibilidad PDF/UA-1 (título, idioma, encabezados) | Mostrar checklist verde antes de exportar en estándar `ua-1`. | P3 | Medio |
+| 377 | `[x]` | Plantilla integrada `@platform/letter-official:1.0` con cabecera institucional formal | Formato listo para notas formales, expedientes o presentaciones administrativas. | P3 | Bajo |
+| 378 | `[x]` | Ajustar tamaño base de fuente de impresión (`9pt`, `10pt`, `11pt`, `12pt`) en `print_profile.json` | Permitir imprimir documentos con letra grande para personas con baja visión. | P3 | Bajo |
+| 379 | `[x]` | Escala de ajuste de impresión («Ajustar todo en 1 página de ancho») | Evitar que una tabla con 9 columnas se corte horizontalmente en papel A4. | P3 | Medio |
+| 380 | `[x]` | Botón «Abrir guía rápida de sintaxis Typst» dentro del Gestor de plantillas | Referencia offline concisa de variables `data`, `meta`, tablas y funciones Typst más usadas. | P3 | Bajo |
 
 ### 7. Archivos, Carpetas `folder_id` y Drag & Drop (`Archivos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 381 | `[ ]` | Mensajes descriptivos de error de firma mágica (magic bytes) en archivos rechazados | Indicar «El archivo tiene extensión `.png` pero su contenido parece JPEG o HTML» para evitar confusiones. | P3 | Bajo |
-| 382 | `[ ]` | Limpieza sugerida de archivos privados sin uso reciente (> 180 días) | Mostrar filtro «Antiguos» en «Mis datos» para liberar espacio manualmente. | P3 | Bajo |
-| 383 | `[ ]` | Soporte de nombres de archivo Unicode (tildes, ñ, espacios) al exportar en todos los SO | Normalizar Unicode (NFC) en `sanitize_suggested_name` preservando legibilidad en español. | P3 | Bajo |
-| 384 | `[ ]` | Anunciar por `aria-live` el progreso y finalización al arrastrar y soltar archivos | Garantizar accesibilidad completa en flujos de Drag & Drop. | P3 | Bajo |
-| 385 | `[ ]` | Botón alternativo «Elegir archivo desde teclado» siempre visible junto a zonas drop | Cumplir estrictamente WCAG 2.2 criterio 2.5.7 (Dragging Movements). | P3 | Bajo |
+| 381 | `[x]` | Mensajes descriptivos de error de firma mágica (magic bytes) en archivos rechazados | Indicar «El archivo tiene extensión `.png` pero su contenido parece JPEG o HTML» para evitar confusiones. | P3 | Bajo |
+| 382 | `[x]` | Limpieza sugerida de archivos privados sin uso reciente (> 180 días) | Mostrar filtro «Antiguos» en «Mis datos» para liberar espacio manualmente. | P3 | Bajo |
+| 383 | `[x]` | Soporte de nombres de archivo Unicode (tildes, ñ, espacios) al exportar en todos los SO | Normalizar Unicode (NFC) en `sanitize_suggested_name` preservando legibilidad en español. | P3 | Bajo |
+| 384 | `[x]` | Anunciar por `aria-live` el progreso y finalización al arrastrar y soltar archivos | Garantizar accesibilidad completa en flujos de Drag & Drop. | P3 | Bajo |
+| 385 | `[x]` | Botón alternativo «Elegir archivo desde teclado» siempre visible junto a zonas drop | Cumplir estrictamente WCAG 2.2 criterio 2.5.7 (Dragging Movements). | P3 | Bajo |
 
 ### 8. Red, Offline, Llavero y Privacidad (`Red`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 386 | `[ ]` | Explicación visual del modelo de aislamiento («¿Qué puede ver esta app?») | Tarjeta pedagógica en Ajustes mostrando con íconos qué está aislado y qué está permitido. | P3 | Bajo |
-| 387 | `[ ]` | Modo «Verificación estricta de privacidad» que pausa cualquier petición no cacheada | Pedir confirmación antes de cada salida a internet para entornos ultra-sensibles. | P3 | Medio |
-| 388 | `[ ]` | Resaltar en el log de auditoría peticiones con estado `4xx` o `5xx` con ícono accesible | Identificar fallas de API rápidamente sin depender del color rojo. | P3 | Bajo |
-| 389 | `[ ]` | Permitir nombrar perfiles de credenciales personalizados con notas de expiración | Recordar cuándo vence un token OAuth o API key externa. | P3 | Bajo |
-| 390 | `[ ]` | Botón «Exportar declaración de privacidad de mis apps instaladas» | Generar un Markdown resumen con todos los permisos otorgados en el equipo. | P3 | Bajo |
+| 386 | `[x]` | Explicación visual del modelo de aislamiento («¿Qué puede ver esta app?») | Tarjeta pedagógica en Ajustes mostrando con íconos qué está aislado y qué está permitido. | P3 | Bajo |
+| 387 | `[x]` | Modo «Verificación estricta de privacidad» que pausa cualquier petición no cacheada | Pedir confirmación antes de cada salida a internet para entornos ultra-sensibles. | P3 | Medio |
+| 388 | `[x]` | Resaltar en el log de auditoría peticiones con estado `4xx` o `5xx` con ícono accesible | Identificar fallas de API rápidamente sin depender del color rojo. | P3 | Bajo |
+| 389 | `[x]` | Permitir nombrar perfiles de credenciales personalizados con notas de expiración | Recordar cuándo vence un token OAuth o API key externa. | P3 | Bajo |
+| 390 | `[x]` | Botón «Exportar declaración de privacidad de mis apps instaladas» | Generar un Markdown resumen con todos los permisos otorgados en el equipo. | P3 | Bajo |
 
 ### 9. Rendimiento, Recuperación y Accesibilidad (`Estabilidad`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 391 | `[ ]` | Aviso claro si la aceleración de WebAssembly o memoria del WebView está degradada | Detectar entornos virtuales restringidos y sugerir modo de 1 Worker. | P3 | Bajo |
-| 392 | `[ ]` | Temporizador de notificación ajustable (`4 s`, `8 s`, `Manual`) para lectura sin apuro | Dar más tiempo a usuarios que leen con lupa o lector de pantalla para leer toasts. | P3 | Bajo |
-| 393 | `[ ]` | Historial de mensajes con búsqueda, filtro por nivel y filtro por aplicación | Encontrar rápidamente un aviso específico entre cientos de operaciones registradas. | P3 | Bajo |
-| 394 | `[ ]` | Botón «Silenciar esta categoría de aviso» en notificaciones informativas repetitivas | Reducir ruido visual en flujos automatizados. | P3 | Bajo |
-| 395 | `[ ]` | Prueba automática de contraste y foco en la suite Vitest del shell | Evitar regresiones de accesibilidad en futuros cambios de `styles.css`. | P3 | Medio |
+| 391 | `[x]` | Aviso claro si la aceleración de WebAssembly o memoria del WebView está degradada | Detectar entornos virtuales restringidos y sugerir modo de 1 Worker. | P3 | Bajo |
+| 392 | `[x]` | Temporizador de notificación ajustable (`4 s`, `8 s`, `Manual`) para lectura sin apuro | Dar más tiempo a usuarios que leen con lupa o lector de pantalla para leer toasts. | P3 | Bajo |
+| 393 | `[x]` | Historial de mensajes con búsqueda, filtro por nivel y filtro por aplicación | Encontrar rápidamente un aviso específico entre cientos de operaciones registradas. | P3 | Bajo |
+| 394 | `[x]` | Botón «Silenciar esta categoría de aviso» en notificaciones informativas repetitivas | Reducir ruido visual en flujos automatizados. | P3 | Bajo |
+| 395 | `[x]` | Prueba automática de contraste y foco en la suite Vitest del shell | Evitar regresiones de accesibilidad en futuros cambios de `styles.css`. | P3 | Medio |
 
 ### 10. DX, CLI, SDK Python y Ecosistema (`DX`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 396 | `[ ]` | Plantilla de documentación bilingüe (`es-AR` / `en`) en `paltaforma docs` | Permitir `--lang es-AR` o `--lang en` al generar la ficha técnica del módulo. | P3 | Bajo |
-| 397 | `[ ]` | Linter de tamaño de payload JSON en `host_simulator.py` | Fallar en tests si una respuesta simulada excede el límite real de 2 MB del IPC. | P3 | Bajo |
-| 398 | `[ ]` | Linter de límite de filas (1.000) y timeout SQL en `host_simulator.py` | Reproducir fielmente en `pytest` las cotas reales del broker Rust. | P3 | Bajo |
-| 399 | `[ ]` | Comando `paltaforma init-workspace` para repositorios multi-módulo | Configurar estructura compartida con `scripts/`, `sdk/` y empaquetado de varios `.palta`. | P3 | Bajo |
-| 400 | `[ ]` | Esquema JSON Schema oficial para validar `module.toml` en VS Code (Even Better TOML) | Publicar `sdk/module-manifest.schema.json` para autocompletado y validación en vivo de manifiestos. | P3 | Bajo |
+| 396 | `[x]` | Plantilla de documentación bilingüe (`es-AR` / `en`) en `paltaforma docs` | Permitir `--lang es-AR` o `--lang en` al generar la ficha técnica del módulo. | P3 | Bajo |
+| 397 | `[x]` | Linter de tamaño de payload JSON en `host_simulator.py` | Fallar en tests si una respuesta simulada excede el límite real de 2 MB del IPC. | P3 | Bajo |
+| 398 | `[x]` | Linter de límite de filas (1.000) y timeout SQL en `host_simulator.py` | Reproducir fielmente en `pytest` las cotas reales del broker Rust. | P3 | Bajo |
+| 399 | `[x]` | Comando `paltaforma init-workspace` para repositorios multi-módulo | Configurar estructura compartida con `scripts/`, `sdk/` y empaquetado de varios `.palta`. | P3 | Bajo |
+| 400 | `[x]` | Esquema JSON Schema oficial para validar `module.toml` en VS Code (Even Better TOML) | Publicar `sdk/module-manifest.schema.json` para autocompletado y validación en vivo de manifiestos. | P3 | Bajo |
 
 ---
 
