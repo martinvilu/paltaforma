@@ -4,7 +4,9 @@ pub mod host;
 pub mod net;
 pub mod sidecar;
 pub mod sqlite;
+pub mod typst_barcodes;
 pub mod typst_pdf;
+pub(crate) mod typst_templates;
 
 use crate::error::{HostError, HostResult};
 use rand::RngCore;
