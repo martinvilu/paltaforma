@@ -707,6 +707,16 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     }
   }
 
+  async function runPrefetch(
+    moduleId: string,
+    profileId: string = "default"
+  ): Promise<any> {
+    const entry = managedByKey.get(instanceKey(moduleId, profileId));
+    if (!entry) throw new Error("Aplicación no abierta.");
+    entry.lastUsedAt = Date.now();
+    return callWorkerRpc(entry, "on_prefetch");
+  }
+
   async function cancelActiveRequests(
     moduleId: string,
     profileId: string = "default"
@@ -817,6 +827,7 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     closeAllProfilesOf,
     getUiSchema,
     runAction,
+    runPrefetch,
     setInstanceTainted,
     readModuleAssetText,
     getInstanceMeta,

@@ -41,6 +41,15 @@
           </button>
           <button id="btn-templates" type="button" class="btn btn-sm" hidden>Plantillas</button>
           <button id="btn-print-settings" type="button" class="btn btn-sm" hidden>Impresión</button>
+          <button id="btn-prefetch-offline" type="button" class="btn btn-sm btn-ghost" title="Precargar datos de red para trabajar sin conexión" hidden>
+            ↓ Offline
+          </button>
+          <button id="btn-split-view" type="button" class="btn btn-sm btn-ghost" aria-pressed="false" title="Ver dos pestañas en paralelo" hidden>
+            ◫ Dividir
+          </button>
+          <button id="btn-focus-mode" type="button" class="btn btn-sm btn-ghost" aria-pressed="false" title="Modo foco / lectura (F11)" hidden>
+            ⤢ Foco
+          </button>
           <button id="btn-app-settings" type="button" class="btn btn-sm" hidden>Ajustes</button>
           <button id="btn-host-prefs" type="button" class="btn btn-sm btn-ghost" title="Preferencias del host">
             Preferencias
@@ -134,13 +143,35 @@
             <h2 class="section-subtitle">Abiertas recientemente</h2>
             <div id="recent-list" class="recent-list"></div>
           </div>
+          <div id="collections-bar" class="collections-bar inline-actions" role="group" aria-label="Colecciones personalizadas de aplicaciones">
+            <div id="collection-chips" class="inline-actions"></div>
+            <button id="btn-new-collection" type="button" class="btn btn-sm btn-ghost">
+              + Nueva colección
+            </button>
+          </div>
           <div id="category-chips" class="category-chips" role="group" aria-label="Filtrar por categoría" hidden></div>
           <div id="launcher-grid" class="card-grid"></div>
         </section>
 
         <section id="app-view" hidden aria-label="Aplicación activa">
-          <nav id="app-tabs" class="tabs" aria-label="Vistas de la aplicación"></nav>
-          <div id="app-content" class="app-content"></div>
+          <div class="app-tabs-row">
+            <div class="inline-actions nav-history-btns">
+              <button id="btn-nav-back" type="button" class="btn btn-sm btn-ghost" title="Vista anterior (Alt+←)" disabled>←</button>
+              <button id="btn-nav-forward" type="button" class="btn btn-sm btn-ghost" title="Vista siguiente (Alt+→)" disabled>→</button>
+              <button id="btn-exit-focus" type="button" class="btn btn-sm" hidden title="Salir del modo foco (F11)">Salir foco (F11)</button>
+            </div>
+            <nav id="app-tabs" class="tabs" aria-label="Vistas de la aplicación"></nav>
+            <div id="split-view-controls" class="inline-actions" hidden>
+              <label class="inline-option">
+                <span class="muted">Panel derecho:</span>
+                <select id="split-secondary-select" aria-label="Segunda pestaña en vista dividida"></select>
+              </label>
+            </div>
+          </div>
+          <div id="app-content-split" class="app-content-split">
+            <div id="app-content" class="app-content"></div>
+            <div id="app-content-secondary" class="app-content app-content-secondary" hidden></div>
+          </div>
         </section>
       </main>
 
@@ -332,6 +363,20 @@
             <span>Pie de página</span>
             <input id="brand-footer" type="text" placeholder="Ej.: Documento interno" />
           </label>
+          <div class="inline-actions">
+            <label class="form-field" style="flex: 1">
+              <span>Tipografía del PDF</span>
+              <select id="brand-font-family">
+                <option value="sans">Sans-serif (moderna)</option>
+                <option value="serif">Serif (clásica / legal)</option>
+                <option value="mono">Monospace (técnica / tickets)</option>
+              </select>
+            </label>
+            <label class="form-field">
+              <span>Color de acento</span>
+              <input id="brand-accent-color" type="color" value="#2d6a4f" />
+            </label>
+          </div>
           <div class="form-field">
             <label for="brand-logo">Logo del membrete (assets del perfil)</label>
             <div class="inline-actions">
@@ -472,6 +517,15 @@
               <div id="sqlite-quota-fill" class="hbar-fill"></div>
             </div>
           </div>
+          <div id="private-quota-wrap" class="quota-bar-wrap" hidden>
+            <div class="hbar-head">
+              <span id="private-quota-label" class="muted">Cuota archivos privados</span>
+              <strong id="private-quota-pct">0%</strong>
+            </div>
+            <div class="hbar-track">
+              <div id="private-quota-fill" class="hbar-fill"></div>
+            </div>
+          </div>
           <div class="inline-actions">
             <button id="btn-clear-net-cache" type="button" class="btn btn-sm">
               Limpiar caché de red y temporales
@@ -508,9 +562,16 @@
                 <button id="btn-toggle-pass" type="button" class="btn btn-sm btn-ghost" aria-pressed="false">
                   Mostrar
                 </button>
+                <button id="btn-suggest-passphrase" type="button" class="btn btn-sm" title="Generar frase de contraseña fuerte en español (CSPRNG)">
+                  Sugerir clave fuerte
+                </button>
               </div>
             </label>
             <div id="backup-strength-row" class="strength-meter muted">Sin cifrar</div>
+            <label class="inline-option">
+              <input id="backup-write-sha256" type="checkbox" />
+              <span>Exportar hoja de verificación <code>.sha256</code> junto al respaldo</span>
+            </label>
             <label class="form-field" id="backup-confirm-wrap" hidden>
               <span>Confirmá la contraseña de cifrado</span>
               <input
@@ -562,6 +623,9 @@
           <div class="inline-actions" style="justify-content: space-between">
             <h2 style="margin: 0">Archivos privados del perfil (files/)</h2>
             <div class="inline-actions">
+              <button id="btn-export-private-zip" type="button" class="btn btn-sm" title="Comprimir y descargar todos los archivos privados en un .zip">
+                Exportar todos (.zip)
+              </button>
               <button id="btn-delete-selected-priv" type="button" class="btn btn-sm btn-danger" hidden>
                 Borrar seleccionados (0)
               </button>
@@ -637,7 +701,10 @@
       </p>
       <div class="templates-grid">
         <div class="stack">
-          <h2>Plantillas del perfil</h2>
+          <div class="inline-actions" style="justify-content: space-between">
+            <h2 style="margin: 0">Plantillas del perfil</h2>
+            <button id="btn-tpl-import" type="button" class="btn btn-sm">Importar (.typ)</button>
+          </div>
           <ul id="templates-list" class="profiles-list"></ul>
           <div class="inline-actions">
             <h2>Paquetes @preview</h2>
@@ -682,7 +749,13 @@
           <div id="tpl-live-preview" class="tpl-live-preview"></div>
           <div class="inline-actions">
             <button id="btn-tpl-save" type="button" class="btn btn-primary">Guardar plantilla</button>
+            <button id="btn-tpl-export" type="button" class="btn btn-sm">Exportar (.typ)</button>
             <button id="btn-tpl-preview" type="button" class="btn">Abrir en visor completo</button>
+          </div>
+          <div id="tpl-history-bar" class="inline-actions" hidden>
+            <span class="muted">Historial (últimas 5):</span>
+            <select id="tpl-history-select" aria-label="Versiones guardadas de la plantilla"></select>
+            <button id="btn-tpl-restore-ver" type="button" class="btn btn-sm">Restaurar versión</button>
           </div>
         </div>
       </div>
@@ -813,6 +886,22 @@
             <input id="pref-open-last-app" type="checkbox" />
             <span>Abrir automáticamente la última app usada al iniciar</span>
           </label>
+
+          <h2>Atajos personalizables del host</h2>
+          <div class="stack" style="gap: 0.4rem">
+            <label class="inline-actions" style="justify-content: space-between">
+              <span class="muted">Paleta rápida</span>
+              <input id="pref-key-palette" type="text" placeholder="Ctrl+K" style="width: 130px" />
+            </label>
+            <label class="inline-actions" style="justify-content: space-between">
+              <span class="muted">Modo sin conexión</span>
+              <input id="pref-key-offline" type="text" placeholder="Ctrl+Shift+O" style="width: 130px" />
+            </label>
+            <label class="inline-actions" style="justify-content: space-between">
+              <span class="muted">Recarga Dev</span>
+              <input id="pref-key-dev-reload" type="text" placeholder="Ctrl+R" style="width: 130px" />
+            </label>
+          </div>
 
           <h2>Rendimiento y respaldo</h2>
           <label class="form-field">
@@ -983,10 +1072,11 @@
       </form>
     </dialog>
 
-    <!-- Private File Quick Read-Only Preview modal (Fase 2 #81) -->
+    <!-- Private File Quick Read-Only Preview modal (Fase 2 #81 & Fase 4 #183 image viewer) -->
     <dialog id="private-file-preview-dialog" class="dialog-wide" aria-labelledby="priv-preview-title">
       <h1 id="priv-preview-title">Vista previa de archivo privado</h1>
       <p id="priv-preview-meta" class="muted"></p>
+      <img id="priv-preview-img" class="priv-preview-img" alt="Vista previa de imagen privada" hidden />
       <pre id="priv-preview-content" class="dev-console-output"></pre>
       <form method="dialog" class="dialog-actions">
         <button value="close" class="btn btn-primary" autofocus>Cerrar</button>

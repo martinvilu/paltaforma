@@ -151,6 +151,9 @@ class _Files:
     async def preview_csv(self, file_handle: str):
         return await _call("native.files", "preview_csv", {"file_handle": file_handle})
 
+    async def preview_xlsx(self, file_handle: str):
+        return await _call("native.files", "preview_xlsx", {"file_handle": file_handle})
+
     async def read_bytes(self, file_handle: str, offset: int = 0, length=None):
         p = {"file_handle": file_handle, "offset": offset}
         if length is not None: p["length"] = length
@@ -555,6 +558,18 @@ self.addEventListener("message", async (event: MessageEvent) => {
         const raw = await pyodide.runPythonAsync(`
 import json, app_main
 json.dumps(await app_main.get_ui_schema()) if hasattr(app_main, "get_ui_schema") else json.dumps({"views": []})
+`);
+        result = JSON.parse(raw);
+      } else if (kind === "on_prefetch") {
+        // Fase 4 #187: Optional hook allowing modules to warm GET caches before going offline
+        const raw = await pyodide.runPythonAsync(`
+import json, app_main
+if hasattr(app_main, "on_prefetch"):
+    res = await app_main.on_prefetch()
+    out = json.dumps(res if res is not None else {"ok": True})
+else:
+    out = json.dumps({"unsupported": True})
+out
 `);
         result = JSON.parse(raw);
       } else if (kind === "run_action") {

@@ -19,7 +19,7 @@ import { createMessageHistory, renderHistoryList } from "./history";
 import { createSafeSvgPreviewHost, type PreviewPage, type PreviewZoom } from "./print-preview";
 import { bindCommandPalette, createPaletteUsageTracker, type PaletteCommand } from "./command-palette";
 import { mountSandboxedIframe } from "./sandbox-iframe";
-import { evaluatePasswordStrength } from "./password-strength";
+import { evaluatePasswordStrength, generateSpanishPassphrase } from "./password-strength";
 import type { CsvPreviewData } from "./controls/inputs";
 
 interface ProfileRecord {
@@ -30,6 +30,8 @@ interface ProfileRecord {
   emoji?: string | null;
   notes?: string | null;
   last_backup_at?: string | null;
+  archived?: boolean;
+  always_offline?: boolean;
 }
 
 interface AuthProfileConfig {
@@ -66,6 +68,9 @@ interface GlobalSettings {
   open_last_app_on_start?: boolean;
   high_contrast?: boolean;
   pinned_initial_views?: Record<string, string>;
+  app_collections?: Record<string, string[]>;
+  app_notes?: Record<string, string>;
+  custom_shortcuts?: Record<string, string>;
 }
 
 interface ProfileStorageStats {
@@ -78,6 +83,7 @@ interface ProfileStorageStats {
   db_tables: number;
   db_rows: number;
   sqlite_quota_mb: number;
+  private_storage_quota_mb?: number;
   schema_versions?: Record<string, number>;
 }
 
@@ -111,6 +117,11 @@ interface BackupInspection {
   created_at?: string | null;
   schema_versions: Record<string, number>;
   db_files: string[];
+  db_row_counts?: Record<string, number>;
+  live_db_row_counts?: Record<string, number>;
+  has_templates?: boolean;
+  has_files?: boolean;
+  has_settings?: boolean;
   file_count: number;
   total_bytes: number;
   matches_module: boolean;
@@ -281,6 +292,8 @@ interface PrintProfile {
   pdf_standard?: string;
   last_preset?: string | null;
   presets?: PrintPreset[];
+  font_family?: "sans" | "serif" | "mono";
+  accent_color?: string | null;
 }
 
 interface VerifiedTypstPackageStatus {
@@ -298,6 +311,8 @@ interface NetAuditEntry {
   status: number | null;
   from_cache: boolean;
   cache_age_secs?: number | null;
+  cache_max_age_secs?: number | null;
+  cache_stale?: boolean | null;
   bytes: number;
   error_code: string | null;
 }
@@ -644,6 +659,8 @@ async function copyDiagnosticReport() {
   }
 }
 
+// Fase 4 #191: Bounded LRU in-memory cache (max 64 decoded PNG icons)
+const MAX_CACHED_ICONS = 64;
 async function ensureModuleIconsLoaded(mods: InstalledModule[]) {
   const activeIds = new Set(mods.map((m) => m.module_id));
   for (const [id, url] of moduleIconUrls) {
@@ -654,10 +671,24 @@ async function ensureModuleIconsLoaded(mods: InstalledModule[]) {
   }
   await Promise.all(
     mods.map(async (m) => {
-      if (!m.icon || moduleIconUrls.has(m.module_id)) return;
+      if (!m.icon) return;
+      const existing = moduleIconUrls.get(m.module_id);
+      if (existing) {
+        // Refresh LRU order
+        moduleIconUrls.delete(m.module_id);
+        moduleIconUrls.set(m.module_id, existing);
+        return;
+      }
       try {
         const buf = await invoke<ArrayBuffer>("read_module_icon", { moduleId: m.module_id });
         const blobUrl = URL.createObjectURL(new Blob([buf], { type: "image/png" }));
+        while (moduleIconUrls.size >= MAX_CACHED_ICONS) {
+          const oldestKey = moduleIconUrls.keys().next().value;
+          if (!oldestKey) break;
+          const oldUrl = moduleIconUrls.get(oldestKey);
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+          moduleIconUrls.delete(oldestKey);
+        }
         moduleIconUrls.set(m.module_id, blobUrl);
       } catch {
         // Fallback to default icon
@@ -670,6 +701,14 @@ let currentViewId: string | null = null;
 let currentViewCleanup: (() => Promise<void>) | null = null;
 let activeSchema: { views: any[] } = { views: [] };
 let activePrintJob: ActivePrintJob | null = null;
+let lastReadHistoryCount = 0;
+let selectedCollection = "ALL";
+let isFocusMode = false;
+let isSplitView = false;
+let splitSecondaryViewId: string | null = null;
+let viewNavHistory: string[] = [];
+let viewNavCursor = -1;
+let activePrivatePreviewBlobUrl: string | null = null;
 
 function activeSourceLabel(moduleId?: string | null): string {
   const target = moduleId ?? activeModuleId;
@@ -685,9 +724,13 @@ function updateHistoryUi() {
       ? `Mensajes (${msgCount}) · Py (${pyCount})`
       : `Mensajes y consola (${msgCount})`;
   if (dlgHistory.open) {
+    lastReadHistoryCount = msgCount;
     renderHistoryList(document, elHistoryContainer, messageHistory.list());
     renderDevConsoleOutput();
   }
+  // Fase 4 #160: Sync unread notification count to System Tray tooltip
+  const unread = Math.max(0, msgCount - lastReadHistoryCount);
+  void invoke("set_tray_unread_count", { count: unread }).catch(() => {});
 }
 
 function showProgress(fraction: number, message: string) {
@@ -1071,9 +1114,72 @@ function openLauncherContextMenu(mod: InstalledModule, x: number, y: number) {
 
 let draggedFavModuleId: string | null = null;
 
+// Fase 4 #151: Custom launcher collections bar
+function renderCollectionChips() {
+  const host = document.getElementById("collection-chips") as HTMLElement | null;
+  if (!host) return;
+  host.replaceChildren();
+  const cols = hostSettings.app_collections ?? {};
+  const names = Object.keys(cols).sort((a, b) => a.localeCompare(b, "es-AR"));
+  if (selectedCollection !== "ALL" && !cols[selectedCollection]) {
+    selectedCollection = "ALL";
+  }
+
+  const allBtn = document.createElement("button");
+  allBtn.type = "button";
+  allBtn.className = "chip-btn";
+  allBtn.textContent = "Todas las colecciones";
+  allBtn.setAttribute("aria-pressed", selectedCollection === "ALL" ? "true" : "false");
+  allBtn.addEventListener("click", () => {
+    selectedCollection = "ALL";
+    renderLauncher();
+  });
+  host.appendChild(allBtn);
+
+  for (const name of names) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip-btn";
+    btn.textContent = `📁 ${name} (${cols[name].length})`;
+    btn.title = "Clic derecho para eliminar esta colección";
+    btn.setAttribute("aria-pressed", selectedCollection === name ? "true" : "false");
+    btn.addEventListener("click", () => {
+      selectedCollection = selectedCollection === name ? "ALL" : name;
+      renderLauncher();
+    });
+    btn.addEventListener("contextmenu", async (ev) => {
+      ev.preventDefault();
+      if (!window.confirm(`¿Eliminar la colección «${name}»? (Las apps no se desinstalan)`)) return;
+      const nextCols = { ...(hostSettings.app_collections ?? {}) };
+      delete nextCols[name];
+      hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+        settings: { ...hostSettings, app_collections: nextCols },
+      });
+      if (selectedCollection === name) selectedCollection = "ALL";
+      renderLauncher();
+    });
+    host.appendChild(btn);
+  }
+}
+
+document.getElementById("btn-new-collection")?.addEventListener("click", async () => {
+  const name = window.prompt("Nombre de la nueva colección (ej.: Trabajo, Casa, Clientes):");
+  const clean = name?.trim();
+  if (!clean) return;
+  const nextCols = { ...(hostSettings.app_collections ?? {}) };
+  if (!nextCols[clean]) nextCols[clean] = [];
+  hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+    settings: { ...hostSettings, app_collections: nextCols },
+  });
+  selectedCollection = clean;
+  renderLauncher();
+  showToast("success", `Colección «${clean}» creada.`);
+});
+
 function renderLauncher() {
   closeLauncherContextMenu();
   renderRecentSessions();
+  renderCollectionChips();
   renderCategoryChips();
 
   const q = elSearch.value.trim().toLowerCase();
@@ -1138,6 +1244,10 @@ function renderLauncher() {
       }
       if (selectedCategory !== "ALL" && (m.category?.trim() ?? "") !== selectedCategory) {
         return false;
+      }
+      if (selectedCollection !== "ALL") {
+        const members = hostSettings.app_collections?.[selectedCollection] ?? [];
+        if (!members.includes(m.module_id)) return false;
       }
       if (!q) return true;
       return (
@@ -1278,6 +1388,65 @@ function renderLauncher() {
     summary.className = "muted";
     summary.textContent = mod.summary;
 
+    // Fase 4 #152: Personal short note pinned on launcher card
+    const personalNote = hostSettings.app_notes?.[mod.module_id];
+    const noteBox = personalNote ? document.createElement("div") : null;
+    if (noteBox && personalNote) {
+      noteBox.className = "app-card-note";
+      noteBox.textContent = `📝 ${personalNote}`;
+    }
+
+    // Fase 4 #151 & #152 quick card action buttons (Note + Collection)
+    const cardTools = document.createElement("div");
+    cardTools.className = "inline-actions";
+    const btnEditNote = document.createElement("button");
+    btnEditNote.type = "button";
+    btnEditNote.className = "btn btn-sm btn-ghost";
+    btnEditNote.textContent = personalNote ? "Editar nota" : "+ Nota";
+    btnEditNote.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const val = window.prompt(
+        `Nota breve personal para «${mod.name}» (dejá vacío para quitar):`,
+        personalNote ?? ""
+      );
+      if (val === null) return;
+      const nextNotes = { ...(hostSettings.app_notes ?? {}) };
+      if (val.trim()) nextNotes[mod.module_id] = val.trim().slice(0, 120);
+      else delete nextNotes[mod.module_id];
+      hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+        settings: { ...hostSettings, app_notes: nextNotes },
+      });
+      renderLauncher();
+    });
+    const btnCol = document.createElement("button");
+    btnCol.type = "button";
+    btnCol.className = "btn btn-sm btn-ghost";
+    btnCol.textContent = "📁 Colección";
+    btnCol.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const existingNames = Object.keys(hostSettings.app_collections ?? {});
+      const hint = existingNames.length > 0 ? ` (${existingNames.join(", ")})` : "";
+      const colName = window.prompt(`Agregá o quitá «${mod.name}» de una colección${hint}:`);
+      const clean = colName?.trim();
+      if (!clean) return;
+      const nextCols: Record<string, string[]> = { ...(hostSettings.app_collections ?? {}) };
+      const curList = [...(nextCols[clean] ?? [])];
+      const idx = curList.indexOf(mod.module_id);
+      if (idx >= 0) {
+        curList.splice(idx, 1);
+        showToast("info", `Quitada de la colección «${clean}».`);
+      } else {
+        curList.push(mod.module_id);
+        showToast("success", `Agregada a la colección «${clean}».`);
+      }
+      nextCols[clean] = curList;
+      hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+        settings: { ...hostSettings, app_collections: nextCols },
+      });
+      renderLauncher();
+    });
+    cardTools.append(btnEditNote, btnCol);
+
     // Fase 3 #102: Clickable keyword chips on each launcher card
     const kwWrap = document.createElement("div");
     kwWrap.className = "card-keywords";
@@ -1314,8 +1483,9 @@ function renderLauncher() {
     card.dataset.moduleId = mod.module_id;
     card.tabIndex = 0;
     card.append(head, badgesRow, summary);
+    if (noteBox) card.appendChild(noteBox);
     if (kwWrap.childElementCount > 0) card.appendChild(kwWrap);
-    card.append(foot, btnOpen);
+    card.append(cardTools, foot, btnOpen);
     elLauncherGrid.appendChild(card);
   }
   focusedLauncherCardIdx = -1;
@@ -1406,8 +1576,20 @@ async function openApp(
     elBtnSettings.hidden = false;
     elBtnPrintSettings.hidden = !mod.granted_scopes.typst?.enabled;
     elBtnTemplates.hidden = !mod.granted_scopes.typst?.enabled;
+    const btnPrefetch = document.getElementById("btn-prefetch-offline") as HTMLButtonElement | null;
+    if (btnPrefetch) btnPrefetch.hidden = !mod.granted_scopes.net;
+    const btnSplit = document.getElementById("btn-split-view") as HTMLButtonElement | null;
+    if (btnSplit) btnSplit.hidden = isIframeMode;
+    const btnFocus = document.getElementById("btn-focus-mode") as HTMLButtonElement | null;
+    if (btnFocus) btnFocus.hidden = false;
+    viewNavHistory = [];
+    viewNavCursor = -1;
+    syncNavHistoryButtons();
+    setSplitViewEnabled(false);
     elRecoveryBanner.hidden = true;
-    elSafeModeBadge.hidden = !safeMode;
+    const isArchived = Boolean(mod.profiles?.[profileId]?.archived);
+    elSafeModeBadge.textContent = isArchived ? "🔒 Perfil archivado (solo lectura)" : "⚠ Modo seguro";
+    elSafeModeBadge.hidden = !(safeMode || isArchived);
     elTaintBanner.hidden = !meta?.tainted;
     elBrandIcon.src = moduleIconUrls.get(moduleId) ?? "/icon.png";
     elActiveTitle.textContent = mod.name;
@@ -1532,9 +1714,154 @@ function renderAppTabs() {
   syncTabDraftIndicators();
 }
 
-async function selectTabByIndex(idx: number) {
+function syncNavHistoryButtons() {
+  const back = document.getElementById("btn-nav-back") as HTMLButtonElement | null;
+  const fwd = document.getElementById("btn-nav-forward") as HTMLButtonElement | null;
+  if (back) back.disabled = viewNavCursor <= 0;
+  if (fwd) fwd.disabled = viewNavCursor < 0 || viewNavCursor >= viewNavHistory.length - 1;
+}
+
+function setFocusMode(on: boolean) {
+  isFocusMode = on;
+  document.getElementById("app")?.classList.toggle("is-focus-mode", on);
+  const btn = document.getElementById("btn-focus-mode") as HTMLButtonElement | null;
+  const exitBtn = document.getElementById("btn-exit-focus") as HTMLButtonElement | null;
+  if (btn) btn.setAttribute("aria-pressed", on ? "true" : "false");
+  if (exitBtn) exitBtn.hidden = !on;
+}
+
+function setSplitViewEnabled(on: boolean) {
+  isSplitView = on && activeSchema.views.length > 1;
+  const splitWrap = document.getElementById("app-content-split") as HTMLElement | null;
+  const secPane = document.getElementById("app-content-secondary") as HTMLElement | null;
+  const splitCtrls = document.getElementById("split-view-controls") as HTMLElement | null;
+  const btn = document.getElementById("btn-split-view") as HTMLButtonElement | null;
+  if (splitWrap) splitWrap.classList.toggle("is-split", isSplitView);
+  if (secPane) secPane.hidden = !isSplitView;
+  if (splitCtrls) splitCtrls.hidden = !isSplitView;
+  if (btn) btn.setAttribute("aria-pressed", isSplitView ? "true" : "false");
+  if (isSplitView) {
+    populateSplitViewSelect();
+    void renderSecondarySplitView();
+  } else if (secPane) {
+    secPane.replaceChildren();
+  }
+}
+
+function populateSplitViewSelect() {
+  const sel = document.getElementById("split-secondary-select") as HTMLSelectElement | null;
+  if (!sel) return;
+  sel.replaceChildren();
+  for (const v of activeSchema.views) {
+    const opt = document.createElement("option");
+    opt.value = String(v.id);
+    opt.textContent = String(v.title ?? v.id);
+    sel.appendChild(opt);
+  }
+  if (!splitSecondaryViewId || !activeSchema.views.some((v) => String(v.id) === splitSecondaryViewId)) {
+    const alt = activeSchema.views.find((v) => String(v.id) !== currentViewId) ?? activeSchema.views[0];
+    splitSecondaryViewId = alt ? String(alt.id) : null;
+  }
+  if (splitSecondaryViewId) sel.value = splitSecondaryViewId;
+}
+
+async function renderSecondarySplitView() {
+  if (!isSplitView || !activeModuleId || !splitSecondaryViewId) return;
+  const secPane = document.getElementById("app-content-secondary") as HTMLElement | null;
+  if (!secPane) return;
+  const view = activeSchema.views.find((v) => String(v.id) === splitSecondaryViewId);
+  if (!view) return;
+  secPane.replaceChildren();
+  const hdr = document.createElement("div");
+  hdr.className = "muted";
+  hdr.style.marginBottom = "0.5rem";
+  hdr.textContent = `Vista dividida: ${view.title ?? view.id}`;
+  secPane.appendChild(hdr);
+  if (view.data_action) {
+    try {
+      const data = await executeAction(activeModuleId, String(view.data_action), { page: 1 });
+      if (data?.type === "table") {
+        secPane.appendChild(
+          renderSortableTable(document, String(view.title ?? view.id), data.columns ?? [], data.rows ?? [], {
+            searchable: true,
+            rowStyle: data.row_style,
+            badgeMap: data.badge_map,
+          })
+        );
+      } else {
+        secPane.appendChild(renderVisualizationBlock(document, data));
+      }
+    } catch (e: any) {
+      const err = document.createElement("p");
+      err.className = "field-error";
+      err.textContent = e?.message ?? String(e);
+      secPane.appendChild(err);
+    }
+  } else if (view.type === "markdown") {
+    secPane.appendChild(renderSearchableMarkdown(document, String(view.content ?? "")));
+  } else {
+    const info = document.createElement("p");
+    info.className = "muted";
+    info.textContent = "Seleccioná una vista de tabla, panel o Markdown para comparar en el panel derecho.";
+    secPane.appendChild(info);
+  }
+}
+
+document.getElementById("btn-focus-mode")?.addEventListener("click", () => setFocusMode(!isFocusMode));
+document.getElementById("btn-exit-focus")?.addEventListener("click", () => setFocusMode(false));
+document.getElementById("btn-split-view")?.addEventListener("click", () => setSplitViewEnabled(!isSplitView));
+document.getElementById("split-secondary-select")?.addEventListener("change", (e) => {
+  splitSecondaryViewId = (e.target as HTMLSelectElement).value;
+  void renderSecondarySplitView();
+});
+document.getElementById("btn-nav-back")?.addEventListener("click", () => {
+  void navigateViewHistory(-1);
+});
+document.getElementById("btn-nav-forward")?.addEventListener("click", () => {
+  void navigateViewHistory(1);
+});
+
+// Fase 4 #187: Trigger optional `on_prefetch` hook to warm offline GET caches
+document.getElementById("btn-prefetch-offline")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  showProgress(0.3, "Precargando datos para trabajar sin conexión...");
+  try {
+    const res = await proxy.runPrefetch(activeModuleId, activeProfileId);
+    hideProgress();
+    if (res?.unsupported) {
+      showToast("info", "Esta aplicación no declara un hook on_prefetch(); sus consultas GET ya se cachean automáticamente.");
+    } else {
+      showToast("success", res?.message ?? "Datos precargados en caché local para modo sin conexión.");
+    }
+  } catch (e: any) {
+    hideProgress();
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+async function navigateViewHistory(delta: -1 | 1) {
+  const nextPos = viewNavCursor + delta;
+  if (nextPos < 0 || nextPos >= viewNavHistory.length) return;
+  viewNavCursor = nextPos;
+  const targetId = viewNavHistory[viewNavCursor];
+  const idx = activeSchema.views.findIndex((v) => String(v.id) === targetId);
+  syncNavHistoryButtons();
+  if (idx >= 0) {
+    await selectTabByIndex(idx, false);
+  }
+}
+
+async function selectTabByIndex(idx: number, recordHistory = true) {
   const view = activeSchema.views[idx];
   if (!view) return;
+  const vid = String(view.id);
+  if (recordHistory && viewNavHistory[viewNavCursor] !== vid) {
+    viewNavHistory = viewNavHistory.slice(0, viewNavCursor + 1);
+    viewNavHistory.push(vid);
+    if (viewNavHistory.length > 30) viewNavHistory.shift();
+    viewNavCursor = viewNavHistory.length - 1;
+    syncNavHistoryButtons();
+  }
   Array.from(elAppTabs.children).forEach((el, i) => {
     el.setAttribute("aria-selected", i === idx ? "true" : "false");
   });
@@ -1925,6 +2252,10 @@ async function openPrintPreviewModal(job: ActivePrintJob | null) {
   (document.getElementById("brand-sub") as HTMLInputElement).value = pp.subtitle ?? "";
   (document.getElementById("brand-footer") as HTMLInputElement).value = pp.footer ?? "";
   (document.getElementById("brand-logo") as HTMLInputElement).value = pp.logo_slot ?? "";
+  const brandFontEl = document.getElementById("brand-font-family") as HTMLSelectElement | null;
+  if (brandFontEl) brandFontEl.value = pp.font_family || "sans";
+  const brandAccentEl = document.getElementById("brand-accent-color") as HTMLInputElement | null;
+  if (brandAccentEl) brandAccentEl.value = pp.accent_color || "#2d6a4f";
   (document.getElementById("preview-paper") as HTMLSelectElement).value = pp.paper || "a4";
   // Fase 1 #28: Restore last PDF standard & preset remembered for this profile
   (document.getElementById("preview-standard") as HTMLSelectElement).value = pp.pdf_standard || "1.7";
@@ -2163,6 +2494,60 @@ function renderProfilesModal() {
     });
     actions.appendChild(btnMeta);
 
+    // Fase 4 #175: Archive profile (read-only) toggle
+    const btnArchive = document.createElement("button");
+    btnArchive.type = "button";
+    btnArchive.className = p.archived ? "btn btn-sm badge-warn" : "btn btn-sm btn-ghost";
+    btnArchive.textContent = p.archived ? "🔒 Archivado" : "Archivar";
+    btnArchive.title = "Bloquear escrituras en este perfil sin eliminarlo";
+    btnArchive.addEventListener("click", async () => {
+      try {
+        await invoke("set_profile_archived_cmd", {
+          moduleId: mod.module_id,
+          profileId: p.profile_id,
+          archived: !p.archived,
+        });
+        await refreshModules();
+        renderProfilesModal();
+        showToast(
+          "info",
+          !p.archived
+            ? `Perfil '${p.label}' archivado en modo solo lectura.`
+            : `Perfil '${p.label}' desarchivado.`
+        );
+      } catch (e: any) {
+        showToast("error", e?.message ?? String(e));
+      }
+    });
+    actions.appendChild(btnArchive);
+
+    // Fase 4 #190: Per-profile always-offline toggle
+    const btnProfOff = document.createElement("button");
+    btnProfOff.type = "button";
+    btnProfOff.className = p.always_offline ? "btn btn-sm badge-warn" : "btn btn-sm btn-ghost";
+    btnProfOff.textContent = p.always_offline ? "⊘ Siempre offline" : "Red permitida";
+    btnProfOff.title = "Marcar este perfil como siempre sin conexión";
+    btnProfOff.addEventListener("click", async () => {
+      try {
+        await invoke("set_profile_offline_cmd", {
+          moduleId: mod.module_id,
+          profileId: p.profile_id,
+          alwaysOffline: !p.always_offline,
+        });
+        await refreshModules();
+        renderProfilesModal();
+        showToast(
+          "info",
+          !p.always_offline
+            ? `Perfil '${p.label}' marcado como siempre sin conexión.`
+            : `Perfil '${p.label}' habilitado para red.`
+        );
+      } catch (e: any) {
+        showToast("error", e?.message ?? String(e));
+      }
+    });
+    actions.appendChild(btnProfOff);
+
     // QoL #43: Profile color picker
     const colorInput = document.createElement("input");
     colorInput.type = "color";
@@ -2287,6 +2672,14 @@ elBtnHome.addEventListener("click", async () => {
   elBtnSettings.hidden = true;
   elBtnPrintSettings.hidden = true;
   elBtnTemplates.hidden = true;
+  const btnPrefetch = document.getElementById("btn-prefetch-offline") as HTMLButtonElement | null;
+  if (btnPrefetch) btnPrefetch.hidden = true;
+  const btnSplit = document.getElementById("btn-split-view") as HTMLButtonElement | null;
+  if (btnSplit) btnSplit.hidden = true;
+  const btnFocus = document.getElementById("btn-focus-mode") as HTMLButtonElement | null;
+  if (btnFocus) btnFocus.hidden = true;
+  setFocusMode(false);
+  setSplitViewEnabled(false);
   elProfileSelect.hidden = true;
   elProfileColorDot.hidden = true;
   elProfileEmojiBadge.hidden = true;
@@ -2677,6 +3070,14 @@ document.getElementById("btn-save-branding")?.addEventListener("click", async ()
     pdf_standard: (document.getElementById("preview-standard") as HTMLSelectElement).value,
     last_preset: chosenPreset,
     presets: existingPresets,
+    font_family:
+      ((document.getElementById("brand-font-family") as HTMLSelectElement | null)?.value as
+        | "sans"
+        | "serif"
+        | "mono") || "sans",
+    accent_color:
+      (document.getElementById("brand-accent-color") as HTMLInputElement | null)?.value ||
+      "#2d6a4f",
   };
   try {
     await invoke("save_print_profile", {
@@ -3061,15 +3462,56 @@ function renderPrivateFilesList() {
             "read_private_file_preview",
             { moduleId: modId, profileId: pid, key: pf.key }
           );
+          const imgEl = document.getElementById("priv-preview-img") as HTMLImageElement | null;
+          const preEl = document.getElementById("priv-preview-content") as HTMLElement;
+          if (imgEl) imgEl.hidden = true;
+          preEl.hidden = false;
           (document.getElementById("priv-preview-meta") as HTMLElement).textContent =
             `${data.key} · ${formatBytes(data.size_bytes)}${data.truncated ? " (truncado a 256 KB)" : ""}`;
-          (document.getElementById("priv-preview-content") as HTMLElement).textContent = data.text;
+          preEl.textContent = data.text;
           dlgPrivPreview.showModal();
         } catch (e: any) {
           showToast("error", e?.message ?? String(e));
         }
       });
       acts.appendChild(btnPrev);
+    }
+
+    // Fase 4 #183: Inline image preview (`blob:`) for PNG/JPEG/WEBP private files (<= 5 MB)
+    if (pf.size_bytes <= 5 * 1024 * 1024 && /\.(png|jpe?g|webp)$/i.test(pf.key)) {
+      const btnImg = document.createElement("button");
+      btnImg.type = "button";
+      btnImg.className = "btn btn-sm btn-ghost";
+      btnImg.textContent = "Ver imagen";
+      btnImg.addEventListener("click", async () => {
+        try {
+          const data = await invoke<{ key: string; mime: string; data_base64: string; size_bytes: number }>(
+            "read_private_image_preview",
+            { moduleId: modId, profileId: pid, key: pf.key }
+          );
+          if (activePrivatePreviewBlobUrl) {
+            URL.revokeObjectURL(activePrivatePreviewBlobUrl);
+            activePrivatePreviewBlobUrl = null;
+          }
+          const bin = atob(data.data_base64);
+          const arr = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i += 1) arr[i] = bin.charCodeAt(i);
+          activePrivatePreviewBlobUrl = URL.createObjectURL(new Blob([arr], { type: data.mime }));
+          const imgEl = document.getElementById("priv-preview-img") as HTMLImageElement | null;
+          const preEl = document.getElementById("priv-preview-content") as HTMLElement;
+          if (imgEl) {
+            imgEl.src = activePrivatePreviewBlobUrl;
+            imgEl.hidden = false;
+          }
+          preEl.hidden = true;
+          (document.getElementById("priv-preview-meta") as HTMLElement).textContent =
+            `${data.key} · ${data.mime} · ${formatBytes(data.size_bytes)}`;
+          dlgPrivPreview.showModal();
+        } catch (e: any) {
+          showToast("error", e?.message ?? String(e));
+        }
+      });
+      acts.appendChild(btnImg);
     }
 
     // Fase 2 #84: Copy relative key
@@ -3292,6 +3734,26 @@ async function refreshDataModal() {
       quotaWrap.hidden = false;
     } else {
       quotaWrap.hidden = true;
+    }
+  }
+
+  // Fase 4 #184: Visual quota bar for `private_storage_mb`
+  const privQuotaWrap = document.getElementById("private-quota-wrap") as HTMLElement | null;
+  const privQuotaLbl = document.getElementById("private-quota-label") as HTMLElement | null;
+  const privQuotaPct = document.getElementById("private-quota-pct") as HTMLElement | null;
+  const privQuotaFill = document.getElementById("private-quota-fill") as HTMLElement | null;
+  const privQuotaMb = stats.private_storage_quota_mb || 0;
+  if (privQuotaWrap && privQuotaLbl && privQuotaPct && privQuotaFill) {
+    if (privQuotaMb > 0) {
+      const qBytes = privQuotaMb * 1024 * 1024;
+      const pct = Math.min(100, Math.round((stats.files_bytes / qBytes) * 100));
+      privQuotaLbl.textContent = `Cuota archivos privados: ${formatBytes(stats.files_bytes)} de ${privQuotaMb} MB`;
+      privQuotaPct.textContent = `${pct}%`;
+      privQuotaFill.style.width = `${pct}%`;
+      privQuotaFill.dataset.level = pct >= 85 ? "danger" : pct >= 70 ? "warn" : "ok";
+      privQuotaWrap.hidden = false;
+    } else {
+      privQuotaWrap.hidden = true;
     }
   }
 
@@ -3826,7 +4288,43 @@ function renderBackupInspectionBox(path: string, insp: BackupInspection) {
     box.appendChild(p);
   }
 
+  // Fase 4 #174: Side-by-side DB row count comparison (Backup vs Live profile)
+  const backupCounts = insp.db_row_counts ?? {};
+  const liveCounts = insp.live_db_row_counts ?? {};
+  if (Object.keys(backupCounts).length > 0) {
+    const cmp = document.createElement("div");
+    cmp.className = "muted";
+    cmp.style.fontSize = "0.84rem";
+    const parts = Object.entries(backupCounts).map(([dbf, bRows]) => {
+      const lRows = liveCounts[dbf] ?? 0;
+      const diff = bRows - lRows;
+      const sign = diff > 0 ? `+${diff}` : `${diff}`;
+      return `${dbf}: respaldo ${bRows} reg. vs actual ${lRows} reg. (${sign})`;
+    });
+    cmp.textContent = `Comparación de registros: ${parts.join(" · ")}`;
+    box.appendChild(cmp);
+  }
+
   if (insp.integrity_ok && insp.matches_module) {
+    // Fase 4 #173: Selective component restore checkboxes
+    const selGroup = document.createElement("div");
+    selGroup.className = "inline-actions";
+    selGroup.style.flexWrap = "wrap";
+    const mkSel = (lblText: string, checked = true) => {
+      const lbl = document.createElement("label");
+      lbl.className = "inline-option";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = checked;
+      lbl.append(cb, document.createTextNode(lblText));
+      selGroup.appendChild(lbl);
+      return cb;
+    };
+    const chkDb = mkSel("Bases SQLite", insp.db_files.length > 0);
+    const chkSettings = mkSel("Ajustes / Membrete", insp.has_settings !== false);
+    const chkFiles = mkSel("Archivos privados", insp.has_files !== false);
+    const chkTemplates = mkSel("Plantillas Typst", Boolean(insp.has_templates));
+
     // #47 Option to restore into a new separate profile
     const newProfLbl = document.createElement("label");
     newProfLbl.className = "inline-option";
@@ -3848,6 +4346,10 @@ function renderBackupInspectionBox(path: string, insp: BackupInspection) {
     btnConfirm.textContent = "Confirmar restauración";
     btnConfirm.addEventListener("click", async () => {
       if (!activeModuleId || !pendingBackupInspectPath) return;
+      if (!chkDb.checked && !chkSettings.checked && !chkFiles.checked && !chkTemplates.checked) {
+        showToast("warning", "Seleccioná al menos un componente para restaurar.");
+        return;
+      }
       const modId = activeModuleId;
       const pass = (document.getElementById("backup-passphrase") as HTMLInputElement).value || null;
       const newLabel = chkNew.checked ? newNameIn.value.trim() || "Perfil restaurado" : null;
@@ -3858,6 +4360,12 @@ function renderBackupInspectionBox(path: string, insp: BackupInspection) {
           backupPath: pendingBackupInspectPath,
           passphrase: pass,
           createNewProfileLabel: newLabel,
+          selection: {
+            restore_db: chkDb.checked,
+            restore_settings: chkSettings.checked,
+            restore_files: chkFiles.checked,
+            restore_templates: chkTemplates.checked,
+          },
         });
         box.hidden = true;
         pendingBackupInspectPath = null;
@@ -3870,7 +4378,7 @@ function renderBackupInspectionBox(path: string, insp: BackupInspection) {
       }
     });
 
-    box.append(newProfLbl, newNameIn, btnConfirm);
+    box.append(selGroup, newProfLbl, newNameIn, btnConfirm);
   }
 }
 
@@ -3880,6 +4388,7 @@ document.getElementById("btn-inspect-backup")?.addEventListener("click", async (
   try {
     const res = await invoke<[string, BackupInspection] | null>("pick_and_inspect_backup", {
       moduleId: activeModuleId,
+      profileId: activeProfileId,
       passphrase: pass,
     });
     if (!res) return;
@@ -3917,12 +4426,21 @@ function renderAuditEntries(filterText: string) {
   for (const item of filtered.slice(0, 60)) {
     const li = document.createElement("li");
     li.className = "audit-item";
-    // Fase 2 #88: Show age of cached response when served from net_cache
+    // Fase 2 #88 & Fase 4 #186: Show age, max_age_secs & Vigente/Vencido status on cached responses
     let cacheSuffix = "";
     if (item.from_cache) {
       const mins =
         typeof item.cache_age_secs === "number" ? Math.max(0, Math.floor(item.cache_age_secs / 60)) : null;
-      cacheSuffix = mins !== null ? ` (caché · hace ${mins} min)` : " (caché)";
+      const staleLabel =
+        item.cache_stale === true ? " · Vencido ⚠" : item.cache_stale === false ? " · Vigente ✓" : "";
+      const maxMin =
+        typeof item.cache_max_age_secs === "number"
+          ? ` / TTL ${Math.round(item.cache_max_age_secs / 60)} min`
+          : "";
+      cacheSuffix =
+        mins !== null
+          ? ` (caché · hace ${mins} min${maxMin}${staleLabel})`
+          : ` (caché${staleLabel})`;
     }
     const st = item.error_code
       ? `ERROR ${item.error_code}`
@@ -4012,9 +4530,13 @@ document.getElementById("btn-run-net-diag")?.addEventListener("click", async () 
       offline_mode: boolean;
       https_proxy_configured: boolean;
       dns_ok: boolean;
+      dns_latency_ms?: number | null;
+      https_latency_ms?: number | null;
       audit_entries: number;
     }>("get_network_diagnostics");
-    out.textContent = `Offline: ${diag.offline_mode ? "Sí" : "No"} · DNS: ${diag.dns_ok ? "OK ✓" : "Inaccesible"} · HTTPS_PROXY: ${diag.https_proxy_configured ? "Activo" : "No configurado"}`;
+    const dnsLat = typeof diag.dns_latency_ms === "number" ? ` (${diag.dns_latency_ms} ms)` : "";
+    const tlsLat = typeof diag.https_latency_ms === "number" ? ` · TCP 443: ${diag.https_latency_ms} ms` : "";
+    out.textContent = `Offline: ${diag.offline_mode ? "Sí" : "No"} · DNS: ${diag.dns_ok ? `OK ✓${dnsLat}` : "Inaccesible"}${tlsLat} · HTTPS_PROXY: ${diag.https_proxy_configured ? "Activo" : "No configurado"}`;
 
     // Fase 3 #140: Also test reachability of allowed_local_hosts for active app
     const localHosts = getActiveModuleRecord()?.granted_scopes.net?.allowed_local_hosts ?? [];
@@ -4366,20 +4888,67 @@ elBtnSettings.addEventListener("click", () => {
   void openSettingsModal("config");
 });
 
+// Fase 4 #171: Memorable Spanish passphrase generator button
+document.getElementById("btn-suggest-passphrase")?.addEventListener("click", () => {
+  const phrase = generateSpanishPassphrase(4);
+  const passEl = document.getElementById("backup-passphrase") as HTMLInputElement;
+  const confirmEl = document.getElementById("backup-passphrase-confirm") as HTMLInputElement;
+  passEl.value = phrase;
+  confirmEl.value = phrase;
+  passEl.type = "text";
+  confirmEl.type = "text";
+  syncBackupStrengthMeter();
+  showToast("info", "Frase fuerte sugerida (guardala en un lugar seguro).");
+});
+
+// Fase 4 #182: Export all private files of active profile as a single ZIP
+document.getElementById("btn-export-private-zip")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const count = await invoke<number>("export_private_files_zip_dialog", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    });
+    if (count > 0) {
+      showToast("success", `${count} archivo(s) privados exportados en .zip.`);
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
 document.getElementById("btn-create-backup")?.addEventListener("click", async () => {
   if (!activeModuleId) return;
   const passEl = document.getElementById("backup-passphrase") as HTMLInputElement;
   const confirmEl = document.getElementById("backup-passphrase-confirm") as HTMLInputElement;
+  const writeSha256 = Boolean(
+    (document.getElementById("backup-write-sha256") as HTMLInputElement | null)?.checked
+  );
   const passphrase = passEl.value || null;
   if (passphrase && passphrase !== confirmEl.value) {
     showToast("error", "Las contraseñas de cifrado no coinciden. Revisalas antes de guardar.");
     return;
+  }
+  // Fase 4 #192: Preventive low-disk-space check (< 500 MB) before creating backup
+  try {
+    const disk = await invoke<{ free_mb?: number | null; low_space_warning: boolean }>(
+      "check_disk_space_mb"
+    );
+    if (disk.low_space_warning) {
+      const ok = window.confirm(
+        `Aviso: quedan solo ${disk.free_mb ?? "< 500"} MB libres en el disco del sistema. ¿Querés continuar con el respaldo de todas formas?`
+      );
+      if (!ok) return;
+    }
+  } catch {
+    // non-fatal
   }
   try {
     const res = await invoke("create_backup_dialog", {
       moduleId: activeModuleId,
       profileId: activeProfileId,
       passphrase,
+      writeSha256,
     });
     passEl.value = "";
     confirmEl.value = "";
@@ -4390,8 +4959,8 @@ document.getElementById("btn-create-backup")?.addEventListener("click", async ()
       showToast(
         "success",
         passphrase
-          ? "Copia cifrada .appbackup guardada."
-          : "Copia .appbackup guardada."
+          ? `Copia cifrada .appbackup guardada${writeSha256 ? " (+ .sha256)" : ""}.`
+          : `Copia .appbackup guardada${writeSha256 ? " (+ .sha256)" : ""}.`
       );
     }
   } catch (e: any) {
@@ -4638,6 +5207,44 @@ const commandPalette = bindCommandPalette(
         keywords: ["schema", "json", "inspector", "vistas"],
         run: () => openMessagesConsoleModal("schema"),
       });
+      // Fase 4 #158: Quick backup action directly from Ctrl+K
+      cmds.push({
+        id: "act:backup-now",
+        label: "Respaldar perfil activo ahora (.appbackup)",
+        category: "Datos",
+        subtitle: `${mod?.name ?? activeModuleId} · Perfil ${profLabel}`,
+        keywords: ["backup", "respaldo", "copia", "guardar"],
+        run: async () => {
+          const res = await invoke("create_backup_dialog", {
+            moduleId: activeModuleId!,
+            profileId: activeProfileId,
+            passphrase: null,
+            writeSha256: true,
+          });
+          if (res) {
+            await refreshModules();
+            showToast("success", "Copia .appbackup (+ .sha256) guardada.");
+          }
+        },
+      });
+      // Fase 4 #153 & #154: Focus mode & split view in Ctrl+K
+      cmds.push({
+        id: "act:focus-mode",
+        label: isFocusMode ? "Salir de modo foco / lectura" : "Activar modo foco / lectura (F11)",
+        category: "Vista",
+        shortcut: "F11",
+        keywords: ["foco", "lectura", "ocultar", "barra"],
+        run: () => setFocusMode(!isFocusMode),
+      });
+      if (activeSchema.views.length > 1) {
+        cmds.push({
+          id: "act:split-view",
+          label: isSplitView ? "Cerrar vista dividida" : "Activar vista dividida entre dos pestañas",
+          category: "Vista",
+          keywords: ["dividir", "split", "dos", "pestanas"],
+          run: () => setSplitViewEnabled(!isSplitView),
+        });
+      }
       if (mod?.granted_scopes.typst?.enabled) {
         cmds.push({
           id: "act:templates",
@@ -4735,6 +5342,22 @@ const commandPalette = bindCommandPalette(
             settings: { ...hostSettings, high_contrast: !hostSettings.high_contrast },
           });
           applyHostAppearance(hostSettings);
+        },
+      },
+      {
+        id: "act:theme-cycle",
+        label: "Cambiar tema (Claro / Oscuro / Sistema)",
+        category: "Preferencias",
+        subtitle: `Tema actual: ${hostSettings.theme}`,
+        keywords: ["tema", "oscuro", "claro", "sistema", "dark", "light"],
+        run: async () => {
+          const order: GlobalSettings["theme"][] = ["system", "light", "dark"];
+          const nextTheme = order[(order.indexOf(hostSettings.theme) + 1) % order.length];
+          hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+            settings: { ...hostSettings, theme: nextTheme },
+          });
+          applyHostAppearance(hostSettings);
+          showToast("info", `Tema cambiado a: ${nextTheme}.`);
         },
       },
       {
@@ -4882,8 +5505,41 @@ async function reloadActiveLocalDevDir() {
 }
 
 elBtnPalette.addEventListener("click", () => commandPalette.open());
+// Fase 4 #156: Customizable shortcut matcher (e.g. "Ctrl+K", "Ctrl+Shift+O", "Ctrl+R")
+function matchesShortcutExpr(e: KeyboardEvent, expr: string | undefined, fallback: string): boolean {
+  const raw = (expr?.trim() || fallback).toLowerCase();
+  const parts = raw.split("+").map((p) => p.trim());
+  const wantCtrl = parts.includes("ctrl") || parts.includes("cmd") || parts.includes("meta");
+  const wantShift = parts.includes("shift");
+  const wantAlt = parts.includes("alt");
+  const keyPart = parts.find((p) => !["ctrl", "cmd", "meta", "shift", "alt"].includes(p)) ?? "";
+  if (wantCtrl !== (e.ctrlKey || e.metaKey)) return false;
+  if (wantShift !== e.shiftKey) return false;
+  if (wantAlt !== e.altKey) return false;
+  return e.key.toLowerCase() === keyPart;
+}
+
 window.addEventListener("keydown", (e: KeyboardEvent) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+  // Fase 4 #153: F11 toggles focus / reading mode when an app is open
+  if (e.key === "F11" && activeModuleId) {
+    e.preventDefault();
+    setFocusMode(!isFocusMode);
+    return;
+  }
+  // Fase 4 #155: Alt+ArrowLeft / Alt+ArrowRight navigates tab history
+  if (e.altKey && !e.ctrlKey && !e.metaKey && activeModuleId) {
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      void navigateViewHistory(-1);
+      return;
+    }
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      void navigateViewHistory(1);
+      return;
+    }
+  }
+  if (matchesShortcutExpr(e, hostSettings.custom_shortcuts?.palette, "Ctrl+K")) {
     e.preventDefault();
     commandPalette.open();
     return;
@@ -4894,8 +5550,8 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
     commandPalette.open("@");
     return;
   }
-  // Fase 2 #86: Ctrl+Shift+O toggles global offline mode
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "o") {
+  // Fase 2 #86 + Fase 4 #156: Customizable shortcut toggles global offline mode
+  if (matchesShortcutExpr(e, hostSettings.custom_shortcuts?.offline, "Ctrl+Shift+O")) {
     e.preventDefault();
     elBtnOfflineToggle.click();
     return;
@@ -4919,8 +5575,12 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
       return;
     }
   }
-  // #92 Ctrl+R reloads active local development folder without repackaging .palta
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r" && activeModuleId && devDirByModule.has(activeModuleId)) {
+  // #92 + Fase 4 #156: Customizable shortcut reloads active local dev folder
+  if (
+    matchesShortcutExpr(e, hostSettings.custom_shortcuts?.dev_reload, "Ctrl+R") &&
+    activeModuleId &&
+    devDirByModule.has(activeModuleId)
+  ) {
     e.preventDefault();
     void reloadActiveLocalDevDir();
     return;
@@ -5133,6 +5793,12 @@ function openHostPrefsModal() {
   );
   (document.getElementById("pref-mirror-url") as HTMLInputElement).value =
     hostSettings.bootstrap_mirror_url ?? "";
+  (document.getElementById("pref-key-palette") as HTMLInputElement).value =
+    hostSettings.custom_shortcuts?.palette ?? "Ctrl+K";
+  (document.getElementById("pref-key-offline") as HTMLInputElement).value =
+    hostSettings.custom_shortcuts?.offline ?? "Ctrl+Shift+O";
+  (document.getElementById("pref-key-dev-reload") as HTMLInputElement).value =
+    hostSettings.custom_shortcuts?.dev_reload ?? "Ctrl+R";
   void renderHostPrefsDynamicPanels();
   dlgHostPrefs.showModal();
 }
@@ -5204,8 +5870,20 @@ document.getElementById("pref-font-scale")?.addEventListener("input", (e) => {
 });
 document.getElementById("btn-save-host-prefs")?.addEventListener("click", async () => {
   const mirrorRaw = (document.getElementById("pref-mirror-url") as HTMLInputElement).value.trim();
+  const customShortcuts: Record<string, string> = {
+    palette:
+      (document.getElementById("pref-key-palette") as HTMLInputElement | null)?.value.trim() ||
+      "Ctrl+K",
+    offline:
+      (document.getElementById("pref-key-offline") as HTMLInputElement | null)?.value.trim() ||
+      "Ctrl+Shift+O",
+    dev_reload:
+      (document.getElementById("pref-key-dev-reload") as HTMLInputElement | null)?.value.trim() ||
+      "Ctrl+R",
+  };
   const next: GlobalSettings = {
     ...hostSettings,
+    custom_shortcuts: customShortcuts,
     theme: (document.getElementById("pref-theme") as HTMLSelectElement).value as GlobalSettings["theme"],
     density: (document.getElementById("pref-density") as HTMLSelectElement).value as GlobalSettings["density"],
     font_scale: Number((document.getElementById("pref-font-scale") as HTMLInputElement).value) || 100,
@@ -5445,6 +6123,96 @@ elBtnTemplates.addEventListener("click", () => {
   void openTemplatesModal();
 });
 
+async function refreshTemplateHistoryUi(name: string) {
+  const bar = document.getElementById("tpl-history-bar") as HTMLElement | null;
+  const sel = document.getElementById("tpl-history-select") as HTMLSelectElement | null;
+  if (!bar || !sel || !activeModuleId || !name.trim()) {
+    if (bar) bar.hidden = true;
+    return;
+  }
+  try {
+    const versions = await invoke<
+      Array<{ version_id: string; saved_at: string; size_bytes: number }>
+    >("list_template_history_cmd", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+      name: name.trim(),
+    });
+    sel.replaceChildren();
+    if (versions.length === 0) {
+      bar.hidden = true;
+      return;
+    }
+    for (const v of versions) {
+      const opt = document.createElement("option");
+      opt.value = v.version_id;
+      opt.textContent = `${v.saved_at.slice(0, 19).replace("T", " ")} (${formatBytes(v.size_bytes)})`;
+      sel.appendChild(opt);
+    }
+    bar.hidden = false;
+  } catch {
+    bar.hidden = true;
+  }
+}
+
+document.getElementById("btn-tpl-import")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const imported = await invoke<TypstTemplateInfo | null>("import_typst_template_dialog", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    });
+    if (!imported) return;
+    showToast("success", `Plantilla '${imported.name}.typ' importada.`);
+    await openTemplatesModal();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+document.getElementById("btn-tpl-export")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const name = (document.getElementById("tpl-name-input") as HTMLInputElement).value.trim();
+  if (!name) {
+    showToast("warning", "Seleccioná o guardá una plantilla antes de exportar.");
+    return;
+  }
+  try {
+    const saved = await invoke<boolean>("export_typst_template_dialog", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+      name,
+    });
+    if (saved) showToast("success", `Plantilla '${name}.typ' exportada.`);
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+document.getElementById("btn-tpl-restore-ver")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const name = (document.getElementById("tpl-name-input") as HTMLInputElement).value.trim();
+  const verId = (document.getElementById("tpl-history-select") as HTMLSelectElement).value;
+  if (!name || !verId) return;
+  try {
+    const restoredSrc = await invoke<string>("restore_template_version_cmd", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+      name,
+      versionId: verId,
+    });
+    (document.getElementById("tpl-source-input") as HTMLTextAreaElement).value = restoredSrc;
+    showToast("success", "Versión histórica restaurada.");
+    await refreshTemplateHistoryUi(name);
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+document.getElementById("tpl-name-input")?.addEventListener("change", (e) => {
+  void refreshTemplateHistoryUi((e.target as HTMLInputElement).value);
+});
+
 document.getElementById("btn-tpl-save")?.addEventListener("click", async () => {
   if (!activeModuleId) return;
   const name = (document.getElementById("tpl-name-input") as HTMLInputElement).value.trim();
@@ -5458,6 +6226,7 @@ document.getElementById("btn-tpl-save")?.addEventListener("click", async () => {
     });
     showToast("success", `Plantilla '${saved.id}' guardada.`);
     await openTemplatesModal();
+    await refreshTemplateHistoryUi(name);
   } catch (e: any) {
     showToast("error", e?.message ?? String(e));
   }

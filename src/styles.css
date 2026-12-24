@@ -2580,3 +2580,199 @@ dialog.palette-dialog:modal {
   border: 1px solid var(--danger);
   color: var(--danger);
 }
+
+/* Fase 4 QoL (#151–#195) Styles */
+
+/* #195 Consistent high-contrast :focus-visible outline across all controls & themes */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2.5px solid var(--primary);
+  outline-offset: 2px;
+}
+
+:root[data-contrast="high"] button:focus-visible,
+:root[data-contrast="high"] a:focus-visible,
+:root[data-contrast="high"] input:focus-visible,
+:root[data-contrast="high"] select:focus-visible,
+:root[data-contrast="high"] textarea:focus-visible,
+:root[data-contrast="high"] summary:focus-visible,
+:root[data-contrast="high"] [tabindex]:focus-visible {
+  outline: 3px solid #ffd000;
+  outline-offset: 2px;
+}
+
+/* #151 Collections bar & #152 app personal note */
+.collections-bar {
+  margin-bottom: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.app-card-note {
+  font-size: 0.8rem;
+  padding: 0.28rem 0.5rem;
+  border-left: 3px solid var(--primary);
+  background: var(--bg);
+  border-radius: 0 4px 4px 0;
+  color: var(--text);
+}
+
+/* #153 Focus / Reading mode hiding topbar */
+.shell.is-focus-mode .topbar {
+  display: none;
+}
+
+/* #154 Split view & #155 Navigation history bar */
+.app-tabs-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.6rem;
+}
+
+.app-tabs-row .tabs {
+  margin-bottom: 0;
+  flex: 1;
+}
+
+.app-content-split.is-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.app-content-secondary {
+  border-left: 1px solid var(--border);
+  padding-left: 1rem;
+}
+
+/* #161 Date-range presets & #162 Repeater */
+.date-range-presets {
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.repeater-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: flex-end;
+  padding: 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.repeater-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  flex: 1 1 120px;
+}
+
+.repeater-row-actions {
+  flex-shrink: 0;
+}
+
+/* #163 Column resize handle, #164 Sticky first col, #165 Conditional row/cell tones */
+.data-table th {
+  position: relative;
+}
+
+.col-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  user-select: none;
+}
+
+.col-resize-handle:hover {
+  background: var(--primary);
+  opacity: 0.5;
+}
+
+.data-table.is-sticky-first-col th:first-child,
+.data-table.is-sticky-first-col td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--surface);
+  box-shadow: 2px 0 4px rgba(0, 0, 0, 0.06);
+}
+
+.cell-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}
+
+.cell-badge.tone-positive {
+  border-color: #009e73;
+  color: #007a59;
+  background: color-mix(in srgb, #009e73 12%, transparent);
+}
+
+.cell-badge.tone-warning {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.cell-badge.tone-danger {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.data-table tr.row-tone-positive {
+  background: color-mix(in srgb, #009e73 7%, transparent);
+}
+
+.data-table tr.row-tone-warning {
+  background: color-mix(in srgb, var(--warn-border) 10%, transparent);
+}
+
+.data-table tr.row-tone-danger {
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+
+/* #168 Guided Markdown table popover */
+.md-table-picker {
+  position: relative;
+  display: inline-block;
+}
+
+.md-table-popover {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 10;
+  margin-top: 0.25rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
+}
+
+/* #183 Private image preview */
+.priv-preview-img {
+  max-width: 100%;
+  max-height: 60vh;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
