@@ -582,7 +582,7 @@ def validate_module_dir(mod_dir: Path) -> tuple[list[str], list[str], dict | Non
 
     try:
         manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-    except Exception as exc:
+    except (OSError, tomllib.TOMLDecodeError) as exc:
         return [f"module.toml inválido: {exc}"], warnings, None
 
     mod = manifest.get("module") or {}
@@ -843,7 +843,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
         entry = str(mod.get("entry") or "main.py")
         try:
             schema, _ = load_module_schema_in_simulator(mod_dir, entry)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — ejecuta código arbitrario de módulo de usuario
             print(f"ERROR (--dev): Falló get_ui_schema() en el simulador: {exc}", file=sys.stderr)
             return 1
         if not isinstance(schema, dict) or not isinstance(schema.get("views"), list):
@@ -1138,8 +1138,8 @@ def load_module_schema_in_simulator(mod_dir: Path, entry: str = "main.py") -> tu
                                 res = await mod_obj.run_action(str(data_action), {})
                                 if isinstance(res, dict):
                                     sample_data[vid] = res
-                            except Exception:
-                                pass
+                            except Exception as exc:  # noqa: BLE001 — acción opcional al generar preview
+                                sample_data.setdefault(f"_error_{vid}", {"error": str(exc)})
                 return schema if isinstance(schema, dict) else None
         finally:
             if inserted_path and mod_dir_str in sys.path:
@@ -1165,7 +1165,7 @@ def inspect_module_ui_schema_warnings(mod_dir: Path, entry: str, mod_meta: dict)
 
     try:
         schema, sample_data = load_module_schema_in_simulator(mod_dir, entry)
-    except Exception:
+    except Exception:  # noqa: BLE001 — degradación limpia si el módulo aún no carga en simulador
         return warns
     if not isinstance(schema, dict):
         return warns
@@ -1175,11 +1175,10 @@ def inspect_module_ui_schema_warnings(mod_dir: Path, entry: str, mod_meta: dict)
         if not isinstance(block, dict):
             return
         btype = str(block.get("type") or "")
-        if btype in ("chart", "calendar_heatmap", "funnel", "gauge"):
-            if not str(block.get("title") or "").strip():
-                warns.append(
-                    f"Accesibilidad (#300): El gráfico ({btype}) en {ctx} no tiene 'title' descriptivo para lectores de pantalla."
-                )
+        if btype in ("chart", "calendar_heatmap", "funnel", "gauge") and not str(block.get("title") or "").strip():
+            warns.append(
+                f"Accesibilidad (#300): El gráfico ({btype}) en {ctx} no tiene 'title' descriptivo para lectores de pantalla."
+            )
         if btype == "dashboard":
             for b_idx, child in enumerate(block.get("blocks") or []):
                 _check_viz_a11y(child, f"{ctx}.blocks[{b_idx}]")
@@ -1819,7 +1818,7 @@ def validate_sqlite_migrations(mod_dir: Path, entry: str = "main.py") -> tuple[l
         sys.path.insert(0, str(sdk_dir))
     try:
         from host_simulator import install_simulator  # type: ignore[import-not-found]
-    except Exception:
+    except ImportError:
         return errs, warns
 
     entry_path = (mod_dir / entry).resolve()
@@ -1857,7 +1856,7 @@ def validate_sqlite_migrations(mod_dir: Path, entry: str = "main.py") -> tuple[l
 
     try:
         asyncio.run(_run())
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — captura errores arbitrarios de init() del módulo
         warns.append(f"Migraciones SQLite (#347): No se pudo validar init() en memoria ({exc}).")
     finally:
         if inserted and mod_dir_str in sys.path:
@@ -1938,7 +1937,7 @@ def run_doctor_checks() -> dict:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
             out = (proc.stdout or proc.stderr or "").strip().splitlines()
             return proc.returncode == 0, (out[0] if out else "ok")
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             return False, str(exc)
 
     py_ok = sys.version_info >= (3, 10)
@@ -1956,7 +1955,7 @@ def run_doctor_checks() -> dict:
             arts = lock_data.get("artifacts") or []
             lock_ok = isinstance(arts, list) and len(arts) > 0
             lock_detail = f"Pyodide {lock_data.get('pyodide_version', '?')} ({len(arts)} artefactos)"
-        except Exception as exc:
+        except (OSError, json.JSONDecodeError) as exc:
             lock_detail = f"JSON inválido ({exc})"
 
     sdk_ok = (REPO_ROOT / "sdk" / "host_simulator.py").is_file()
@@ -2049,8 +2048,9 @@ def run_module_benchmark(mod_dir: Path, iterations: int = 5) -> dict:
                             await mod_obj.run_action(act_name, {})
                             elapsed = (time.perf_counter() - ta) * 1000.0
                             action_samples.setdefault(act_name, []).append(elapsed)
-                        except Exception:
-                            pass
+                        except Exception as exc:  # noqa: BLE001 — el benchmark continúa si una acción falla
+                            action_samples.setdefault(f"{act_name}:error", []).append(-1.0)
+                            _ = exc
 
     try:
         asyncio.run(_bench())
@@ -2081,7 +2081,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     mod_dir = Path(args.dir).resolve()
     try:
         res = run_module_benchmark(mod_dir, iterations=args.iterations)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — reporta fallos arbitrarios del módulo bajo benchmark
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     if getattr(args, "json", False):
@@ -2107,7 +2107,7 @@ def cmd_docs(args: argparse.Namespace) -> int:
         schema = None
         try:
             schema, _ = load_module_schema_in_simulator(mod_dir, entry)
-        except Exception:
+        except Exception:  # noqa: BLE001 — docs sigue adelante si el módulo aún no es importable
             schema = None
         md = render_user_guide_docs(manifest, schema)
     else:
@@ -2142,7 +2142,7 @@ def _format_log_line_ansi(raw_line: str, use_color: bool = True) -> str:
         }.get(lvl, "\033[36m")
         reset = "\033[0m"
         return f"\033[90m{ts}\033[0m {color}[{lvl:<5}]{reset} ({comp}) {msg}"
-    except Exception:
+    except (json.JSONDecodeError, ValueError, TypeError):
         return s
 
 
@@ -2271,7 +2271,7 @@ def cmd_sign(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    res = subprocess.run(cmd)
+    res = subprocess.run(cmd, check=False)
     if res.returncode != 0:
         return res.returncode
     print(f"Paquete firmado ✓ {sig_out} (SHA-256: {digest})")

@@ -455,7 +455,7 @@ async def run_action(action: str, payload: dict) -> dict:
         meta_raw = str(payload.get("metadata_json", "{}")).strip() or "{}"
         try:
             json.loads(meta_raw)
-        except Exception:
+        except json.JSONDecodeError:
             return {"type": "notification", "level": "error", "message": "Los metadatos JSON tienen un error de sintaxis."}
 
         res = await db.execute(
