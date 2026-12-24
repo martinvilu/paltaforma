@@ -101,6 +101,15 @@ class SimulatedHost:
         self._handles[handle] = (name, raw)
         return handle
 
+    def register_fake_folder(
+        self, folder_id: str, display_name: str, files: dict[str, str] | None = None
+    ) -> str:
+        """Fase 3 #148: Registra una carpeta persistente simulada en memoria."""
+        self._folders[folder_id] = dict(files or {})
+        self._folder_meta = getattr(self, "_folder_meta", {})
+        self._folder_meta[folder_id] = {"display_name": display_name, "read_only": False}
+        return folder_id
+
     def close(self) -> None:
         for conn in self._dbs.values():
             conn.close()
@@ -202,6 +211,47 @@ class _SimFiles:
     async def release(self, file_handle: str):
         self._sim._handles.pop(file_handle, None)
         return {"released": True}
+
+    # Fase 3 #148: Persistent folders (`pick_folder`, `folder_*`) simulation
+    async def pick_folder(self, title: str | None = None, read_only: bool = True):
+        fid = f"fld_{len(self._sim._folders) + 1}"
+        self._sim._folders[fid] = {}
+        meta = getattr(self._sim, "_folder_meta", {})
+        meta[fid] = {"display_name": title or "Carpeta simulada", "read_only": read_only}
+        self._sim._folder_meta = meta
+        return {"cancelled": False, "folder_id": fid, "display_name": meta[fid]["display_name"]}
+
+    async def folder_list(self, folder_id: str, subpath: str = ""):
+        if folder_id not in self._sim._folders:
+            raise HostError("E_NOT_FOUND", f"Carpeta '{folder_id}' no encontrada.")
+        prefix = subpath.strip("/")
+        entries = []
+        for rel_path, content in sorted(self._sim._folders[folder_id].items()):
+            if prefix and not rel_path.startswith(prefix + "/"):
+                continue
+            entries.append({"path": rel_path, "is_dir": False, "size_bytes": len(content.encode("utf-8"))})
+        return {"entries": entries}
+
+    async def folder_read_text(self, folder_id: str, rel_path: str):
+        if folder_id not in self._sim._folders:
+            raise HostError("E_NOT_FOUND", f"Carpeta '{folder_id}' no encontrada.")
+        clean = rel_path.strip("/")
+        if clean not in self._sim._folders[folder_id]:
+            raise HostError("E_NOT_FOUND", f"Archivo '{clean}' no existe en la carpeta.")
+        return {"text": self._sim._folders[folder_id][clean]}
+
+    async def folder_write_text(self, folder_id: str, rel_path: str, text: str):
+        if folder_id not in self._sim._folders:
+            raise HostError("E_NOT_FOUND", f"Carpeta '{folder_id}' no encontrada.")
+        clean = rel_path.strip("/")
+        if ".." in Path(clean).parts:
+            raise HostError("E_PERMISSION_DENIED", "Ruta inválida con '..'.")
+        self._sim._folders[folder_id][clean] = text
+        return {"written_bytes": len(text.encode("utf-8"))}
+
+    async def folder_revoke(self, folder_id: str):
+        removed = self._sim._folders.pop(folder_id, None) is not None
+        return {"revoked": removed}
 
 
 class _SimSidecar:

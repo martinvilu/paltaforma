@@ -14,12 +14,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import struct
+import subprocess
 import sys
 import tomllib
 import zipfile
 import zlib
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -396,6 +399,23 @@ if __name__ == "__main__":
     unittest.main()
 '''
     (target / "test_app.py").write_text(test_py, encoding="utf-8")
+
+    # Fase 3 #150: Generate pyrightconfig.json pointing to sdk/ for zero-config VS Code autocomplete
+    sdk_dir = REPO_ROOT / "sdk"
+    try:
+        rel_sdk = os.path.relpath(sdk_dir, target).replace("\\", "/")
+    except ValueError:
+        rel_sdk = str(sdk_dir)
+    pyright_cfg = {
+        "include": ["."],
+        "extraPaths": [rel_sdk, str(sdk_dir)],
+        "pythonVersion": "3.12",
+        "typeCheckingMode": "basic",
+    }
+    (target / "pyrightconfig.json").write_text(
+        json.dumps(pyright_cfg, indent=2) + "\n", encoding="utf-8"
+    )
+
     print(f"Módulo '{name}' (plantilla '{template}') creado en: {target}")
     print(f"Podés validarlo con: python3 scripts/paltaforma-cli.py check {target}")
     print(f"Y empaquetarlo con:  python3 scripts/paltaforma-cli.py pack {target}")
@@ -492,6 +512,27 @@ def validate_module_dir(mod_dir: Path) -> tuple[list[str], list[str], dict | Non
     if "llm" in perms or "crypto" in perms:
         errors.append("Permisos prohibidos detectados (native.llm / native.crypto no existen en paltaforma).")
 
+    # Fase 3 #147: Permission coverage check scanning Python sources for undeclared host.* calls
+    py_sources = ""
+    for pyf in sorted(mod_dir.rglob("*.py")):
+        if pyf.name.startswith("test_"):
+            continue
+        try:
+            py_sources += "\n" + pyf.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            pass
+    if py_sources:
+        if "host.net." in py_sources and "net" not in perms:
+            warnings.append("El código Python invoca host.net.* pero falta [permissions.net] en module.toml.")
+        if ("host.reports." in py_sources or "host.typst." in py_sources) and "typst" not in perms:
+            warnings.append("El código Python invoca host.reports.* pero falta [permissions.typst] en module.toml.")
+        if "host.sqlite(" in py_sources and "sqlite" not in perms:
+            warnings.append("El código Python invoca host.sqlite() pero falta [permissions.sqlite.*] en module.toml.")
+        if "host.files." in py_sources and "files" not in perms and "folders" not in perms:
+            warnings.append("El código Python invoca host.files.* pero falta [permissions.files] en module.toml.")
+        if "host.sidecar." in py_sources and "sidecar" not in perms:
+            warnings.append("El código Python invoca host.sidecar.* pero falta [permissions.sidecar] en module.toml.")
+
     # Fase 1 #50: Validate total uncompressed size & file count against host package limits
     pkg_files = iter_package_files(mod_dir)
     total_uncompressed = sum(p.stat().st_size for p in pkg_files)
@@ -584,6 +625,97 @@ def cmd_pack(args: argparse.Namespace) -> int:
     print(f"Empaquetado ✓ {out_path}")
     print(f"  Archivos: {len(pkg_files)} · Tamaño .palta: {compressed_size:,} B")
     print(f"  SHA-256:  {digest}")
+    return 0
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    """Fase 2 #97: Ejecuta los tests Python del módulo con sdk/ en PYTHONPATH."""
+    mod_dir = Path(args.dir).resolve()
+    if not mod_dir.is_dir():
+        print(f"ERROR: La carpeta '{mod_dir}' no existe.", file=sys.stderr)
+        return 1
+    env = os.environ.copy()
+    sdk_path = str(REPO_ROOT / "sdk")
+    env["PYTHONPATH"] = f"{sdk_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else sdk_path
+    proc = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(mod_dir), "-p", "test_*.py", "-v"],
+        env=env,
+        check=False,
+    )
+    return int(proc.returncode)
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    """Fase 2 #98: Inspecciona un paquete .palta mostrando manifiesto, permisos, tamaño y SHA-256."""
+    pkg_path = Path(args.file).resolve()
+    if not pkg_path.is_file():
+        print(f"ERROR: No se encontró el paquete '{pkg_path}'.", file=sys.stderr)
+        return 1
+    raw_bytes = pkg_path.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    with zipfile.ZipFile(pkg_path, "r") as zf:
+        names = zf.namelist()
+        if "module.toml" not in names:
+            print("ERROR: El paquete .palta no contiene module.toml en la raíz.", file=sys.stderr)
+            return 1
+        manifest = tomllib.loads(zf.read("module.toml").decode("utf-8"))
+        uncompressed = sum(info.file_size for info in zf.infolist())
+
+    mod = manifest.get("module") or {}
+    perms = manifest.get("permissions") or {}
+    print(f"Paquete: {pkg_path.name}")
+    print(f"  Nombre:   {mod.get('name', '?')} ({mod.get('id', '?')}) v{mod.get('version', '?')}")
+    print(f"  Resumen:  {mod.get('summary', '')}")
+    print(f"  Tamaño:   {len(raw_bytes):,} B comprimido · {uncompressed:,} B descomprimido · {len(names)} archivo(s)")
+    print(f"  SHA-256:  {digest}")
+    print(f"  Permisos: {', '.join(sorted(perms.keys())) or 'ninguno (solo local)'}")
+    return 0
+
+
+def cmd_registry(args: argparse.Namespace) -> int:
+    """Fase 3 #146: Genera un archivo registry.json (y opcionalmente firma minisign) desde una carpeta de .palta."""
+    src_dir = Path(args.dir).resolve()
+    if not src_dir.is_dir():
+        print(f"ERROR: La carpeta '{src_dir}' no existe.", file=sys.stderr)
+        return 1
+    base_url = (args.base_url or "https://ejemplo.org/paltapps").rstrip("/")
+    entries = []
+    for pkg in sorted(src_dir.glob("*.palta")):
+        raw = pkg.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        with zipfile.ZipFile(pkg, "r") as zf:
+            if "module.toml" not in zf.namelist():
+                continue
+            manifest = tomllib.loads(zf.read("module.toml").decode("utf-8"))
+        mod = manifest.get("module") or {}
+        entries.append(
+            {
+                "module_id": mod.get("id", ""),
+                "name": mod.get("name", pkg.stem),
+                "summary": mod.get("summary", ""),
+                "version": mod.get("version", "0.1.0"),
+                "category": mod.get("category", "General"),
+                "min_host_version": mod.get("min_host_version", "0.3.0"),
+                "download_url": f"{base_url}/{pkg.name}",
+                "sha256": digest,
+                "size_bytes": len(raw),
+            }
+        )
+    registry = {
+        "schema_version": 1,
+        "published_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "modules": entries,
+    }
+    out_path = Path(args.out).resolve() if args.out else (src_dir / "registry.json")
+    out_path.write_text(json.dumps(registry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Catálogo generado ✓ {out_path} ({len(entries)} paquete(s))")
+    if args.sign_key:
+        proc = subprocess.run(
+            ["minisign", "-Sm", str(out_path), "-s", str(Path(args.sign_key).resolve())],
+            check=False,
+        )
+        if proc.returncode != 0:
+            print("AVISO: No se pudo firmar automáticamente con minisign.", file=sys.stderr)
     return 0
 
 
@@ -689,6 +821,21 @@ def main(argv: list[str] | None = None) -> int:
     p_pack.add_argument("dir", help="Carpeta del módulo a empaquetar.")
     p_pack.add_argument("--out", help="Ruta del archivo .palta de salida (opcional).")
     p_pack.set_defaults(func=cmd_pack)
+
+    p_test = sub.add_parser("test", help="Ejecutar los tests Python del módulo con el simulador host_simulator.")
+    p_test.add_argument("dir", help="Carpeta del módulo con archivos test_*.py.")
+    p_test.set_defaults(func=cmd_test)
+
+    p_inspect = sub.add_parser("inspect", help="Mostrar manifiesto, permisos, tamaño y SHA-256 de un .palta.")
+    p_inspect.add_argument("file", help="Ruta al archivo .palta.")
+    p_inspect.set_defaults(func=cmd_inspect)
+
+    p_reg = sub.add_parser("registry", help="Generar catálogo registry.json (y opcionalmente firmar con minisign).")
+    p_reg.add_argument("dir", help="Carpeta con archivos .palta.")
+    p_reg.add_argument("--out", help="Archivo registry.json de salida.")
+    p_reg.add_argument("--base-url", help="URL base HTTPS para los enlaces download_url.")
+    p_reg.add_argument("--sign-key", help="Clave secreta minisign opcional para generar .minisig.")
+    p_reg.set_defaults(func=cmd_registry)
 
     p_docs = sub.add_parser("docs", help="Generar ficha técnica Markdown desde module.toml.")
     p_docs.add_argument("dir", help="Carpeta del módulo.")

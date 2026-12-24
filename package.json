@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
+    "verify:all": "npm run build && npm test && (cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --lib) && python3 -m unittest sdk/test_simulator.py && python3 -c \"import glob, subprocess, sys; [sys.exit(rc) for d in sorted(glob.glob('examples/*/')) if (rc := subprocess.call([sys.executable, 'scripts/paltaforma-cli.py', 'check', d])) != 0]\"",
     "pack:examples": "python3 scripts/package-app.py --all",
     "pack:app": "python3 scripts/package-app.py",
     "build:pages": "python3 scripts/build-pages-directory.py",
