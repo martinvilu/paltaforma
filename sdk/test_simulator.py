@@ -454,6 +454,90 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             self.assertIn("preview_xlsx", sdk_md)
             self.assertIn("host.exchange", sdk_md)
 
+    def test_fase5_ast_security_strict_example_manifest_zip_and_error_injection(self):
+        import io
+        import tomllib
+        import zipfile
+
+        # #235 & #250: preview_zip + fault/error injection in host_simulator
+        async def run_sim():
+            with install_simulator() as sim:
+                import host
+
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as zf:
+                    zf.writestr("datos/a.csv", "x,y\n1,2\n")
+                    zf.writestr("readme.txt", "hola")
+                sim.register_fake_file("fh_zip", "lote.zip", buf.getvalue())
+                prev = await host.files.preview_zip("fh_zip")
+                self.assertEqual(prev["entry_count"], 2)
+                self.assertEqual(prev["suspicious_paths"], 0)
+
+                sim.inject_error("net", "E_OFFLINE", "Sin señal simulada", once=True)
+                with self.assertRaises(host.HostError) as ctx:
+                    await host.net.get("https://ejemplo.org/api")
+                self.assertEqual(ctx.exception.code, "E_OFFLINE")
+
+                sim.inject_error("sqlite", "E_QUOTA_EXCEEDED", "Cuota llena", once=True)
+                with self.assertRaises(host.HostError) as ctx2:
+                    await host.sqlite("principal").execute("SELECT 1")
+                self.assertEqual(ctx2.exception.code, "E_QUOTA_EXCEEDED")
+
+        asyncio.run(run_sim())
+
+        cli = REPO_ROOT / "scripts" / "paltaforma-cli.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            # #249: example-manifest emits valid TOML with all documented sections
+            ex_path = Path(tmp) / "module.example.toml"
+            r_ex = subprocess.run(
+                [sys.executable, str(cli), "example-manifest", "--out", str(ex_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_ex.returncode, 0, r_ex.stderr)
+            parsed = tomllib.loads(ex_path.read_text(encoding="utf-8"))
+            self.assertIn("module", parsed)
+            self.assertIn("permissions", parsed)
+            self.assertIn("exchange", parsed)
+
+            # #246 & #247: Static AST security warnings + --strict exits non-zero
+            mod_dir = Path(tmp) / "app-sec"
+            subprocess.run(
+                [sys.executable, str(cli), "new", "App Sec", "--dir", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            # Clean scaffold passes --strict
+            r_ok = subprocess.run(
+                [sys.executable, str(cli), "check", "--strict", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+            # Inject unsafe patterns -> warnings trigger and --strict fails
+            unsafe_py = (mod_dir / "main.py").read_text(encoding="utf-8") + (
+                "\nimport urllib.request\n"
+                "async def bad(db, name):\n"
+                "    eval('1+1')\n"
+                "    await db.query(f'SELECT * FROM t WHERE x = {name}')\n"
+            )
+            (mod_dir / "main.py").write_text(unsafe_py, encoding="utf-8")
+            r_strict = subprocess.run(
+                [sys.executable, str(cli), "check", "--strict", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(r_strict.returncode, 0)
+            self.assertIn("Seguridad (#246)", r_strict.stdout)
+            self.assertIn("eval", r_strict.stdout)
+            self.assertIn("urllib", r_strict.stdout)
+            self.assertIn("concatena SQL", r_strict.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

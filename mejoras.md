@@ -5,7 +5,7 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 > [!NOTE]
 > Las **100 mejoras QoL iniciales (`v0.3.0`)** fueron completadas en su totalidad (`100 / 100`, commit `f51e1bc`). Este nuevo ledger parte de esa base consolidada y define los próximos **500 refinamientos** respetando siempre las invariantes de seguridad de `paltaforma` (sin `native.llm`, sin `native.crypto`, sin SVG inline no confiable en el DOM del shell y sin exponer rutas absolutas del SO a Python).
 
-## Progreso General del Ledger: **200 / 500** (40%)
+## Progreso General del Ledger: **250 / 500** (50%)
 
 ### Resumen por Fase (Prioridad de Ejecución)
 
@@ -15,7 +15,7 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 | **Fase 2** | Productividad con teclado y flujos rápidos | 51–100 | Crítica (P0) | 50 / 50 | Completada |
 | **Fase 3** | Tablas, formularios y carga masiva inteligente | 101–150 | Alta (P1) | 50 / 50 | Completada |
 | **Fase 4** | Redacción avanzada y análisis visual | 151–200 | Alta (P1) | 50 / 50 | Completada |
-| **Fase 5** | Seguridad cotidiana, perfiles y resiliencia de datos | 201–250 | Alta (P1) | 0 / 50 | Pendiente |
+| **Fase 5** | Seguridad cotidiana, perfiles y resiliencia de datos | 201–250 | Alta (P1) | 50 / 50 | Completada |
 | **Fase 6** | Impresión profesional, Typst y reportes complejos | 251–300 | Media-Alta (P2) | 0 / 50 | Pendiente |
 | **Fase 7** | Flujos documentales, archivos y trabajo offline | 301–350 | Media-Alta (P2) | 0 / 50 | Pendiente |
 | **Fase 8** | Accesibilidad profunda, ergonomía e internacionalización | 351–400 | Media (P3) | 0 / 50 | Pendiente |
@@ -26,16 +26,16 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 | Tipo | Código | Ítems por Fase | Total | Progreso |
 | --- | --- | --- | --- | --- |
-| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 20 / 50 |
-| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 20 / 50 |
-| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 20 / 50 |
-| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 20 / 50 |
-| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 20 / 50 |
-| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 20 / 50 |
-| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 20 / 50 |
-| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 20 / 50 |
-| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 20 / 50 |
-| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 20 / 50 |
+| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 25 / 50 |
+| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 25 / 50 |
+| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 25 / 50 |
+| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 25 / 50 |
+| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 25 / 50 |
+| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 25 / 50 |
+| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 25 / 50 |
+| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 25 / 50 |
+| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 25 / 50 |
+| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 25 / 50 |
 
 ---
 
@@ -415,97 +415,97 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 ---
 
-## Fase 5 — Seguridad cotidiana, perfiles y resiliencia de datos (201–250) — **0 / 50** (Prioridad: P1 Alta)
+## Fase 5 — Seguridad cotidiana, perfiles y resiliencia de datos (201–250) — **50 / 50** (Prioridad: P1 Alta)
 
 ### 1. Shell, Lanzador y Navegación (`Shell`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 201 | `[ ]` | Bloqueo rápido de pantalla por inactividad o botón (`Ctrl+L`) | Ocultar el contenido sensible de la app activa tras un telón de privacidad sin cerrar Workers. | P1 | Medio |
-| 202 | `[ ]` | Confirmación visual diferenciada al instalar apps con `native.sidecar` o `allow_local_http` | Resaltar en naranja los permisos de mayor impacto en el modal de consentimiento. | P1 | Bajo |
-| 203 | `[ ]` | Resumen de «Qué cambió» entre versión instalada y paquete nuevo al actualizar | Comparar permisos agregados, quitados y versión antes de confirmar la actualización. | P1 | Medio |
-| 204 | `[ ]` | Deshacer ocultamiento de avisos descartados desde Preferencias | Botón «Restablecer avisos y recordatorios» para volver a ver sugerencias ocultadas. | P1 | Bajo |
-| 205 | `[ ]` | Mostrar barra de color sutil superior del perfil activo | Distinguir inmediatamente si estás cargando datos en «Personal» (verde) o «Estudio» (azul). | P1 | Bajo |
+| 201 | `[x]` | Bloqueo rápido de pantalla por inactividad o botón (`Ctrl+L`) | Ocultar el contenido sensible de la app activa tras un telón de privacidad sin cerrar Workers. | P1 | Medio |
+| 202 | `[x]` | Confirmación visual diferenciada al instalar apps con `native.sidecar` o `allow_local_http` | Resaltar en naranja los permisos de mayor impacto en el modal de consentimiento. | P1 | Bajo |
+| 203 | `[x]` | Resumen de «Qué cambió» entre versión instalada y paquete nuevo al actualizar | Comparar permisos agregados, quitados y versión antes de confirmar la actualización. | P1 | Medio |
+| 204 | `[x]` | Deshacer ocultamiento de avisos descartados desde Preferencias | Botón «Restablecer avisos y recordatorios» para volver a ver sugerencias ocultadas. | P1 | Bajo |
+| 205 | `[x]` | Mostrar barra de color sutil superior del perfil activo | Distinguir inmediatamente si estás cargando datos en «Personal» (verde) o «Estudio» (azul). | P1 | Bajo |
 
 ### 2. Paleta `Ctrl+K`, Atajos y Bandeja (`Atajos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 206 | `[ ]` | Historial de últimos 5 enlaces `paltaforma://` recibidos | Revisar en Ajustes o `Ctrl+K` qué enlaces externos abrieron la app y si fueron aprobados. | P1 | Bajo |
-| 207 | `[ ]` | Opción «Recordar confianza para esta acción `paltaforma://`» | Evitar confirmar enlaces repetitivos locales generados por tus propios accesos directos. | P1 | Medio |
-| 208 | `[ ]` | Bloquear pantalla desde el menú del System Tray | Activar el telón de privacidad al alejarte del escritorio con un clic en la bandeja. | P1 | Bajo |
-| 209 | `[ ]` | Crear acceso directo para abrir directamente en «Modo seguro» | Flag opcional al crear `.desktop`/`.url` para consultas de solo lectura. | P1 | Bajo |
-| 210 | `[ ]` | Indicador en la bandeja si el modo sin conexión está activo | Mostrar `(Offline)` en el tooltip del tray cuando cortaste la red globalmente. | P1 | Bajo |
+| 206 | `[x]` | Historial de últimos 5 enlaces `paltaforma://` recibidos | Revisar en Ajustes o `Ctrl+K` qué enlaces externos abrieron la app y si fueron aprobados. | P1 | Bajo |
+| 207 | `[x]` | Opción «Recordar confianza para esta acción `paltaforma://`» | Evitar confirmar enlaces repetitivos locales generados por tus propios accesos directos. | P1 | Medio |
+| 208 | `[x]` | Bloquear pantalla desde el menú del System Tray | Activar el telón de privacidad al alejarte del escritorio con un clic en la bandeja. | P1 | Bajo |
+| 209 | `[x]` | Crear acceso directo para abrir directamente en «Modo seguro» | Flag opcional al crear `.desktop`/`.url` para consultas de solo lectura. | P1 | Bajo |
+| 210 | `[x]` | Indicador en la bandeja si el modo sin conexión está activo | Mostrar `(Offline)` en el tooltip del tray cuando cortaste la red globalmente. | P1 | Bajo |
 
 ### 3. Controles, Formularios y Tablas (`Controles`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 211 | `[ ]` | Confirmación inline para acciones destructivas por fila (`confirm: true`) | En `row_actions` (ej. «Eliminar»), pedir segundo clic o confirmación antes de invocar a Python. | P1 | Bajo |
-| 212 | `[ ]` | Soporte de máscara de privacidad en columnas sensibles (`masked: true`) | Mostrar `•••• 4821` con botón ojito para revelar temporalmente CUIT, CBU o teléfonos. | P1 | Bajo |
-| 213 | `[ ]` | Validación cruzada declarativa entre campos (`x-greater-than`, `x-matches`) | Validar que «Fecha hasta >= Fecha desde» o «Confirmación == Valor» directo en el shell. | P1 | Medio |
-| 214 | `[ ]` | Deshacer borrado reciente (*undo toast*) cooperativo | Mostrar botón «Deshacer» durante 6 segundos cuando Python devuelve `undo_action`. | P1 | Medio |
-| 215 | `[ ]` | Exportar tabla visible en formato Markdown además de CSV | Copiar o guardar la tabla filtrada lista para pegar en documentos o correos. | P1 | Bajo |
+| 211 | `[x]` | Confirmación inline para acciones destructivas por fila (`confirm: true`) | En `row_actions` (ej. «Eliminar»), pedir segundo clic o confirmación antes de invocar a Python. | P1 | Bajo |
+| 212 | `[x]` | Soporte de máscara de privacidad en columnas sensibles (`masked: true`) | Mostrar `•••• 4821` con botón ojito para revelar temporalmente CUIT, CBU o teléfonos. | P1 | Bajo |
+| 213 | `[x]` | Validación cruzada declarativa entre campos (`x-greater-than`, `x-matches`) | Validar que «Fecha hasta >= Fecha desde» o «Confirmación == Valor» directo en el shell. | P1 | Medio |
+| 214 | `[x]` | Deshacer borrado reciente (*undo toast*) cooperativo | Mostrar botón «Deshacer» durante 6 segundos cuando Python devuelve `undo_action`. | P1 | Medio |
+| 215 | `[x]` | Exportar tabla visible en formato Markdown además de CSV | Copiar o guardar la tabla filtrada lista para pegar en documentos o correos. | P1 | Bajo |
 
 ### 4. Markdown, Redacción y Visualización (`Visualización`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 216 | `[ ]` | Historial de borradores recientes de `markdown-editor` en sesión | Recuperar el texto anterior si borraste por accidente un párrafo entero. | P1 | Bajo |
-| 217 | `[ ]` | Resaltado de diferencias (*diff*) visual entre dos textos Markdown | Nuevo bloque declarativo `diff` para comparar versiones de contratos, notas o plantillas. | P1 | Medio |
-| 218 | `[ ]` | Gráfico tipo *sparkline* compacto dentro de tarjetas KPI | Mostrar la evolución de los últimos 7–30 períodos en miniatura dentro de cada KPI. | P1 | Medio |
-| 219 | `[ ]` | Anotaciones textuales sobre fechas puntuales en gráficos de línea | Marcar eventos relevantes («Cambio de tarifa», «Cierre trimestral») sobre el eje X. | P1 | Medio |
-| 220 | `[ ]` | Copiar resumen textual automático de un dashboard | Botón «Copiar resumen» que convierte KPIs y tablas clave en un texto listo para compartir. | P1 | Bajo |
+| 216 | `[x]` | Historial de borradores recientes de `markdown-editor` en sesión | Recuperar el texto anterior si borraste por accidente un párrafo entero. | P1 | Bajo |
+| 217 | `[x]` | Resaltado de diferencias (*diff*) visual entre dos textos Markdown | Nuevo bloque declarativo `diff` para comparar versiones de contratos, notas o plantillas. | P1 | Medio |
+| 218 | `[x]` | Gráfico tipo *sparkline* compacto dentro de tarjetas KPI | Mostrar la evolución de los últimos 7–30 períodos en miniatura dentro de cada KPI. | P1 | Medio |
+| 219 | `[x]` | Anotaciones textuales sobre fechas puntuales en gráficos de línea | Marcar eventos relevantes («Cambio de tarifa», «Cierre trimestral») sobre el eje X. | P1 | Medio |
+| 220 | `[x]` | Copiar resumen textual automático de un dashboard | Botón «Copiar resumen» que convierte KPIs y tablas clave en un texto listo para compartir. | P1 | Bajo |
 
 ### 5. Perfiles, SQLite y Respaldos `.appbackup` (`Datos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 221 | `[ ]` | Cifrado opcional para los respaldos automáticos rotativos | Guardar la clave de auto-respaldo en el llavero del SO (`keyring`) sin escribirla en `settings.json`. | P1 | Medio |
-| 222 | `[ ]` | Verificar automáticamente la salud del último `.appbackup` automático | Mostrar fecha y estado `OK ✓` del último respaldo rotativo en «Mis datos». | P1 | Bajo |
-| 223 | `[ ]` | Reemplazar contraseña de un `.appbackup` sin restaurarlo | Utilidad en «Mis datos» para recifrar un respaldo existente con una contraseña nueva. | P1 | Medio |
-| 224 | `[ ]` | Clonar solo la estructura (esquema vacío) al duplicar un perfil | Opción en «Gestionar perfiles» para iniciar un nuevo año fiscal conservando ajustes pero sin movimientos. | P1 | Medio |
-| 225 | `[ ]` | Exportar inventario de perfiles y cuotas en JSON | Obtener un resumen auditable del almacenamiento de todas las apps instaladas. | P1 | Bajo |
+| 221 | `[x]` | Cifrado opcional para los respaldos automáticos rotativos | Guardar la clave de auto-respaldo en el llavero del SO (`keyring`) sin escribirla en `settings.json`. | P1 | Medio |
+| 222 | `[x]` | Verificar automáticamente la salud del último `.appbackup` automático | Mostrar fecha y estado `OK ✓` del último respaldo rotativo en «Mis datos». | P1 | Bajo |
+| 223 | `[x]` | Reemplazar contraseña de un `.appbackup` sin restaurarlo | Utilidad en «Mis datos» para recifrar un respaldo existente con una contraseña nueva. | P1 | Medio |
+| 224 | `[x]` | Clonar solo la estructura (esquema vacío) al duplicar un perfil | Opción en «Gestionar perfiles» para iniciar un nuevo año fiscal conservando ajustes pero sin movimientos. | P1 | Medio |
+| 225 | `[x]` | Exportar inventario de perfiles y cuotas en JSON | Obtener un resumen auditable del almacenamiento de todas las apps instaladas. | P1 | Bajo |
 
 ### 6. Typst, Plantillas, Vista Previa e Impresión (`Typst`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 226 | `[ ]` | Marca de agua personalizada (texto libre + opacidad) | Además de `BORRADOR`/`COPIA`/`CONFIDENCIAL`, permitir escribir un texto propio (ej. «USO INTERNO»). | P1 | Bajo |
-| 227 | `[ ]` | Numeración configurable («Página X de Y» o sin numeración) | Opción directa en el modal de membrete e impresión. | P1 | Bajo |
-| 228 | `[ ]` | Firma gráfica de pie (imagen PNG/SVG sanitizada en slot `signature`) | Cargar firma escaneada del titular en `print_profile.json` igual que el logo. | P1 | Medio |
-| 229 | `[ ]` | Vista previa en escala de grises simulada | Verificar cómo se verá un reporte con gráficos al imprimirse en impresora láser blanco y negro. | P1 | Bajo |
-| 230 | `[ ]` | Verificar fuentes faltantes o glifos no soportados antes de exportar PDF | Advertir si el texto contiene emojis o símbolos ausentes en la fuente embebida. | P1 | Medio |
+| 226 | `[x]` | Marca de agua personalizada (texto libre + opacidad) | Además de `BORRADOR`/`COPIA`/`CONFIDENCIAL`, permitir escribir un texto propio (ej. «USO INTERNO»). | P1 | Bajo |
+| 227 | `[x]` | Numeración configurable («Página X de Y» o sin numeración) | Opción directa en el modal de membrete e impresión. | P1 | Bajo |
+| 228 | `[x]` | Firma gráfica de pie (imagen PNG/SVG sanitizada en slot `signature`) | Cargar firma escaneada del titular en `print_profile.json` igual que el logo. | P1 | Medio |
+| 229 | `[x]` | Vista previa en escala de grises simulada | Verificar cómo se verá un reporte con gráficos al imprimirse en impresora láser blanco y negro. | P1 | Bajo |
+| 230 | `[x]` | Verificar fuentes faltantes o glifos no soportados antes de exportar PDF | Advertir si el texto contiene emojis o símbolos ausentes en la fuente embebida. | P1 | Medio |
 
 ### 7. Archivos, Carpetas `folder_id` y Drag & Drop (`Archivos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 231 | `[ ]` | Aviso de sobrescritura clara en `folder_write_text` | Mostrar en el historial si una app sobrescribió un archivo existente dentro de una carpeta `folder_id`. | P1 | Bajo |
-| 232 | `[ ]` | Límite configurable de cuota por carpeta persistente (alerta de escritura masiva) | Notificar si una app escribe > 50 archivos en un minuto dentro de una carpeta autorizada. | P1 | Medio |
-| 233 | `[ ]` | Ver SHA-256 de cualquier archivo privado desde «Mis datos» | Verificar integridad de comprobantes o documentos adjuntos importantes. | P1 | Bajo |
-| 234 | `[ ]` | Limpieza de archivos temporales de exportación PDF tras cerrar | Purgar PDFs temporales generados para la cola de impresión al salir del host. | P1 | Bajo |
-| 235 | `[ ]` | Vista previa de estructura de `.zip` si una app habilita lectura `.zip` | Mostrar listado de nombres internos antes de procesar archivos comprimidos. | P1 | Medio |
+| 231 | `[x]` | Aviso de sobrescritura clara en `folder_write_text` | Mostrar en el historial si una app sobrescribió un archivo existente dentro de una carpeta `folder_id`. | P1 | Bajo |
+| 232 | `[x]` | Límite configurable de cuota por carpeta persistente (alerta de escritura masiva) | Notificar si una app escribe > 50 archivos en un minuto dentro de una carpeta autorizada. | P1 | Medio |
+| 233 | `[x]` | Ver SHA-256 de cualquier archivo privado desde «Mis datos» | Verificar integridad de comprobantes o documentos adjuntos importantes. | P1 | Bajo |
+| 234 | `[x]` | Limpieza de archivos temporales de exportación PDF tras cerrar | Purgar PDFs temporales generados para la cola de impresión al salir del host. | P1 | Bajo |
+| 235 | `[x]` | Vista previa de estructura de `.zip` si una app habilita lectura `.zip` | Mostrar listado de nombres internos antes de procesar archivos comprimidos. | P1 | Medio |
 
 ### 8. Red, Offline, Llavero y Privacidad (`Red`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 236 | `[ ]` | Aviso visual si el llavero del SO no está disponible (entorno headless/Linux sin Secret Service) | Explicar claramente cómo habilitar `gnome-keyring`/`kwallet` sin fallar silenciosamente. | P1 | Bajo |
-| 237 | `[ ]` | Rotación guiada de credenciales con fecha de último cambio | Guardar solo la fecha de actualización (nunca el secreto) para recordar rotar API keys viejas. | P1 | Bajo |
-| 238 | `[ ]` | Desglose de headers sanitizados en modo diagnóstico de red | Confirmar qué cabecera `auth_profile` se inyectó (sin su valor) para depurar errores `401`/`403`. | P1 | Bajo |
-| 239 | `[ ]` | Bloqueo temporal de red por aplicación individual | Interruptor «Sin conexión solo para esta app» dentro de Ajustes de la aplicación. | P1 | Medio |
-| 240 | `[ ]` | Indicador de redirecciones seguidas en el log de auditoría | Mostrar si una petición siguió 1–5 saltos HTTPS y cuál fue el host final. | P1 | Bajo |
+| 236 | `[x]` | Aviso visual si el llavero del SO no está disponible (entorno headless/Linux sin Secret Service) | Explicar claramente cómo habilitar `gnome-keyring`/`kwallet` sin fallar silenciosamente. | P1 | Bajo |
+| 237 | `[x]` | Rotación guiada de credenciales con fecha de último cambio | Guardar solo la fecha de actualización (nunca el secreto) para recordar rotar API keys viejas. | P1 | Bajo |
+| 238 | `[x]` | Desglose de headers sanitizados en modo diagnóstico de red | Confirmar qué cabecera `auth_profile` se inyectó (sin su valor) para depurar errores `401`/`403`. | P1 | Bajo |
+| 239 | `[x]` | Bloqueo temporal de red por aplicación individual | Interruptor «Sin conexión solo para esta app» dentro de Ajustes de la aplicación. | P1 | Medio |
+| 240 | `[x]` | Indicador de redirecciones seguidas en el log de auditoría | Mostrar si una petición siguió 1–5 saltos HTTPS y cuál fue el host final. | P1 | Bajo |
 
 ### 9. Rendimiento, Recuperación y Accesibilidad (`Estabilidad`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 241 | `[ ]` | Modo de bajo consumo de memoria (1 solo Worker activo) | Toggle rápido en Preferencias para notebooks con 4 GB de RAM. | P1 | Bajo |
-| 242 | `[ ]` | Visor integrado de `logs/host.log` dentro de la app | Leer las últimas 200 líneas del log rotativo con filtro por nivel (`info`/`warn`/`error`) sin salir del shell. | P1 | Medio |
-| 243 | `[ ]` | Botón «Reiniciar todos los Workers» en Preferencias | Recargar limpiamente el entorno sin cerrar la ventana principal de `paltaforma`. | P1 | Bajo |
-| 244 | `[ ]` | Guardar y restaurar el tamaño de los modales anchos si el usuario tiene pantalla chica | Adaptar márgenes y alto máximo de `.dialog-wide` en resoluciones 1280×720 o menores. | P1 | Bajo |
-| 245 | `[ ]` | Comprobación de integridad del runtime Pyodide bajo demanda | Botón «Verificar archivos de Pyodide (SHA-256)» y reparar solo los archivos dañados. | P1 | Bajo |
+| 241 | `[x]` | Modo de bajo consumo de memoria (1 solo Worker activo) | Toggle rápido en Preferencias para notebooks con 4 GB de RAM. | P1 | Bajo |
+| 242 | `[x]` | Visor integrado de `logs/host.log` dentro de la app | Leer las últimas 200 líneas del log rotativo con filtro por nivel (`info`/`warn`/`error`) sin salir del shell. | P1 | Medio |
+| 243 | `[x]` | Botón «Reiniciar todos los Workers» en Preferencias | Recargar limpiamente el entorno sin cerrar la ventana principal de `paltaforma`. | P1 | Bajo |
+| 244 | `[x]` | Guardar y restaurar el tamaño de los modales anchos si el usuario tiene pantalla chica | Adaptar márgenes y alto máximo de `.dialog-wide` en resoluciones 1280×720 o menores. | P1 | Bajo |
+| 245 | `[x]` | Comprobación de integridad del runtime Pyodide bajo demanda | Botón «Verificar archivos de Pyodide (SHA-256)» y reparar solo los archivos dañados. | P1 | Bajo |
 
 ### 10. DX, CLI, SDK Python y Ecosistema (`DX`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 246 | `[ ]` | Validador de seguridad estática para `main.py` en `paltaforma check` | Advertir sobre uso de `eval`, `exec`, `urllib` directo o SQL concatenado por f-string. | P1 | Medio |
-| 247 | `[ ]` | Modo `--strict` en `paltaforma check` para pipelines de CI/CD | Convertir advertencias (falta ícono, falta categoría, sin tests) en código de salida distinto de 0. | P1 | Bajo |
-| 248 | `[ ]` | Asistente de prueba para sidecars desde Preferencias | Enviar un RPC `ping` de prueba al sidecar registrado y mostrar la respuesta NDJSON + tiempo. | P1 | Bajo |
-| 249 | `[ ]` | Exportar ejemplos de `module.toml` comentados desde `paltaforma-cli.py` | Subcomando `paltaforma example-manifest` con todas las secciones válidas documentadas. | P1 | Bajo |
-| 250 | `[ ]` | Simulador de errores de cuota/red en `host_simulator.py` | Permitir inyectar `E_OFFLINE`, `E_QUOTA_EXCEEDED` o `E_PERMISSION_DENIED` para testear resiliencia. | P1 | Bajo |
+| 246 | `[x]` | Validador de seguridad estática para `main.py` en `paltaforma check` | Advertir sobre uso de `eval`, `exec`, `urllib` directo o SQL concatenado por f-string. | P1 | Medio |
+| 247 | `[x]` | Modo `--strict` en `paltaforma check` para pipelines de CI/CD | Convertir advertencias (falta ícono, falta categoría, sin tests) en código de salida distinto de 0. | P1 | Bajo |
+| 248 | `[x]` | Asistente de prueba para sidecars desde Preferencias | Enviar un RPC `ping` de prueba al sidecar registrado y mostrar la respuesta NDJSON + tiempo. | P1 | Bajo |
+| 249 | `[x]` | Exportar ejemplos de `module.toml` comentados desde `paltaforma-cli.py` | Subcomando `paltaforma example-manifest` con todas las secciones válidas documentadas. | P1 | Bajo |
+| 250 | `[x]` | Simulador de errores de cuota/red en `host_simulator.py` | Permitir inyectar `E_OFFLINE`, `E_QUOTA_EXCEEDED` o `E_PERMISSION_DENIED` para testear resiliencia. | P1 | Bajo |
 
 ---
 
