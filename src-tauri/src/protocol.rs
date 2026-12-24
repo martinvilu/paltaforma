@@ -42,7 +42,7 @@ fn respond_error(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(CONTENT_SECURITY_POLICY, WORKER_CSP_HEADER)
         .body(msg.as_bytes().to_vec())
-        .unwrap()
+        .unwrap_or_else(|_| Response::new(msg.as_bytes().to_vec()))
 }
 
 /// Resolves and reads a runtime asset path with strict canonical containment.
@@ -115,7 +115,9 @@ pub fn handle_runtime_request(
             .header(CONTENT_SECURITY_POLICY, WORKER_CSP_HEADER)
             .header("Access-Control-Allow-Origin", "*")
             .body(bytes)
-            .unwrap(),
+            .unwrap_or_else(|_| {
+                respond_error(StatusCode::INTERNAL_SERVER_ERROR, "Respuesta inválida.")
+            }),
         Err((status, msg)) => respond_error(status, msg),
     }
 }

@@ -568,7 +568,7 @@ impl ExchangeLimiter {
 
     pub fn check_and_record(&self, link_id: &str) -> HostResult<()> {
         let now = Instant::now();
-        let mut map = self.hits.lock().unwrap();
+        let mut map = self.hits.lock().unwrap_or_else(|e| e.into_inner());
         let queue = map.entry(link_id.to_string()).or_default();
         while let Some(&front) = queue.front() {
             if now.duration_since(front) >= self.window {

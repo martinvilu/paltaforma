@@ -334,7 +334,7 @@ impl NetLimiter {
     }
 
     fn module_sem(&self, module_id: &str) -> Arc<Semaphore> {
-        let mut map = self.per_module.lock().unwrap();
+        let mut map = self.per_module.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(module_id.to_string())
             .or_insert_with(|| Arc::new(Semaphore::new(PER_MODULE_CONCURRENCY)))
             .clone()
@@ -346,7 +346,7 @@ impl NetLimiter {
         profile_id: &str,
         host: &str,
     ) -> HostResult<()> {
-        let mut map = self.rate_buckets.lock().unwrap();
+        let mut map = self.rate_buckets.lock().unwrap_or_else(|e| e.into_inner());
         let bucket = map
             .entry((
                 module_id.to_string(),
@@ -376,7 +376,7 @@ impl NetLimiter {
         module_id: &str,
         profile_id: &str,
     ) -> Vec<RateLimitHostStatus> {
-        let map = self.rate_buckets.lock().unwrap();
+        let map = self.rate_buckets.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<RateLimitHostStatus> = map
             .iter()
             .filter(|((m, p, _), _)| m == module_id && p == profile_id)
@@ -391,7 +391,7 @@ impl NetLimiter {
     }
 
     pub fn record_audit(&self, entry: NetAuditEntry) {
-        let mut log = self.audit_log.lock().unwrap();
+        let mut log = self.audit_log.lock().unwrap_or_else(|e| e.into_inner());
         if log.len() >= MAX_AUDIT_ENTRIES {
             log.pop_front();
         }
@@ -409,7 +409,7 @@ impl NetLimiter {
     }
 
     pub fn recent_audit(&self, module_id: Option<&str>) -> Vec<NetAuditEntry> {
-        let log = self.audit_log.lock().unwrap();
+        let log = self.audit_log.lock().unwrap_or_else(|e| e.into_inner());
         log.iter()
             .rev()
             .filter(|e| module_id.is_none_or(|m| e.module_id == m))
@@ -419,7 +419,7 @@ impl NetLimiter {
 
     /// Fase 6 #286: Records a retryable request that could not run while offline.
     pub fn enqueue_offline_retry(&self, entry: OfflineQueueEntry) {
-        let mut q = self.offline_queue.lock().unwrap();
+        let mut q = self.offline_queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= 100 {
             q.pop_front();
         }
@@ -427,7 +427,7 @@ impl NetLimiter {
     }
 
     pub fn list_offline_queue(&self, module_id: Option<&str>) -> Vec<OfflineQueueEntry> {
-        let q = self.offline_queue.lock().unwrap();
+        let q = self.offline_queue.lock().unwrap_or_else(|e| e.into_inner());
         q.iter()
             .rev()
             .filter(|e| module_id.is_none_or(|m| e.module_id == m))
@@ -436,7 +436,7 @@ impl NetLimiter {
     }
 
     pub fn clear_offline_queue(&self, module_id: Option<&str>) -> usize {
-        let mut q = self.offline_queue.lock().unwrap();
+        let mut q = self.offline_queue.lock().unwrap_or_else(|e| e.into_inner());
         let before = q.len();
         if let Some(m) = module_id {
             q.retain(|e| e.module_id != m);
@@ -506,7 +506,7 @@ impl NetLimiter {
         let session_hosts: Vec<String> = self
             .session_approved_hosts
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|(m, _)| m == module_id)
             .map(|(_, h)| h.clone())
@@ -527,7 +527,7 @@ impl NetLimiter {
     }
 
     pub fn clear_audit(&self, module_id: Option<&str>) {
-        let mut log = self.audit_log.lock().unwrap();
+        let mut log = self.audit_log.lock().unwrap_or_else(|e| e.into_inner());
         match module_id {
             Some(m) => log.retain(|e| e.module_id != m),
             None => log.clear(),
@@ -538,20 +538,20 @@ impl NetLimiter {
     pub fn approve_session_host(&self, module_id: &str, host: &str) {
         self.session_approved_hosts
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert((module_id.to_string(), host.trim().to_ascii_lowercase()));
     }
 
     pub fn is_session_host_approved(&self, module_id: &str, host: &str) -> bool {
         self.session_approved_hosts
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .contains(&(module_id.to_string(), host.to_ascii_lowercase()))
     }
 
     /// Fase 3 #137: Aggregated network statistics grouped by host.
     pub fn stats_by_host(&self, module_id: Option<&str>) -> Vec<HostNetStats> {
-        let log = self.audit_log.lock().unwrap();
+        let log = self.audit_log.lock().unwrap_or_else(|e| e.into_inner());
         let mut agg: BTreeMap<String, (usize, usize, usize, usize)> = BTreeMap::new();
         for e in log.iter() {
             if module_id.is_some_and(|m| e.module_id != m) {

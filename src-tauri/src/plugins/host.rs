@@ -20,7 +20,7 @@ fn should_emit_progress(module_id: &str, fraction: f64) -> bool {
     }
     static LAST_EMIT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     let map = LAST_EMIT.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap();
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let min_gap = Duration::from_millis(PROGRESS_THROTTLE_MS);
     if let Some(prev) = guard.get(module_id) {

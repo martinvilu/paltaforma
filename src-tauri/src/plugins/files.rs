@@ -56,9 +56,9 @@ impl FileHandleStore {
     pub fn revoke_instance(&self, module_id: &str, profile_id: &str) {
         self.entries
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|_, v| !(v.module_id == module_id && v.profile_id == profile_id));
-        let mut wmap = self.write_entries.lock().unwrap();
+        let mut wmap = self.write_entries.lock().unwrap_or_else(|e| e.into_inner());
         let to_remove: Vec<String> = wmap
             .iter()
             .filter(|(_, v)| v.module_id == module_id && v.profile_id == profile_id)
@@ -74,7 +74,7 @@ impl FileHandleStore {
     /// Cleans up expired orphan `write_handle` staging files and notifies the user (QoL #68).
     pub fn sweep_expired_write_handles(&self, ui_sink: &dyn UiEventSink) -> usize {
         let now = Instant::now();
-        let mut wmap = self.write_entries.lock().unwrap();
+        let mut wmap = self.write_entries.lock().unwrap_or_else(|e| e.into_inner());
         let expired: Vec<(String, WriteHandleEntry)> = wmap
             .iter()
             .filter(|(_, v)| now > v.expires_at)
@@ -158,7 +158,10 @@ impl FileHandleStore {
             expires_at: Instant::now() + HANDLE_TTL,
         };
 
-        self.entries.lock().unwrap().insert(handle.clone(), entry);
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(handle.clone(), entry);
 
         Ok(json!({
             "file_handle": handle,
@@ -193,7 +196,7 @@ impl FileHandleStore {
         profile_id: &str,
         handle: &str,
     ) -> HostResult<FileHandleEntry> {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.get_mut(handle).ok_or_else(|| {
             HostError::new(
                 E_FILE_HANDLE_EXPIRED,
@@ -219,7 +222,7 @@ impl FileHandleStore {
     }
 
     fn release(&self, module_id: &str, profile_id: &str, handle: &str) -> HostResult<()> {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = map.get(handle) {
             if e.module_id != module_id || e.profile_id != profile_id {
                 return Err(HostError::permission_denied(
@@ -262,7 +265,7 @@ impl FileHandleStore {
         };
         self.write_entries
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(handle.clone(), entry);
         Ok(handle)
     }
@@ -275,7 +278,7 @@ impl FileHandleStore {
         offset: Option<u64>,
         data: &[u8],
     ) -> HostResult<(u64, u64)> {
-        let mut map = self.write_entries.lock().unwrap();
+        let mut map = self.write_entries.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.get_mut(handle).ok_or_else(|| {
             HostError::new(
                 E_FILE_HANDLE_EXPIRED,
@@ -289,8 +292,9 @@ impl FileHandleStore {
             ));
         }
         if Instant::now() > entry.expires_at {
-            let expired = map.remove(handle).unwrap();
-            let _ = fs::remove_file(&expired.temp_path);
+            if let Some(expired) = map.remove(handle) {
+                let _ = fs::remove_file(&expired.temp_path);
+            }
             return Err(HostError::new(
                 E_FILE_HANDLE_EXPIRED,
                 "El write_handle venció por inactividad.",
@@ -366,7 +370,7 @@ impl FileHandleStore {
         handle: &str,
     ) -> HostResult<(u64, PathBuf)> {
         let entry = {
-            let mut map = self.write_entries.lock().unwrap();
+            let mut map = self.write_entries.lock().unwrap_or_else(|e| e.into_inner());
             let Some(e) = map.get(handle) else {
                 return Err(HostError::new(
                     E_FILE_HANDLE_EXPIRED,
@@ -380,7 +384,13 @@ impl FileHandleStore {
                 ));
             }
             // Single-commit: remove handle before moving (SPEC.md §6.2)
-            map.remove(handle).unwrap()
+            map.remove(handle).ok_or_else(|| {
+                HostError::new(
+                    E_FILE_HANDLE_EXPIRED,
+                    "El write_handle no existe o ya fue confirmado.",
+                    false,
+                )
+            })?
         };
 
         if let Ok(f) = OpenOptions::new().write(true).open(&entry.temp_path) {

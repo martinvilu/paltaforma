@@ -328,7 +328,10 @@ async fn bootstrap_start(
 ) -> Result<BootstrapStatus, HostError> {
     let cancel = CancellationToken::new();
     {
-        let mut guard = state.bootstrap_cancel.lock().unwrap();
+        let mut guard = state
+            .bootstrap_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = guard.replace(cancel.clone()) {
             prev.cancel();
         }
@@ -364,13 +367,22 @@ async fn bootstrap_start(
     if let Some(tray) = app.tray_by_id("main-tray") {
         let _ = tray.set_tooltip(Some("paltaforma"));
     }
-    state.bootstrap_cancel.lock().unwrap().take();
+    state
+        .bootstrap_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     res
 }
 
 #[tauri::command]
 fn bootstrap_cancel(state: State<'_, HostState>) -> bool {
-    if let Some(tok) = state.bootstrap_cancel.lock().unwrap().as_ref() {
+    if let Some(tok) = state
+        .bootstrap_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
         tok.cancel();
         true
     } else {
@@ -880,7 +892,11 @@ fn list_sidecars(state: State<'_, HostState>) -> Vec<SidecarRegistryEntry> {
 
 #[tauri::command]
 fn take_pending_deeplink(state: State<'_, HostState>) -> Option<ParsedDeepLink> {
-    state.pending_deeplink.lock().unwrap().take()
+    state
+        .pending_deeplink
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
 }
 
 #[tauri::command]
@@ -1347,7 +1363,11 @@ fn force_exit_app(app: AppHandle, state: State<'_, HostState>) {
 
 #[tauri::command]
 fn take_crash_sentinel(state: State<'_, HostState>) -> Option<Value> {
-    state.previous_crash_session.lock().unwrap().take()
+    state
+        .previous_crash_session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
 }
 
 #[tauri::command]
@@ -3281,7 +3301,11 @@ fn write_module_pyc_cache(
 
 #[tauri::command]
 fn take_pending_open_file(state: State<'_, HostState>) -> Option<String> {
-    state.pending_open_file.lock().unwrap().take()
+    state
+        .pending_open_file
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
 }
 
 #[tauri::command]
@@ -3737,12 +3761,19 @@ fn check_system_health_cmd(state: State<'_, HostState>) -> Value {
 
 #[tauri::command]
 fn get_startup_kiosk_args(state: State<'_, HostState>) -> Option<KioskLaunchConfig> {
-    state.kiosk_launch.lock().unwrap().clone()
+    state
+        .kiosk_launch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 #[tauri::command]
 fn take_settings_recovered_notice(state: State<'_, HostState>) -> bool {
-    let mut g = state.settings_recovered.lock().unwrap();
+    let mut g = state
+        .settings_recovered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let v = *g;
     *g = false;
     v
@@ -3845,7 +3876,10 @@ fn set_tray_update_available(
     state: State<'_, HostState>,
     latest_version: Option<String>,
 ) {
-    *state.tray_update_version.lock().unwrap() = latest_version;
+    *state
+        .tray_update_version
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = latest_version;
     rebuild_tray_menu(&app);
 }
 
@@ -4333,7 +4367,12 @@ fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
 
     // Fase 9 #408: Discreetly surface available host update in the System Tray menu
     if let Some(state) = app.try_state::<HostState>() {
-        if let Some(ver) = state.tray_update_version.lock().unwrap().clone() {
+        if let Some(ver) = state
+            .tray_update_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             if let Ok(upd_item) = MenuItemBuilder::with_id(
                 "host_update_info",
                 format!("Actualización disponible: paltaforma v{ver}"),
@@ -4759,7 +4798,7 @@ pub fn run() {
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_)
             ) {
                 if let Some(state) = window.try_state::<HostState>() {
-                    let mut last = state.last_window_save_at.lock().unwrap();
+                    let mut last = state.last_window_save_at.lock().unwrap_or_else(|e| e.into_inner());
                     if last.elapsed() >= std::time::Duration::from_secs(2) {
                         *last = std::time::Instant::now();
                         drop(last);
@@ -4806,7 +4845,7 @@ pub fn run() {
                 }
                 // Fase 1 #10 & Fase 3 #125: Confirm before exiting if tasks are active OR an overdue auto-backup is pending
                 let busy_count = state.broker.in_flight_count()
-                    + usize::from(state.bootstrap_cancel.lock().unwrap().is_some());
+                    + usize::from(state.bootstrap_cancel.lock().unwrap_or_else(|e| e.into_inner()).is_some());
                 let pending_autobackup: Option<(String, String)> = if s.auto_backup_dir.is_some()
                     && s.auto_backup_interval_days > 0
                 {

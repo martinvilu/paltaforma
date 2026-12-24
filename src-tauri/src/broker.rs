@@ -155,7 +155,7 @@ impl CapabilityBroker {
         let mut items: Vec<(String, String, String)> = self
             .instances
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|i| {
                 (
@@ -170,7 +170,10 @@ impl CapabilityBroker {
     }
 
     pub fn in_flight_count(&self) -> usize {
-        self.in_flight.lock().unwrap().len()
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Launches an installed module instance for `(module_id, profile_id)`, issuing a CSPRNG
@@ -199,7 +202,7 @@ impl CapabilityBroker {
         let existing_match = self
             .instances
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .find(|i| i.module_id == module_id && i.profile_id == pid)
             .cloned();
@@ -244,11 +247,11 @@ impl CapabilityBroker {
 
         self.instances
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(instance_token.clone(), inst.clone());
         self.prefixes
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(ephemeral_prefix.clone(), instance_token.clone());
 
         Ok(LaunchInfo {
@@ -269,7 +272,7 @@ impl CapabilityBroker {
 
     /// Sets runtime taint flag on an active instance (e.g. triggered by external `paltaforma://` URI).
     pub fn set_instance_tainted(&self, instance_token: &str, tainted: bool) -> HostResult<()> {
-        let mut map = self.instances.lock().unwrap();
+        let mut map = self.instances.lock().unwrap_or_else(|e| e.into_inner());
         let inst = map.get_mut(instance_token).ok_or_else(|| {
             HostError::invalid_params("instance_token desconocido o instancia cerrada.")
         })?;
@@ -278,18 +281,34 @@ impl CapabilityBroker {
     }
 
     pub fn resolve_prefix(&self, prefix: &str) -> Option<ActiveInstance> {
-        let token = self.prefixes.lock().unwrap().get(prefix)?.clone();
-        self.instances.lock().unwrap().get(&token).cloned()
+        let token = self
+            .prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(prefix)?
+            .clone();
+        self.instances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&token)
+            .cloned()
     }
 
     pub fn unload_instance(&self, instance_token: &str) {
-        let removed = self.instances.lock().unwrap().remove(instance_token);
+        let removed = self
+            .instances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(instance_token);
         if let Some(inst) = removed {
-            self.prefixes.lock().unwrap().remove(&inst.ephemeral_prefix);
+            self.prefixes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&inst.ephemeral_prefix);
             self.file_handles
                 .revoke_instance(&inst.module_id, &inst.profile_id);
         }
-        let mut inflight = self.in_flight.lock().unwrap();
+        let mut inflight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         let to_cancel: Vec<String> = inflight
             .iter()
             .filter(|(_, r)| r.instance_token == instance_token)
@@ -306,7 +325,7 @@ impl CapabilityBroker {
         let tokens: Vec<String> = self
             .instances
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|i| i.module_id == module_id && i.profile_id == profile_id)
             .map(|i| i.instance_token.clone())
@@ -328,7 +347,12 @@ impl CapabilityBroker {
     }
 
     pub fn cancel_request(&self, request_id: &str) -> bool {
-        if let Some(req) = self.in_flight.lock().unwrap().get(request_id) {
+        if let Some(req) = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(request_id)
+        {
             req.token.cancel();
             true
         } else {
@@ -346,7 +370,7 @@ impl CapabilityBroker {
         let inst = self
             .instances
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(instance_token)
             .cloned()
             .ok_or_else(|| {
@@ -382,7 +406,7 @@ impl CapabilityBroker {
         let inst = self
             .instances
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(instance_token)
             .cloned()
             .ok_or_else(|| {
@@ -444,7 +468,7 @@ impl CapabilityBroker {
         let inst = self
             .instances
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&header.instance_token)
             .cloned()
             .ok_or_else(|| {
@@ -539,7 +563,7 @@ impl CapabilityBroker {
         let inst = self
             .instances
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&req.instance_token)
             .cloned()
             .ok_or_else(|| {
@@ -620,13 +644,16 @@ impl CapabilityBroker {
         }
 
         let cancel = CancellationToken::new();
-        self.in_flight.lock().unwrap().insert(
-            req.request_id.clone(),
-            InFlightRequest {
-                instance_token: req.instance_token.clone(),
-                token: cancel.clone(),
-            },
-        );
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                req.request_id.clone(),
+                InFlightRequest {
+                    instance_token: req.instance_token.clone(),
+                    token: cancel.clone(),
+                },
+            );
 
         let result = match cap {
             NativeCapability::Sqlite => {
@@ -731,7 +758,10 @@ impl CapabilityBroker {
             }
         };
 
-        self.in_flight.lock().unwrap().remove(&req.request_id);
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&req.request_id);
         result
     }
 }
