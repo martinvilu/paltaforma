@@ -77,12 +77,12 @@ describe("Controls Package (Data Entry, Text Authoring, Visualization)", () => {
     expect(md.getValue()).toContain("**texto**");
     expect(previewEl.querySelector("strong")?.textContent).toBe("texto");
 
-    // Switching to Editar hides preview; Vista previa hides textarea
+    // Switching to Solo escritura hides preview; Solo lectura hides textarea (#167)
     const editBtn = Array.from(md.element.querySelectorAll("button")).find(
-      (b) => b.textContent === "Editar"
+      (b) => b.textContent === "Solo escritura"
     )!;
     const previewBtn = Array.from(md.element.querySelectorAll("button")).find(
-      (b) => b.textContent === "Vista previa"
+      (b) => b.textContent === "Solo lectura"
     )!;
     editBtn.click();
     expect(previewEl.hidden).toBe(true);

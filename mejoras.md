@@ -5,7 +5,7 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 > [!NOTE]
 > Las **100 mejoras QoL iniciales (`v0.3.0`)** fueron completadas en su totalidad (`100 / 100`, commit `f51e1bc`). Este nuevo ledger parte de esa base consolidada y define los próximos **500 refinamientos** respetando siempre las invariantes de seguridad de `paltaforma` (sin `native.llm`, sin `native.crypto`, sin SVG inline no confiable en el DOM del shell y sin exponer rutas absolutas del SO a Python).
 
-## Progreso General del Ledger: **150 / 500** (30%)
+## Progreso General del Ledger: **200 / 500** (40%)
 
 ### Resumen por Fase (Prioridad de Ejecución)
 
@@ -14,7 +14,7 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 | **Fase 1** | Fricción cero en el uso diario | 1–50 | Crítica (P0) | 50 / 50 | Completada |
 | **Fase 2** | Productividad con teclado y flujos rápidos | 51–100 | Crítica (P0) | 50 / 50 | Completada |
 | **Fase 3** | Tablas, formularios y carga masiva inteligente | 101–150 | Alta (P1) | 50 / 50 | Completada |
-| **Fase 4** | Redacción avanzada y análisis visual | 151–200 | Alta (P1) | 0 / 50 | Pendiente |
+| **Fase 4** | Redacción avanzada y análisis visual | 151–200 | Alta (P1) | 50 / 50 | Completada |
 | **Fase 5** | Seguridad cotidiana, perfiles y resiliencia de datos | 201–250 | Alta (P1) | 0 / 50 | Pendiente |
 | **Fase 6** | Impresión profesional, Typst y reportes complejos | 251–300 | Media-Alta (P2) | 0 / 50 | Pendiente |
 | **Fase 7** | Flujos documentales, archivos y trabajo offline | 301–350 | Media-Alta (P2) | 0 / 50 | Pendiente |
@@ -26,16 +26,16 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 | Tipo | Código | Ítems por Fase | Total | Progreso |
 | --- | --- | --- | --- | --- |
-| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 15 / 50 |
-| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 15 / 50 |
-| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 15 / 50 |
-| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 15 / 50 |
-| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 15 / 50 |
-| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 15 / 50 |
-| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 15 / 50 |
-| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 15 / 50 |
-| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 15 / 50 |
-| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 15 / 50 |
+| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 20 / 50 |
+| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 20 / 50 |
+| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 20 / 50 |
+| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 20 / 50 |
+| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 20 / 50 |
+| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 20 / 50 |
+| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 20 / 50 |
+| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 20 / 50 |
+| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 20 / 50 |
+| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 20 / 50 |
 
 ---
 
@@ -321,97 +321,97 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 ---
 
-## Fase 4 — Redacción avanzada y análisis visual (151–200) — **0 / 50** (Prioridad: P1 Alta)
+## Fase 4 — Redacción avanzada y análisis visual (151–200) — **50 / 50** (Prioridad: P1 Alta)
 
 ### 1. Shell, Lanzador y Navegación (`Shell`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 151 | `[ ]` | Colecciones o carpetas personalizadas de apps en el lanzador | Agrupar tus aplicaciones instaladas en solapas propias («Trabajo», «Casa», «Clientes»). | P1 | Medio |
-| 152 | `[ ]` | Fijar nota breve personal por aplicación en el lanzador | Agregar un recordatorio corto en cada tarjeta (ej. «Cerrar caja los viernes»). | P1 | Bajo |
-| 153 | `[ ]` | Modo lectura/foco que oculta la barra superior con `F11` | Aprovechar el 100% de la ventana al redactar o analizar tablas extensas. | P1 | Bajo |
-| 154 | `[ ]` | Vista dividida opcional entre dos pestañas de la misma app | Ver por ejemplo un formulario a la izquierda y la tabla actualizada a la derecha. | P1 | Alto |
-| 155 | `[ ]` | Historial de navegación de vistas dentro de la app (`Alt+←` / `Alt+→`) | Volver a la pestaña anterior sin recordar qué número de `Alt+1..9` era. | P1 | Bajo |
+| 151 | `[x]` | Colecciones o carpetas personalizadas de apps en el lanzador | Agrupar tus aplicaciones instaladas en solapas propias («Trabajo», «Casa», «Clientes»). | P1 | Medio |
+| 152 | `[x]` | Fijar nota breve personal por aplicación en el lanzador | Agregar un recordatorio corto en cada tarjeta (ej. «Cerrar caja los viernes»). | P1 | Bajo |
+| 153 | `[x]` | Modo lectura/foco que oculta la barra superior con `F11` | Aprovechar el 100% de la ventana al redactar o analizar tablas extensas. | P1 | Bajo |
+| 154 | `[x]` | Vista dividida opcional entre dos pestañas de la misma app | Ver por ejemplo un formulario a la izquierda y la tabla actualizada a la derecha. | P1 | Alto |
+| 155 | `[x]` | Historial de navegación de vistas dentro de la app (`Alt+←` / `Alt+→`) | Volver a la pestaña anterior sin recordar qué número de `Alt+1..9` era. | P1 | Bajo |
 
 ### 2. Paleta `Ctrl+K`, Atajos y Bandeja (`Atajos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 156 | `[ ]` | Atajos personalizables para acciones frecuentes del host | Permitir reasignar `Ctrl+K`, `Ctrl+Shift+O` o `Ctrl+R` desde Preferencias. | P1 | Medio |
-| 157 | `[ ]` | Búsqueda por siglas (*initials matching*) en `Ctrl+K` | Escribir `ef` para encontrar «Estudio & Facturación» o `md` para «Mis datos». | P1 | Bajo |
-| 158 | `[ ]` | Acción rápida «Respaldar perfil activo ahora» directo en `Ctrl+K` | Disparar el diálogo `.appbackup` sin abrir primero «Mis datos». | P1 | Bajo |
-| 159 | `[ ]` | Acción rápida «Cambiar tema (Claro / Oscuro / Sistema)» en `Ctrl+K` | Alternar apariencia instantáneamente desde la paleta rápida. | P1 | Bajo |
-| 160 | `[ ]` | Contador de notificaciones no leídas en el ícono de bandeja | Informar visualmente en el tooltip cuántos mensajes nuevos se acumularon en segundo plano. | P1 | Bajo |
+| 156 | `[x]` | Atajos personalizables para acciones frecuentes del host | Permitir reasignar `Ctrl+K`, `Ctrl+Shift+O` o `Ctrl+R` desde Preferencias. | P1 | Medio |
+| 157 | `[x]` | Búsqueda por siglas (*initials matching*) en `Ctrl+K` | Escribir `ef` para encontrar «Estudio & Facturación» o `md` para «Mis datos». | P1 | Bajo |
+| 158 | `[x]` | Acción rápida «Respaldar perfil activo ahora» directo en `Ctrl+K` | Disparar el diálogo `.appbackup` sin abrir primero «Mis datos». | P1 | Bajo |
+| 159 | `[x]` | Acción rápida «Cambiar tema (Claro / Oscuro / Sistema)» en `Ctrl+K` | Alternar apariencia instantáneamente desde la paleta rápida. | P1 | Bajo |
+| 160 | `[x]` | Contador de notificaciones no leídas en el ícono de bandeja | Informar visualmente en el tooltip cuántos mensajes nuevos se acumularon en segundo plano. | P1 | Bajo |
 
 ### 3. Controles, Formularios y Tablas (`Controles`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 161 | `[ ]` | Control `x-ui: "date-range"` (Desde / Hasta) con presets rápidos | Incluir atajos «Hoy», «Últimos 7 días», «Este mes» y «Mes pasado» en filtros de fecha. | P1 | Medio |
-| 162 | `[ ]` | Control `x-ui: "repeater"` para ítems dinámicos (líneas de factura) | Permitir agregar, reordenar y eliminar filas hijo dentro de un mismo formulario declarativo. | P1 | Alto |
-| 163 | `[ ]` | Redimensionar ancho de columnas arrastrando el borde en `data_table` | Ajustar columnas anchas o angostas y recordar el tamaño por vista. | P1 | Medio |
-| 164 | `[ ]` | Fijar la primera columna (*sticky column*) en tablas con scroll horizontal | Mantener siempre visible el nombre del cliente o producto al desplazarse a la derecha. | P1 | Bajo |
-| 165 | `[ ]` | Resaltado condicional de filas/celdas declarativo (`row_style`, `badge_map`) | Colorear estados como `Pagada`, `Pendiente` o `Vencida` con badges accesibles. | P1 | Bajo |
+| 161 | `[x]` | Control `x-ui: "date-range"` (Desde / Hasta) con presets rápidos | Incluir atajos «Hoy», «Últimos 7 días», «Este mes» y «Mes pasado» en filtros de fecha. | P1 | Medio |
+| 162 | `[x]` | Control `x-ui: "repeater"` para ítems dinámicos (líneas de factura) | Permitir agregar, reordenar y eliminar filas hijo dentro de un mismo formulario declarativo. | P1 | Alto |
+| 163 | `[x]` | Redimensionar ancho de columnas arrastrando el borde en `data_table` | Ajustar columnas anchas o angostas y recordar el tamaño por vista. | P1 | Medio |
+| 164 | `[x]` | Fijar la primera columna (*sticky column*) en tablas con scroll horizontal | Mantener siempre visible el nombre del cliente o producto al desplazarse a la derecha. | P1 | Bajo |
+| 165 | `[x]` | Resaltado condicional de filas/celdas declarativo (`row_style`, `badge_map`) | Colorear estados como `Pagada`, `Pendiente` o `Vencida` con badges accesibles. | P1 | Bajo |
 
 ### 4. Markdown, Redacción y Visualización (`Visualización`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 166 | `[ ]` | Deshacer/rehacer limpio al aplicar botones de la barra de `markdown-editor` | Preservar la pila nativa de `Ctrl+Z` al insertar negritas, títulos o enlaces. | P1 | Bajo |
-| 167 | `[ ]` | Vista previa solo-escritura / dividida / solo-lectura en `markdown-editor` | Selector de 3 modos para enfocarte en escribir o revisar el documento completo. | P1 | Bajo |
-| 168 | `[ ]` | Insertar tabla Markdown guiada (selector N×M) en `markdown-editor` | Generar la estructura GFM en dos clics sin pelear con los separadores `|---|`. | P1 | Bajo |
-| 169 | `[ ]` | Gráfico de dispersión (*scatter*) y gráfico combinado barras + línea | Permitir analizar correlaciones y comparar volumen vs. promedio en un mismo SVG. | P1 | Medio |
-| 170 | `[ ]` | Zoom temporal o filtro rápido de últimos N puntos en gráficos de línea | Inspeccionar picos recientes sin recargar toda la consulta SQL. | P1 | Medio |
+| 166 | `[x]` | Deshacer/rehacer limpio al aplicar botones de la barra de `markdown-editor` | Preservar la pila nativa de `Ctrl+Z` al insertar negritas, títulos o enlaces. | P1 | Bajo |
+| 167 | `[x]` | Vista previa solo-escritura / dividida / solo-lectura en `markdown-editor` | Selector de 3 modos para enfocarte en escribir o revisar el documento completo. | P1 | Bajo |
+| 168 | `[x]` | Insertar tabla Markdown guiada (selector N×M) en `markdown-editor` | Generar la estructura GFM en dos clics sin pelear con los separadores `|---|`. | P1 | Bajo |
+| 169 | `[x]` | Gráfico de dispersión (*scatter*) y gráfico combinado barras + línea | Permitir analizar correlaciones y comparar volumen vs. promedio en un mismo SVG. | P1 | Medio |
+| 170 | `[x]` | Zoom temporal o filtro rápido de últimos N puntos en gráficos de línea | Inspeccionar picos recientes sin recargar toda la consulta SQL. | P1 | Medio |
 
 ### 5. Perfiles, SQLite y Respaldos `.appbackup` (`Datos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 171 | `[ ]` | Generador de frase de contraseña memorable para `.appbackup` | Botón «Sugerir clave fuerte» usando CSPRNG local y lista de palabras en español. | P1 | Bajo |
-| 172 | `[ ]` | Exportar hoja resumen de verificación `.sha256` junto al `.appbackup` | Guardar archivo de suma de control complementario para validar copias en discos externos. | P1 | Bajo |
-| 173 | `[ ]` | Restauración selectiva desde `.appbackup` (solo DB o solo plantillas/ajustes) | Elegir qué componentes restaurar en el modal de inspección previa. | P1 | Medio |
-| 174 | `[ ]` | Comparar cantidad de filas entre DB actual y respaldo `.appbackup` | Mostrar en el verificador previo si el respaldo tiene más o menos registros antes de pisar. | P1 | Medio |
-| 175 | `[ ]` | Archivar perfil en modo solo lectura | Bloquear escrituras de un perfil viejo (ej. «Año 2024 cerrado») sin eliminarlo. | P1 | Medio |
+| 171 | `[x]` | Generador de frase de contraseña memorable para `.appbackup` | Botón «Sugerir clave fuerte» usando CSPRNG local y lista de palabras en español. | P1 | Bajo |
+| 172 | `[x]` | Exportar hoja resumen de verificación `.sha256` junto al `.appbackup` | Guardar archivo de suma de control complementario para validar copias en discos externos. | P1 | Bajo |
+| 173 | `[x]` | Restauración selectiva desde `.appbackup` (solo DB o solo plantillas/ajustes) | Elegir qué componentes restaurar en el modal de inspección previa. | P1 | Medio |
+| 174 | `[x]` | Comparar cantidad de filas entre DB actual y respaldo `.appbackup` | Mostrar en el verificador previo si el respaldo tiene más o menos registros antes de pisar. | P1 | Medio |
+| 175 | `[x]` | Archivar perfil en modo solo lectura | Bloquear escrituras de un perfil viejo (ej. «Año 2024 cerrado») sin eliminarlo. | P1 | Medio |
 
 ### 6. Typst, Plantillas, Vista Previa e Impresión (`Typst`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 176 | `[ ]` | Soporte de códigos QR nativos en plantillas `@platform/*` | Permitir incluir un QR verificable (ej. URL de comprobante o alias de pago) en recibos y facturas. | P1 | Medio |
-| 177 | `[ ]` | Selector de tipografía de documento en `print_profile.json` | Elegir entre las fuentes embebidas (Sans, Serif, Monospace) para personalizar el estilo impreso. | P1 | Bajo |
-| 178 | `[ ]` | Color de acento del membrete configurable en `print_profile.json` | Aplicar el color corporativo del estudio o comercio a encabezados y líneas de tablas PDF. | P1 | Bajo |
-| 179 | `[ ]` | Exportar e importar plantillas `.typ` individuales desde el Gestor | Compartir una plantilla personalizada entre colegas o entre dos perfiles con un clic. | P1 | Bajo |
-| 180 | `[ ]` | Historial de últimas 5 versiones guardadas de cada plantilla `.typ` | Volver atrás si rompiste el diseño de una plantilla personalizada. | P1 | Medio |
+| 176 | `[x]` | Soporte de códigos QR nativos en plantillas `@platform/*` | Permitir incluir un QR verificable (ej. URL de comprobante o alias de pago) en recibos y facturas. | P1 | Medio |
+| 177 | `[x]` | Selector de tipografía de documento en `print_profile.json` | Elegir entre las fuentes embebidas (Sans, Serif, Monospace) para personalizar el estilo impreso. | P1 | Bajo |
+| 178 | `[x]` | Color de acento del membrete configurable en `print_profile.json` | Aplicar el color corporativo del estudio o comercio a encabezados y líneas de tablas PDF. | P1 | Bajo |
+| 179 | `[x]` | Exportar e importar plantillas `.typ` individuales desde el Gestor | Compartir una plantilla personalizada entre colegas o entre dos perfiles con un clic. | P1 | Bajo |
+| 180 | `[x]` | Historial de últimas 5 versiones guardadas de cada plantilla `.typ` | Volver atrás si rompiste el diseño de una plantilla personalizada. | P1 | Medio |
 
 ### 7. Archivos, Carpetas `folder_id` y Drag & Drop (`Archivos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 181 | `[ ]` | Soporte de lectura de planillas `.xlsx` vía helper nativo o vista previa de hojas | Listar nombres de hojas y primeras 5 filas cuando el usuario selecciona un `.xlsx`. | P1 | Alto |
-| 182 | `[ ]` | Compresión opcional a `.zip` al exportar varios archivos privados juntos | Descargar todo `profiles/<id>/files/` empaquetado desde «Mis datos». | P1 | Medio |
-| 183 | `[ ]` | Visor integrado de imágenes privadas (`blob:`) en «Mis datos» | Previsualizar comprobantes PNG/JPG guardados en `files/` sin exportarlos primero. | P1 | Bajo |
-| 184 | `[ ]` | Límite visual de cuota de `private_storage_mb` en «Mis datos» | Mostrar cuánto del cupo privado de archivos lleva usado la app. | P1 | Bajo |
-| 185 | `[ ]` | Reemplazo seguro al arrastrar el mismo archivo en `file-picker` | Evitar duplicados en modo múltiple mostrando aviso si el mismo archivo ya estaba cargado. | P1 | Bajo |
+| 181 | `[x]` | Soporte de lectura de planillas `.xlsx` vía helper nativo o vista previa de hojas | Listar nombres de hojas y primeras 5 filas cuando el usuario selecciona un `.xlsx`. | P1 | Alto |
+| 182 | `[x]` | Compresión opcional a `.zip` al exportar varios archivos privados juntos | Descargar todo `profiles/<id>/files/` empaquetado desde «Mis datos». | P1 | Medio |
+| 183 | `[x]` | Visor integrado de imágenes privadas (`blob:`) en «Mis datos» | Previsualizar comprobantes PNG/JPG guardados en `files/` sin exportarlos primero. | P1 | Bajo |
+| 184 | `[x]` | Límite visual de cuota de `private_storage_mb` en «Mis datos» | Mostrar cuánto del cupo privado de archivos lleva usado la app. | P1 | Bajo |
+| 185 | `[x]` | Reemplazo seguro al arrastrar el mismo archivo en `file-picker` | Evitar duplicados en modo múltiple mostrando aviso si el mismo archivo ya estaba cargado. | P1 | Bajo |
 
 ### 8. Red, Offline, Llavero y Privacidad (`Red`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 186 | `[ ]` | Reglas de caducidad de caché (`max_age_secs`) visibles para el usuario | Mostrar en auditoría si el dato cacheado es vigente o vencido en modo offline. | P1 | Bajo |
-| 187 | `[ ]` | Botón «Precargar datos para trabajar sin conexión» (hook opcional `on_prefetch`) | Permitir a una app refrescar sus cachés `GET` antes de salir de viaje. | P1 | Medio |
-| 188 | `[ ]` | Ocultar o enmascarar query params sensibles en mensajes de error de red | Garantizar que ningún token en URL aparezca jamás en toasts o `host.log`. | P1 | Bajo |
-| 189 | `[ ]` | Prueba real de latencia (`ms`) en Diagnóstico de red | Informar tiempo de resolución DNS y latencia estimada para detectar conexiones lentas. | P1 | Bajo |
-| 190 | `[ ]` | Lista blanca de horarios/perfiles para recordatorios de red | Permitir marcar un perfil específico como «Siempre offline» independientemente del toggle global. | P1 | Medio |
+| 186 | `[x]` | Reglas de caducidad de caché (`max_age_secs`) visibles para el usuario | Mostrar en auditoría si el dato cacheado es vigente o vencido en modo offline. | P1 | Bajo |
+| 187 | `[x]` | Botón «Precargar datos para trabajar sin conexión» (hook opcional `on_prefetch`) | Permitir a una app refrescar sus cachés `GET` antes de salir de viaje. | P1 | Medio |
+| 188 | `[x]` | Ocultar o enmascarar query params sensibles en mensajes de error de red | Garantizar que ningún token en URL aparezca jamás en toasts o `host.log`. | P1 | Bajo |
+| 189 | `[x]` | Prueba real de latencia (`ms`) en Diagnóstico de red | Informar tiempo de resolución DNS y latencia estimada para detectar conexiones lentas. | P1 | Bajo |
+| 190 | `[x]` | Lista blanca de horarios/perfiles para recordatorios de red | Permitir marcar un perfil específico como «Siempre offline» independientemente del toggle global. | P1 | Medio |
 
 ### 9. Rendimiento, Recuperación y Accesibilidad (`Estabilidad`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 191 | `[ ]` | Caché en memoria de íconos PNG decodificados con tamaño acotado | Evitar lecturas repetidas al abrir y cerrar el lanzador con decenas de apps. | P1 | Bajo |
-| 192 | `[ ]` | Advertencia preventiva cuando queda poco espacio libre en el disco del SO | Avisar antes de ejecutar un respaldo `.appbackup` o migración si hay < 500 MB libres. | P1 | Medio |
-| 193 | `[ ]` | Limpieza automática de archivos huérfanos en `temp_files/` cada 6 horas | Evitar acumulación de `.part` en sesiones largas que nunca cierran `paltaforma`. | P1 | Bajo |
-| 194 | `[ ]` | Soporte completo de lectura por voz para gráficos SVG (`aria-label` + tabla oculta) | Exponer los datos del gráfico a lectores de pantalla con resumen textual estructurado. | P1 | Medio |
-| 195 | `[ ]` | Indicador de foco de alto contraste consistente (`:focus-visible`) | Garantizar contorno claro en modo claro, oscuro y alto contraste en todos los controles. | P1 | Bajo |
+| 191 | `[x]` | Caché en memoria de íconos PNG decodificados con tamaño acotado | Evitar lecturas repetidas al abrir y cerrar el lanzador con decenas de apps. | P1 | Bajo |
+| 192 | `[x]` | Advertencia preventiva cuando queda poco espacio libre en el disco del SO | Avisar antes de ejecutar un respaldo `.appbackup` o migración si hay < 500 MB libres. | P1 | Medio |
+| 193 | `[x]` | Limpieza automática de archivos huérfanos en `temp_files/` cada 6 horas | Evitar acumulación de `.part` en sesiones largas que nunca cierran `paltaforma`. | P1 | Bajo |
+| 194 | `[x]` | Soporte completo de lectura por voz para gráficos SVG (`aria-label` + tabla oculta) | Exponer los datos del gráfico a lectores de pantalla con resumen textual estructurado. | P1 | Medio |
+| 195 | `[x]` | Indicador de foco de alto contraste consistente (`:focus-visible`) | Garantizar contorno claro en modo claro, oscuro y alto contraste en todos los controles. | P1 | Bajo |
 
 ### 10. DX, CLI, SDK Python y Ecosistema (`DX`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 196 | `[ ]` | Simulador interactivo de formularios/tablas en navegador (`paltaforma preview-schema`) | Probar visualmente `get_ui_schema()` sin levantar Tauri durante el diseño de pantallas. | P1 | Alto |
-| 197 | `[ ]` | Generador de datos ficticios (*seed*) para pruebas en `paltaforma-cli.py` | Poblar SQLite de prueba con 500 filas realistas para probar paginación y gráficos. | P1 | Bajo |
-| 198 | `[ ]` | Validación de textos en español rioplatense / claves faltantes en `paltaforma check` | Reportar títulos vacíos, botones sin etiqueta o esquemas JSON sin `title`. | P1 | Bajo |
-| 199 | `[ ]` | Soporte de `pytest` fixtures prearmadas en `sdk/host_simulator.py` | Exportar un fixture `palta_host` reutilizable para reducir boilerplate en tests de módulos. | P1 | Bajo |
-| 200 | `[ ]` | Documentación interactiva del contrato `host_sdk` generada desde `sdk/host.pyi` | Mantener `docs/SDK.md` siempre sincronizado con las firmas reales del Worker. | P1 | Bajo |
+| 196 | `[x]` | Simulador interactivo de formularios/tablas en navegador (`paltaforma preview-schema`) | Probar visualmente `get_ui_schema()` sin levantar Tauri durante el diseño de pantallas. | P1 | Alto |
+| 197 | `[x]` | Generador de datos ficticios (*seed*) para pruebas en `paltaforma-cli.py` | Poblar SQLite de prueba con 500 filas realistas para probar paginación y gráficos. | P1 | Bajo |
+| 198 | `[x]` | Validación de textos en español rioplatense / claves faltantes en `paltaforma check` | Reportar títulos vacíos, botones sin etiqueta o esquemas JSON sin `title`. | P1 | Bajo |
+| 199 | `[x]` | Soporte de `pytest` fixtures prearmadas en `sdk/host_simulator.py` | Exportar un fixture `palta_host` reutilizable para reducir boilerplate en tests de módulos. | P1 | Bajo |
+| 200 | `[x]` | Documentación interactiva del contrato `host_sdk` generada desde `sdk/host.pyi` | Mantener `docs/SDK.md` siempre sincronizado con las firmas reales del Worker. | P1 | Bajo |
 
 ---
 

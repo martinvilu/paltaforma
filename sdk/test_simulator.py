@@ -356,6 +356,104 @@ class TestHostSimulatorAndCli(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_fase4_dx_cli_preview_seed_linter_fixture_and_sdk_docs(self):
+        import io
+        import sqlite3
+        import zipfile
+        from host_simulator import palta_host
+
+        # #181 & #199: palta_host fixture + preview_xlsx in host_simulator
+        async def run_sim():
+            gen = palta_host()
+            sim = next(gen)
+            try:
+                import host
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as zf:
+                    zf.writestr("xl/workbook.xml", '<workbook><sheets><sheet name="Hoja1" sheetId="1"/></sheets></workbook>')
+                    zf.writestr("xl/sharedStrings.xml", "<sst><si><t>Rubro</t></si><si><t>Café</t></si></sst>")
+                    zf.writestr(
+                        "xl/worksheets/sheet1.xml",
+                        '<worksheet><sheetData><row r="1"><c t="s"><v>0</v></c></row><row r="2"><c t="s"><v>1</v></c></row></sheetData></worksheet>',
+                    )
+                sim.register_fake_file("fh_xlsx", "datos.xlsx", buf.getvalue())
+                prev = await host.files.preview_xlsx("fh_xlsx")
+                self.assertEqual(prev["sheets"][0]["name"], "Hoja1")
+                self.assertEqual(prev["sheets"][0]["headers"], ["Rubro"])
+                self.assertEqual(prev["sheets"][0]["rows"], [["Café"]])
+            finally:
+                try:
+                    next(gen)
+                except StopIteration:
+                    pass
+
+        asyncio.run(run_sim())
+
+        cli = REPO_ROOT / "scripts" / "paltaforma-cli.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "app-dx"
+            subprocess.run(
+                [sys.executable, str(cli), "new", "App DX", "--dir", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            # #196: preview-schema generates interactive HTML
+            html_out = Path(tmp) / "preview.html"
+            r_prev = subprocess.run(
+                [sys.executable, str(cli), "preview-schema", str(mod_dir), "--out", str(html_out)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_prev.returncode, 0, r_prev.stderr)
+            html_txt = html_out.read_text(encoding="utf-8")
+            self.assertIn("Simulador de esquema UI", html_txt)
+            self.assertIn("Nueva nota", html_txt)
+
+            # #197: seed populates 500 realistic SQLite rows
+            db_path = Path(tmp) / "demo.sqlite"
+            r_seed = subprocess.run(
+                [sys.executable, str(cli), "seed", str(db_path), "--rows", "500"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_seed.returncode, 0, r_seed.stderr)
+            conn = sqlite3.connect(str(db_path))
+            cnt = conn.execute("SELECT COUNT(*) FROM gastos").fetchone()[0]
+            conn.close()
+            self.assertEqual(cnt, 500)
+
+            # #198: check warns about missing view title & JSON schema field without title
+            bad_main = (mod_dir / "main.py").read_text(encoding="utf-8").replace(
+                '"title": "Nueva nota"', '"title": ""'
+            ).replace('"title": "Título", ', "")
+            (mod_dir / "main.py").write_text(bad_main, encoding="utf-8")
+            r_chk = subprocess.run(
+                [sys.executable, str(cli), "check", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_chk.returncode, 0, r_chk.stderr)
+            self.assertIn("title vacío", r_chk.stdout)
+            self.assertIn("no tiene 'title'", r_chk.stdout)
+
+            # #200: sdk-docs generates reference from sdk/host.pyi
+            sdk_out = Path(tmp) / "SDK.md"
+            r_sdk = subprocess.run(
+                [sys.executable, str(cli), "sdk-docs", "--out", str(sdk_out)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_sdk.returncode, 0, r_sdk.stderr)
+            sdk_md = sdk_out.read_text(encoding="utf-8")
+            self.assertIn("preview_xlsx", sdk_md)
+            self.assertIn("host.exchange", sdk_md)
+
 
 if __name__ == "__main__":
     unittest.main()
