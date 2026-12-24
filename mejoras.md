@@ -5,7 +5,7 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 > [!NOTE]
 > Las **100 mejoras QoL iniciales (`v0.3.0`)** fueron completadas en su totalidad (`100 / 100`, commit `f51e1bc`). Este nuevo ledger parte de esa base consolidada y define los próximos **500 refinamientos** respetando siempre las invariantes de seguridad de `paltaforma` (sin `native.llm`, sin `native.crypto`, sin SVG inline no confiable en el DOM del shell y sin exponer rutas absolutas del SO a Python).
 
-## Progreso General del Ledger: **400 / 500** (80%)
+## Progreso General del Ledger: **450 / 500** (90%)
 
 ### Resumen por Fase (Prioridad de Ejecución)
 
@@ -19,23 +19,23 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 | **Fase 6** | Impresión profesional, Typst y reportes complejos | 251–300 | Media-Alta (P2) | 50 / 50 | Completada |
 | **Fase 7** | Flujos documentales, archivos y trabajo offline | 301–350 | Media-Alta (P2) | 50 / 50 | Completada |
 | **Fase 8** | Accesibilidad profunda, ergonomía e internacionalización | 351–400 | Media (P3) | 50 / 50 | Completada |
-| **Fase 9** | Diagnóstico proactivo, telemetría local y estabilidad | 401–450 | Media (P3) | 0 / 50 | Pendiente |
+| **Fase 9** | Diagnóstico proactivo, telemetría local y estabilidad | 401–450 | Media (P3) | 50 / 50 | Completada |
 | **Fase 10** | Ecosistema, automatización y DX de nivel profesional | 451–500 | Pulido (P4) | 0 / 50 | Pendiente |
 
 ### Resumen por Tipo (Agrupación Funcional)
 
 | Tipo | Código | Ítems por Fase | Total | Progreso |
 | --- | --- | --- | --- | --- |
-| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 40 / 50 |
-| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 40 / 50 |
-| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 40 / 50 |
-| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 40 / 50 |
-| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 40 / 50 |
-| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 40 / 50 |
-| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 40 / 50 |
-| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 40 / 50 |
-| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 40 / 50 |
-| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 40 / 50 |
+| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 45 / 50 |
+| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 45 / 50 |
+| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 45 / 50 |
+| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 45 / 50 |
+| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 45 / 50 |
+| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 45 / 50 |
+| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 45 / 50 |
+| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 45 / 50 |
+| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 45 / 50 |
+| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 45 / 50 |
 
 ---
 
@@ -791,97 +791,97 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 ---
 
-## Fase 9 — Diagnóstico proactivo, telemetría local y estabilidad (401–450) — **0 / 50** (Prioridad: P3 Media)
+## Fase 9 — Diagnóstico proactivo, telemetría local y estabilidad (401–450) — **50 / 50** (Prioridad: P3 Media)
 
 ### 1. Shell, Lanzador y Navegación (`Shell`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 401 | `[ ]` | Panel «Salud del sistema» en Preferencias (runtime, disco, red, llavero, tray) | Semáforo local 100% offline que resume en 5 líneas si todo el entorno está sano. | P3 | Bajo |
-| 402 | `[ ]` | Modo «Kiosco / App única» por línea de comandos (`--app <id> --profile <pid>`) | Abrir directamente una aplicación ocultando el lanzador para puestos de trabajo dedicados. | P3 | Medio |
-| 403 | `[ ]` | Exportar e importar `settings.json` de preferencias del host (sin rutas privadas) | Clonar tema, densidad, atajos y configuración de rendimiento en otra PC. | P3 | Bajo |
-| 404 | `[ ]` | Ver tamaño total ocupado en disco por cada app instalada desde el lanzador | Ordenar por tamaño o identificar qué aplicación consume más espacio total. | P3 | Bajo |
-| 405 | `[ ]` | Animación sutil y no bloqueante al cambiar entre vistas declarativas | Usar View Transitions API (cuando no hay `prefers-reduced-motion`) para transiciones fluidas. | P3 | Bajo |
+| 401 | `[x]` | Panel «Salud del sistema» en Preferencias (runtime, disco, red, llavero, tray) | Semáforo local 100% offline que resume en 5 líneas si todo el entorno está sano. | P3 | Bajo |
+| 402 | `[x]` | Modo «Kiosco / App única» por línea de comandos (`--app <id> --profile <pid>`) | Abrir directamente una aplicación ocultando el lanzador para puestos de trabajo dedicados. | P3 | Medio |
+| 403 | `[x]` | Exportar e importar `settings.json` de preferencias del host (sin rutas privadas) | Clonar tema, densidad, atajos y configuración de rendimiento en otra PC. | P3 | Bajo |
+| 404 | `[x]` | Ver tamaño total ocupado en disco por cada app instalada desde el lanzador | Ordenar por tamaño o identificar qué aplicación consume más espacio total. | P3 | Bajo |
+| 405 | `[x]` | Animación sutil y no bloqueante al cambiar entre vistas declarativas | Usar View Transitions API (cuando no hay `prefers-reduced-motion`) para transiciones fluidas. | P3 | Bajo |
 
 ### 2. Paleta `Ctrl+K`, Atajos y Bandeja (`Atajos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 406 | `[ ]` | Acción «Abrir carpeta de datos de la app en modo soporte» desde Preferencias | Acceso rápido controlado para técnicos sin mezclar con el sandbox Python. | P3 | Bajo |
-| 407 | `[ ]` | Lanzar comando de diagnóstico rápido (`> salud`) directo desde `Ctrl+K` | Ejecutar chequeo de Pyodide, SQLite y DNS en un segundo. | P3 | Bajo |
-| 408 | `[ ]` | Mostrar en el menú de la bandeja si hay una actualización del host disponible | Aviso discreto sin interrumpir el trabajo con ventanas emergentes molestas. | P3 | Bajo |
-| 409 | `[ ]` | Soporte de `Ctrl+W` para cerrar la app activa y volver al lanzador (sin cerrar el host) | Comportamiento familiar de pestañas de escritorio. | P3 | Bajo |
-| 410 | `[ ]` | Botón «Registrar asociación `paltaforma://`» visible en Preferencias con estado actual | Permitir re-registrar el esquema en Linux/AppImage si se movió el binario de carpeta. | P3 | Bajo |
+| 406 | `[x]` | Acción «Abrir carpeta de datos de la app en modo soporte» desde Preferencias | Acceso rápido controlado para técnicos sin mezclar con el sandbox Python. | P3 | Bajo |
+| 407 | `[x]` | Lanzar comando de diagnóstico rápido (`> salud`) directo desde `Ctrl+K` | Ejecutar chequeo de Pyodide, SQLite y DNS en un segundo. | P3 | Bajo |
+| 408 | `[x]` | Mostrar en el menú de la bandeja si hay una actualización del host disponible | Aviso discreto sin interrumpir el trabajo con ventanas emergentes molestas. | P3 | Bajo |
+| 409 | `[x]` | Soporte de `Ctrl+W` para cerrar la app activa y volver al lanzador (sin cerrar el host) | Comportamiento familiar de pestañas de escritorio. | P3 | Bajo |
+| 410 | `[x]` | Botón «Registrar asociación `paltaforma://`» visible en Preferencias con estado actual | Permitir re-registrar el esquema en Linux/AppImage si se movió el binario de carpeta. | P3 | Bajo |
 
 ### 3. Controles, Formularios y Tablas (`Controles`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 411 | `[ ]` | Indicador de «Guardado hace X s» en formularios con borrador activo | Dar tranquilidad explícita de que el borrador de sesión está resguardado. | P3 | Bajo |
-| 412 | `[ ]` | Opcionalmente persistir borradores cifrados en sesión para sobrevivir reinicio del Worker | Recuperar un formulario largo si el Worker Python se reinició tras un fallo. | P3 | Medio |
-| 413 | `[ ]` | Vista rápida de estadísticas de columna en `data_table` (mín, máx, suma, promedio, vacíos) | Tooltip o pie desplegable al inspeccionar cualquier columna numérica. | P3 | Bajo |
-| 414 | `[ ]` | Atajo `Ctrl+C` sobre una fila enfocada de `data_table` para copiarla en TSV | Copiar registros sin tener que buscar el botón «Copiar» al final de la fila. | P3 | Bajo |
-| 415 | `[ ]` | Control `x-ui: "json-viewer"` colapsable de solo lectura | Inspeccionar objetos estructurados o respuestas de API de forma limpia en vistas de detalle. | P3 | Bajo |
+| 411 | `[x]` | Indicador de «Guardado hace X s» en formularios con borrador activo | Dar tranquilidad explícita de que el borrador de sesión está resguardado. | P3 | Bajo |
+| 412 | `[x]` | Opcionalmente persistir borradores cifrados en sesión para sobrevivir reinicio del Worker | Recuperar un formulario largo si el Worker Python se reinició tras un fallo. | P3 | Medio |
+| 413 | `[x]` | Vista rápida de estadísticas de columna en `data_table` (mín, máx, suma, promedio, vacíos) | Tooltip o pie desplegable al inspeccionar cualquier columna numérica. | P3 | Bajo |
+| 414 | `[x]` | Atajo `Ctrl+C` sobre una fila enfocada de `data_table` para copiarla en TSV | Copiar registros sin tener que buscar el botón «Copiar» al final de la fila. | P3 | Bajo |
+| 415 | `[x]` | Control `x-ui: "json-viewer"` colapsable de solo lectura | Inspeccionar objetos estructurados o respuestas de API de forma limpia en vistas de detalle. | P3 | Bajo |
 
 ### 4. Markdown, Redacción y Visualización (`Visualización`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 416 | `[ ]` | Gráfico de cascada (*waterfall*) en SVG para flujos de caja e ingresos/egresos | Visualizar con claridad cómo se compone un saldo final paso a paso. | P3 | Medio |
-| 417 | `[ ]` | Soporte de escala logarítmica opcional (`scale: "log"`) en gráficos de línea y barras | Evitar que un valor atípico aplaste el resto de las barras de un análisis. | P3 | Bajo |
-| 418 | `[ ]` | Exportar conjunto de datos de cualquier gráfico `chart` directamente a CSV | Descargar la serie exacta que alimenta el gráfico con un clic. | P3 | Bajo |
-| 419 | `[ ]` | Guardado rápido de borrador Markdown como archivo `.md` local | Botón «Descargar .md» en el editor Markdown para resguardar textos largos fuera de la app. | P3 | Bajo |
-| 420 | `[ ]` | Modo de comparación de 2 gráficos lado a lado en bloques `dashboard` | Disposición en grilla responsiva automática para paneles analíticos. | P3 | Bajo |
+| 416 | `[x]` | Gráfico de cascada (*waterfall*) en SVG para flujos de caja e ingresos/egresos | Visualizar con claridad cómo se compone un saldo final paso a paso. | P3 | Medio |
+| 417 | `[x]` | Soporte de escala logarítmica opcional (`scale: "log"`) en gráficos de línea y barras | Evitar que un valor atípico aplaste el resto de las barras de un análisis. | P3 | Bajo |
+| 418 | `[x]` | Exportar conjunto de datos de cualquier gráfico `chart` directamente a CSV | Descargar la serie exacta que alimenta el gráfico con un clic. | P3 | Bajo |
+| 419 | `[x]` | Guardado rápido de borrador Markdown como archivo `.md` local | Botón «Descargar .md» en el editor Markdown para resguardar textos largos fuera de la app. | P3 | Bajo |
+| 420 | `[x]` | Modo de comparación de 2 gráficos lado a lado en bloques `dashboard` | Disposición en grilla responsiva automática para paneles analíticos. | P3 | Bajo |
 
 ### 5. Perfiles, SQLite y Respaldos `.appbackup` (`Datos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 421 | `[ ]` | Registro local de historial de respaldos realizados por perfil | Ver en «Mis datos» las últimas 10 fechas en que guardaste o restauraste un `.appbackup`. | P3 | Bajo |
-| 422 | `[ ]` | Alerta preventiva si el tamaño del archivo `-wal` crece de forma inusual | Ofrecer ejecutar un checkpoint `TRUNCATE` seguro en un clic. | P3 | Bajo |
-| 423 | `[ ]` | Analizador de índices y sugerencias (`EXPLAIN QUERY PLAN`) en modo desarrollador | Detectar consultas lentas sin índice durante pruebas con volúmenes reales. | P3 | Medio |
-| 424 | `[ ]` | Respaldo previo automático antes de desinstalar «conservando datos» | Ofrecer crear una copia `.appbackup` portable antes de quitar una aplicación. | P3 | Bajo |
-| 425 | `[ ]` | Limpieza programada de respaldos `.db` huérfanos de perfiles ya eliminados | Mantener el directorio `modules/` limpio sin archivos olvidados. | P3 | Bajo |
+| 421 | `[x]` | Registro local de historial de respaldos realizados por perfil | Ver en «Mis datos» las últimas 10 fechas en que guardaste o restauraste un `.appbackup`. | P3 | Bajo |
+| 422 | `[x]` | Alerta preventiva si el tamaño del archivo `-wal` crece de forma inusual | Ofrecer ejecutar un checkpoint `TRUNCATE` seguro en un clic. | P3 | Bajo |
+| 423 | `[x]` | Analizador de índices y sugerencias (`EXPLAIN QUERY PLAN`) en modo desarrollador | Detectar consultas lentas sin índice durante pruebas con volúmenes reales. | P3 | Medio |
+| 424 | `[x]` | Respaldo previo automático antes de desinstalar «conservando datos» | Ofrecer crear una copia `.appbackup` portable antes de quitar una aplicación. | P3 | Bajo |
+| 425 | `[x]` | Limpieza programada de respaldos `.db` huérfanos de perfiles ya eliminados | Mantener el directorio `modules/` limpio sin archivos olvidados. | P3 | Bajo |
 
 ### 6. Typst, Plantillas, Vista Previa e Impresión (`Typst`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 426 | `[ ]` | Medidor de tiempo de compilación Typst en el Gestor de plantillas | Detectar bucles o tablas excesivamente costosas al diseñar plantillas personalizadas. | P3 | Bajo |
-| 427 | `[ ]` | Botón «Restablecer membrete por defecto» en el modal de impresión | Limpiar rápidamente organización, subtítulo, pie y marca de agua en un clic. | P3 | Bajo |
-| 428 | `[ ]` | Verificar actualización/integridad de todos los paquetes `@preview/*` en un clic | Botón «Re-verificar todos los SHA-256» en el Gestor de plantillas. | P3 | Bajo |
-| 429 | `[ ]` | Eliminar paquetes `@preview/*` que ninguna aplicación instalada usa | Liberar espacio de `typst_packages/` desde el Gestor de plantillas. | P3 | Bajo |
-| 430 | `[ ]` | Soporte de códigos de barras 1D (Code 128 / EAN-13) en plantillas `@platform/*` | Imprimir etiquetas de inventario o comprobantes escaneables con lector de barras. | P3 | Medio |
+| 426 | `[x]` | Medidor de tiempo de compilación Typst en el Gestor de plantillas | Detectar bucles o tablas excesivamente costosas al diseñar plantillas personalizadas. | P3 | Bajo |
+| 427 | `[x]` | Botón «Restablecer membrete por defecto» en el modal de impresión | Limpiar rápidamente organización, subtítulo, pie y marca de agua en un clic. | P3 | Bajo |
+| 428 | `[x]` | Verificar actualización/integridad de todos los paquetes `@preview/*` en un clic | Botón «Re-verificar todos los SHA-256» en el Gestor de plantillas. | P3 | Bajo |
+| 429 | `[x]` | Eliminar paquetes `@preview/*` que ninguna aplicación instalada usa | Liberar espacio de `typst_packages/` desde el Gestor de plantillas. | P3 | Bajo |
+| 430 | `[x]` | Soporte de códigos de barras 1D (Code 128 / EAN-13) en plantillas `@platform/*` | Imprimir etiquetas de inventario o comprobantes escaneables con lector de barras. | P3 | Medio |
 
 ### 7. Archivos, Carpetas `folder_id` y Drag & Drop (`Archivos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 431 | `[ ]` | Reanudación visual con detalle de velocidad (`MB/s`) en descargas grandes | Mostrar progreso, tamaño descargado y tiempo restante estimado en la barra inferior. | P3 | Bajo |
-| 432 | `[ ]` | Filtro de extensiones interactivo al soltar carpetas en modo Drag & Drop | Indicar claramente que las carpetas se autorizan vía `folder_id` y no por drop directo. | P3 | Bajo |
-| 433 | `[ ]` | Botón «Verificar archivos rotos o vacíos» en el explorador de `files/` | Detectar adjuntos de 0 bytes dejados por importaciones interrumpidas. | P3 | Bajo |
-| 434 | `[ ]` | Límite configurable de tamaño de vista previa CSV (5 / 10 / 20 filas) | Permitir inspeccionar encabezados desplazados o filas de notas en CSVs bancarios. | P3 | Bajo |
-| 435 | `[ ]` | Soporte de archivos `.tsv` (separados por tabulación) en `preview_csv` y detección automática | Importar exportaciones de planillas científicas o administrativas sin renombrarlas a `.csv`. | P3 | Bajo |
+| 431 | `[x]` | Reanudación visual con detalle de velocidad (`MB/s`) en descargas grandes | Mostrar progreso, tamaño descargado y tiempo restante estimado en la barra inferior. | P3 | Bajo |
+| 432 | `[x]` | Filtro de extensiones interactivo al soltar carpetas en modo Drag & Drop | Indicar claramente que las carpetas se autorizan vía `folder_id` y no por drop directo. | P3 | Bajo |
+| 433 | `[x]` | Botón «Verificar archivos rotos o vacíos» en el explorador de `files/` | Detectar adjuntos de 0 bytes dejados por importaciones interrumpidas. | P3 | Bajo |
+| 434 | `[x]` | Límite configurable de tamaño de vista previa CSV (5 / 10 / 20 filas) | Permitir inspeccionar encabezados desplazados o filas de notas en CSVs bancarios. | P3 | Bajo |
+| 435 | `[x]` | Soporte de archivos `.tsv` (separados por tabulación) en `preview_csv` y detección automática | Importar exportaciones de planillas científicas o administrativas sin renombrarlas a `.csv`. | P3 | Bajo |
 
 ### 8. Red, Offline, Llavero y Privacidad (`Red`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 436 | `[ ]` | Historial persistente opcional (últimos 7 días) de auditoría de red rotativo | Permitir auditar actividad de red entre reinicios del host si el usuario activa la opción. | P3 | Medio |
-| 437 | `[ ]` | Contador visual de cuota de rate-limit restante por host en Ajustes | Ver si una app se acerca al tope de 30 req/min hacia una API externa. | P3 | Bajo |
-| 438 | `[ ]` | Soporte de botón «Copiar comando curl sanitizado» en el visor de auditoría | Reproducir fallas de endpoints públicos en terminal (omitiendo siempre headers de auth). | P3 | Bajo |
-| 439 | `[ ]` | Aviso si una app en `sandboxed_iframe` intenta acceder a una acción no declarada | Registrar intentos bloqueados de forma clara en el historial de mensajes y `host.log`. | P3 | Bajo |
-| 440 | `[ ]` | Panel de resumen de todos los permisos otorgados entre todas las apps instaladas | Auditar desde Preferencias del Host qué apps tienen acceso a red, carpetas o sidecars. | P3 | Medio |
+| 436 | `[x]` | Historial persistente opcional (últimos 7 días) de auditoría de red rotativo | Permitir auditar actividad de red entre reinicios del host si el usuario activa la opción. | P3 | Medio |
+| 437 | `[x]` | Contador visual de cuota de rate-limit restante por host en Ajustes | Ver si una app se acerca al tope de 30 req/min hacia una API externa. | P3 | Bajo |
+| 438 | `[x]` | Soporte de botón «Copiar comando curl sanitizado» en el visor de auditoría | Reproducir fallas de endpoints públicos en terminal (omitiendo siempre headers de auth). | P3 | Bajo |
+| 439 | `[x]` | Aviso si una app en `sandboxed_iframe` intenta acceder a una acción no declarada | Registrar intentos bloqueados de forma clara en el historial de mensajes y `host.log`. | P3 | Bajo |
+| 440 | `[x]` | Panel de resumen de todos los permisos otorgados entre todas las apps instaladas | Auditar desde Preferencias del Host qué apps tienen acceso a red, carpetas o sidecars. | P3 | Medio |
 
 ### 9. Rendimiento, Recuperación y Accesibilidad (`Estabilidad`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 441 | `[ ]` | Watchdog progresivo: aviso suave a los 10 s antes del banner de recuperación de 15 s | Informar «La operación está tardando más de lo habitual…» con botón «Cancelar» temprano. | P3 | Bajo |
-| 442 | `[ ]` | Telemetría 100% local de estabilidad (conteo de crashes y timeouts por app) | Mostrar en Preferencias si un módulo falla seguido y sugerir abrirlo en modo seguro. | P3 | Bajo |
-| 443 | `[ ]` | Reparación automática de `settings.json` corrupto con copia `.bak` | Si un corte de luz daña `settings.json`, respaldar el archivo dañado y regenerar defaults avisando al usuario. | P3 | Bajo |
-| 444 | `[ ]` | Guardado diferido (*debounced*) del tamaño y posición de ventana al moverla | Evitar perder la geometría si el proceso muere inesperadamente antes de `CloseRequested`. | P3 | Bajo |
-| 445 | `[ ]` | Validación de resolución multi-monitor al restaurar `window_state` | Recolocar la ventana en el monitor principal si el monitor secundario fue desconectado. | P3 | Medio |
+| 441 | `[x]` | Watchdog progresivo: aviso suave a los 10 s antes del banner de recuperación de 15 s | Informar «La operación está tardando más de lo habitual…» con botón «Cancelar» temprano. | P3 | Bajo |
+| 442 | `[x]` | Telemetría 100% local de estabilidad (conteo de crashes y timeouts por app) | Mostrar en Preferencias si un módulo falla seguido y sugerir abrirlo en modo seguro. | P3 | Bajo |
+| 443 | `[x]` | Reparación automática de `settings.json` corrupto con copia `.bak` | Si un corte de luz daña `settings.json`, respaldar el archivo dañado y regenerar defaults avisando al usuario. | P3 | Bajo |
+| 444 | `[x]` | Guardado diferido (*debounced*) del tamaño y posición de ventana al moverla | Evitar perder la geometría si el proceso muere inesperadamente antes de `CloseRequested`. | P3 | Bajo |
+| 445 | `[x]` | Validación de resolución multi-monitor al restaurar `window_state` | Recolocar la ventana en el monitor principal si el monitor secundario fue desconectado. | P3 | Medio |
 
 ### 10. DX, CLI, SDK Python y Ecosistema (`DX`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 446 | `[ ]` | Subcomando `paltaforma logs` para leer y seguir `logs/host.log` en color desde terminal | Facilitar depuración rápida mientras desarrollás un módulo local. | P3 | Bajo |
-| 447 | `[ ]` | Perfilador de llamadas `host.*` en la Consola Python (conteo y latencia por capacidad) | Ver cuántas queries SQLite o llamadas `host.net` ejecuta cada acción de la app. | P3 | Medio |
-| 448 | `[ ]` | Generador de casos de prueba de fuzzing para `run_action` en `host_simulator.py` | Probar automáticamente payloads vacíos, nulos y strings largos contra cada acción del módulo. | P3 | Medio |
-| 449 | `[ ]` | Soporte de `pytest-asyncio` y cobertura (`coverage.py`) documentado en plantilla `paltaforma new` | Promover buenas prácticas de testing desde el minuto cero. | P3 | Bajo |
-| 450 | `[ ]` | Verificador de compatibilidad de versiones de `min_host_version` contra la API usada | Advertir en `paltaforma check` si el módulo usa funciones Fase 3 declarando `min_host_version = "0.1.0"`. | P3 | Bajo |
+| 446 | `[x]` | Subcomando `paltaforma logs` para leer y seguir `logs/host.log` en color desde terminal | Facilitar depuración rápida mientras desarrollás un módulo local. | P3 | Bajo |
+| 447 | `[x]` | Perfilador de llamadas `host.*` en la Consola Python (conteo y latencia por capacidad) | Ver cuántas queries SQLite o llamadas `host.net` ejecuta cada acción de la app. | P3 | Medio |
+| 448 | `[x]` | Generador de casos de prueba de fuzzing para `run_action` en `host_simulator.py` | Probar automáticamente payloads vacíos, nulos y strings largos contra cada acción del módulo. | P3 | Medio |
+| 449 | `[x]` | Soporte de `pytest-asyncio` y cobertura (`coverage.py`) documentado en plantilla `paltaforma new` | Promover buenas prácticas de testing desde el minuto cero. | P3 | Bajo |
+| 450 | `[x]` | Verificador de compatibilidad de versiones de `min_host_version` contra la API usada | Advertir en `paltaforma check` si el módulo usa funciones Fase 3 declarando `min_host_version = "0.1.0"`. | P3 | Bajo |
 
 ---
 

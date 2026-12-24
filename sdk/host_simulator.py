@@ -414,14 +414,30 @@ class _SimFiles:
         next_off = offset + len(chunk)
         return {"text": text, "truncated": next_off < len(raw), "next_offset": next_off, "detected_encoding": det}
 
-    async def preview_csv(self, file_handle: str):
-        res = await self.read_text(file_handle, 0, 16384, "auto")
+    async def preview_csv(self, file_handle: str, max_rows: int = 5):
+        """Previsualiza CSV o TSV con límite configurable de filas (Fase 9 #434, #435)."""
+        name = self._sim._handles.get(file_handle, ("", b""))[0]
+        limit = max(1, min(int(max_rows or 5), 50))
+        res = await self.read_text(file_handle, 0, 65536 if limit > 10 else 16384, "auto")
         lines = [l for l in res["text"].splitlines() if l.strip()]
         first = lines[0] if lines else ""
-        delim = ";" if first.count(";") > first.count(",") else ","
+        if name.lower().endswith(".tsv") and "\t" in first:
+            delim = "\t"
+        elif first.count(";") > first.count(",") and first.count(";") >= first.count("\t"):
+            delim = ";"
+        elif first.count("\t") > first.count(",") and first.count("\t") > first.count(";"):
+            delim = "\t"
+        else:
+            delim = ","
         headers = [c.strip() for c in first.split(delim)] if first else []
-        rows = [[c.strip() for c in l.split(delim)] for l in lines[1:6]]
-        return {"delimiter": delim, "detected_encoding": res["detected_encoding"], "headers": headers, "rows": rows}
+        rows = [[c.strip() for c in l.split(delim)] for l in lines[1 : 1 + limit]]
+        return {
+            "delimiter": delim,
+            "detected_encoding": res["detected_encoding"],
+            "max_rows": limit,
+            "headers": headers,
+            "rows": rows,
+        }
 
     async def preview_xlsx(self, file_handle: str):
         """Fase 4 #181: Previsualización acotada de las primeras 5 filas de hojas .xlsx."""
@@ -766,6 +782,51 @@ def install_simulator(profile_id: str = "default", profile_label: str = "Princip
             sys.modules["host"] = prev
         else:
             sys.modules.pop("host", None)
+
+
+async def fuzz_run_action(
+    run_action_fn: Callable[[str, dict[str, Any]], Any],
+    actions: list[str],
+    extra_keys: list[str] | None = None,
+) -> dict[str, Any]:
+    """Fase 9 #448: Generador de fuzzing para `run_action` (payloads vacíos, nulos, strings largos y tipos raros)."""
+    keys = list(extra_keys or ["id", "titulo", "texto", "monto", "fecha", "query"])
+    payloads: list[tuple[str, dict[str, Any]]] = [
+        ("empty", {}),
+        ("all_none", {k: None for k in keys}),
+        ("empty_strings", {k: "" for k in keys}),
+        ("long_strings", {k: "A" * 10_000 for k in keys}),
+        ("negative_and_zero", {k: -999999.99 for k in keys}),
+        ("sql_injection_probe", {k: "'; DROP TABLE notas; --" for k in keys}),
+        ("nested_unexpected", {k: {"nested": [1, None, True]} for k in keys}),
+    ]
+    cases_run = 0
+    crashes: list[dict[str, str]] = []
+    for act in actions:
+        for case_name, pl in payloads:
+            cases_run += 1
+            try:
+                res = run_action_fn(act, dict(pl))
+                if hasattr(res, "__await__"):
+                    await res
+            except HostError:
+                # Expected controlled HostError is acceptable during fuzzing
+                pass
+            except Exception as exc:
+                crashes.append(
+                    {
+                        "action": act,
+                        "case": case_name,
+                        "error_type": type(exc).__name__,
+                        "message": str(exc),
+                    }
+                )
+    return {
+        "tested_actions": len(actions),
+        "cases_run": cases_run,
+        "crashes": crashes,
+        "ok": len(crashes) == 0,
+    }
 
 
 # Fase 4 #199: Fixture reutilizable de pytest (`palta_host`) con fallback seguro si pytest no está instalado

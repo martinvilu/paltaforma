@@ -799,6 +799,85 @@ class TestHostSimulatorAndCli(unittest.TestCase):
         self.assertIn("permissions", schema_obj["properties"])
         self.assertIn("@platform/letter-official:1.0", str(schema_obj))
 
+    def test_fase9_cli_logs_min_host_pytest_tsv_and_fuzzer(self):
+        """Fase 9 (#434, #435, #446, #448, #449, #450): TSV/max_rows preview, logs, fuzzer, pytest pyproject & min_host_version."""
+        import json
+        from host_simulator import fuzz_run_action
+
+        # #434, #435, #448: Configurable preview_csv rows, .tsv auto-delimiter & run_action fuzzer
+        async def run_sim():
+            with install_simulator() as sim:
+                import host
+
+                tsv_lines = ["Item\tMonto"] + [f"Fila{i}\t{i * 100}" for i in range(1, 25)]
+                sim.register_fake_file("fh_tsv", "datos.tsv", "\n".join(tsv_lines))
+                prev12 = await host.files.preview_csv("fh_tsv", max_rows=12)
+                self.assertEqual(prev12["delimiter"], "\t")
+                self.assertEqual(len(prev12["rows"]), 12)
+
+                async def safe_action(action: str, payload: dict):
+                    _ = str(payload.get("titulo") or "")
+                    return {"type": "notification", "level": "info", "message": action}
+
+                rep_ok = await fuzz_run_action(safe_action, ["guardar", "buscar"])
+                self.assertTrue(rep_ok["ok"])
+                self.assertGreaterEqual(rep_ok["cases_run"], 14)
+
+                async def buggy_action(_action: str, payload: dict):
+                    return {"len": len(payload["titulo"])}  # crashes on None / missing
+
+                rep_bad = await fuzz_run_action(buggy_action, ["guardar"])
+                self.assertFalse(rep_bad["ok"])
+                self.assertGreater(len(rep_bad["crashes"]), 0)
+
+        asyncio.run(run_sim())
+
+        cli = REPO_ROOT / "scripts" / "paltaforma-cli.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            # #449: `paltaforma new` generates pyproject.toml with pytest-asyncio & coverage config
+            mod_dir = Path(tmp) / "app-f9"
+            subprocess.run(
+                [sys.executable, str(cli), "new", "App F9", "--dir", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            pyproj = mod_dir / "pyproject.toml"
+            self.assertTrue(pyproj.is_file())
+            self.assertIn("asyncio_mode", pyproj.read_text(encoding="utf-8"))
+
+            # #450: `paltaforma check` warns when min_host_version is too old for Phase 3/Exchange APIs
+            toml_path = mod_dir / "module.toml"
+            toml_txt = toml_path.read_text(encoding="utf-8").replace(
+                'min_host_version = "0.3.0"', 'min_host_version = "0.1.0"'
+            ) + '\n[permissions.exchange]\nconsumes = ["palta.contact/v1"]\n'
+            toml_path.write_text(toml_txt, encoding="utf-8")
+            r_chk = subprocess.run(
+                [sys.executable, str(cli), "check", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_chk.returncode, 0, r_chk.stderr)
+            self.assertIn("Compatibilidad (#450)", r_chk.stdout)
+
+            # #446: `paltaforma logs` reads JSONL host.log cleanly
+            fake_log = Path(tmp) / "host.log"
+            fake_log.write_text(
+                json.dumps({"timestamp": "2026-12-24T10:00:00Z", "level": "info", "component": "host", "message": "Arranque OK"}) + "\n"
+                + json.dumps({"timestamp": "2026-12-24T10:01:00Z", "level": "error", "component": "net", "message": "Timeout simulado"}) + "\n",
+                encoding="utf-8",
+            )
+            r_logs = subprocess.run(
+                [sys.executable, str(cli), "logs", "--path", str(fake_log), "--lines", "10", "--no-color"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_logs.returncode, 0, r_logs.stderr)
+            self.assertIn("Arranque OK", r_logs.stdout)
+            self.assertIn("Timeout simulado", r_logs.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

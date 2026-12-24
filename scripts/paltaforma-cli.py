@@ -442,6 +442,27 @@ if __name__ == "__main__":
         json.dumps(pyright_cfg, indent=2) + "\n", encoding="utf-8"
     )
 
+    # Fase 9 #449: Document pytest-asyncio and coverage.py configuration out of the box
+    pyproject_toml = f'''[project]
+name = "{slug}"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+python_files = ["test_*.py"]
+addopts = "-q"
+
+[tool.coverage.run]
+source = ["."]
+omit = ["test_*.py"]
+
+# Comandos sugeridos (Fase 9 #449):
+#   pytest --asyncio-mode=auto
+#   coverage run -m pytest && coverage report -m
+'''
+    (target / "pyproject.toml").write_text(pyproject_toml, encoding="utf-8")
+
     # Fase 6 #298: Optional GitHub Actions CI workflow template (`--ci`)
     if getattr(args, "ci", False):
         wf_dir = target / ".github" / "workflows"
@@ -668,6 +689,33 @@ def validate_module_dir(mod_dir: Path) -> tuple[list[str], list[str], dict | Non
 
     # Fase 5 #246: Validador de seguridad estática AST para archivos Python del módulo
     warnings.extend(inspect_python_security_warnings(mod_dir))
+
+    # Fase 9 #450: Check min_host_version compatibility against Phase 2/3/Exchange/Sidecar APIs used
+    def _semver_tuple(v: str) -> tuple[int, int, int] | None:
+        m = re.match(r"^(\d+)\.(\d+)\.(\d+)", v.strip())
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+    min_ver_t = _semver_tuple(min_host)
+    if min_ver_t is not None:
+        req_ver = (0, 1, 0)
+        req_reasons: list[str] = []
+        if "sidecar" in perms or "folders" in perms or ui_mode == "sandboxed_iframe":
+            if req_ver < (0, 3, 0):
+                req_ver = (0, 3, 0)
+            req_reasons.append("Fase 3 (sidecars/carpetas/sandboxed_iframe)")
+        if "exchange" in perms or bool(ex_feeds) or "host.exchange." in py_sources:
+            if req_ver < (0, 3, 0):
+                req_ver = (0, 3, 0)
+            req_reasons.append("Intercambio mediado (host.exchange)")
+        if "export_batch" in py_sources or "preview_xlsx" in py_sources or "preview_zip" in py_sources:
+            if req_ver < (0, 3, 0):
+                req_ver = (0, 3, 0)
+            req_reasons.append("APIs avanzadas (export_batch/preview_xlsx/preview_zip)")
+        if min_ver_t < req_ver and req_reasons:
+            warnings.append(
+                f"Compatibilidad (#450): min_host_version='{min_host}' es menor a '{req_ver[0]}.{req_ver[1]}.{req_ver[2]}' "
+                f"requerida por {', '.join(req_reasons)}."
+            )
 
     # Fase 7 #347: Validador de migraciones SQLite en memoria + PRAGMA foreign_key_check
     if perms.get("sqlite") and entry and (mod_dir / entry).is_file():
@@ -2023,6 +2071,71 @@ def cmd_docs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_log_line_ansi(raw_line: str, use_color: bool = True) -> str:
+    """Fase 9 #446: Formats a JSONL `logs/host.log` entry with ANSI colors by level."""
+    s = raw_line.strip()
+    if not s:
+        return ""
+    try:
+        obj = json.loads(s)
+        ts = str(obj.get("timestamp", ""))
+        lvl = str(obj.get("level", "info")).upper()
+        comp = str(obj.get("component", "host"))
+        msg = str(obj.get("message", ""))
+        if not use_color:
+            return f"[{ts}] [{lvl:<5}] ({comp}) {msg}"
+        color = {
+            "ERROR": "\033[31m",
+            "WARN": "\033[33m",
+            "WARNING": "\033[33m",
+            "INFO": "\033[32m",
+        }.get(lvl, "\033[36m")
+        reset = "\033[0m"
+        return f"\033[90m{ts}\033[0m {color}[{lvl:<5}]{reset} ({comp}) {msg}"
+    except Exception:
+        return s
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    """Fase 9 #446: Lee y opcionalmente sigue `logs/host.log` en color desde terminal."""
+    if args.path:
+        log_path = Path(args.path).resolve()
+    else:
+        candidates = [
+            Path.home() / ".local" / "share" / "paltaforma" / "logs" / "host.log",
+            Path.home() / "Library" / "Application Support" / "paltaforma" / "logs" / "host.log",
+            Path(os.environ.get("APPDATA", "")) / "paltaforma" / "logs" / "host.log",
+        ]
+        log_path = next((p for p in candidates if p.is_file()), candidates[0])
+    if not log_path.is_file():
+        print(f"ERROR: No se encontró el archivo de log en '{log_path}'.", file=sys.stderr)
+        return 1
+
+    use_color = not getattr(args, "no_color", False)
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    tail_n = max(1, int(getattr(args, "lines", 50) or 50))
+    for ln in lines[-tail_n:]:
+        formatted = _format_log_line_ansi(ln, use_color=use_color)
+        if formatted:
+            print(formatted)
+
+    if getattr(args, "follow", False):
+        try:
+            with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                fh.seek(0, os.SEEK_END)
+                while True:
+                    line = fh.readline()
+                    if line:
+                        formatted = _format_log_line_ansi(line, use_color=use_color)
+                        if formatted:
+                            print(formatted, flush=True)
+                    else:
+                        time.sleep(0.35)
+        except KeyboardInterrupt:
+            return 0
+    return 0
+
+
 def cmd_init_workspace(args: argparse.Namespace) -> int:
     """Fase 8 #399: Inicializa un repositorio multi-módulo para paltaforma."""
     target = Path(args.dir).resolve()
@@ -2170,6 +2283,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_init_ws.add_argument("dir", help="Carpeta destino del workspace multi-módulo.")
     p_init_ws.set_defaults(func=cmd_init_workspace)
+
+    p_logs = sub.add_parser("logs", help="Leer y seguir logs/host.log en color desde la terminal.")
+    p_logs.add_argument("--path", help="Ruta explícita a host.log (opcional).")
+    p_logs.add_argument("--lines", type=int, default=50, help="Cantidad de líneas finales a mostrar (default 50).")
+    p_logs.add_argument("--follow", "-f", action="store_true", help="Seguir nuevas líneas en vivo.")
+    p_logs.add_argument("--no-color", action="store_true", help="Desactivar códigos de color ANSI.")
+    p_logs.set_defaults(func=cmd_logs)
 
     p_doc = sub.add_parser("doctor", help="Verificar versiones de Python, Node, Rust, runtime-lock.json y permisos.")
     p_doc.add_argument("--json", action="store_true", help="Mostrar salida en formato JSON.")
