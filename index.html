@@ -128,6 +128,7 @@
                 <option value="recent">Orden: Recientes</option>
                 <option value="most_used">Orden: Más usadas</option>
                 <option value="alpha">Orden: Alfabético (A–Z)</option>
+                <option value="disk_size">Orden: Tamaño en disco</option>
               </select>
               <input
                 id="launcher-search"
@@ -539,7 +540,12 @@
               </button>
             </div>
           </div>
-          <button id="btn-save-branding" type="button" class="btn btn-sm">Guardar membrete</button>
+          <div class="inline-actions">
+            <button id="btn-save-branding" type="button" class="btn btn-sm btn-primary">Guardar membrete</button>
+            <button id="btn-reset-branding" type="button" class="btn btn-sm btn-ghost" title="Limpiar organización, subtítulo, pie y marca de agua">
+              Restablecer membrete por defecto
+            </button>
+          </div>
         </div>
       </details>
 
@@ -657,13 +663,17 @@
           <div id="settings-offline-queue" class="stack"></div>
 
           <hr />
-          <h2>Estadísticas y caché por dominio</h2>
+          <h2>Estadísticas, rate-limit y caché por dominio</h2>
+          <div id="settings-net-ratelimit" class="stack"></div>
           <div id="settings-net-host-stats" class="stack"></div>
 
           <hr />
-          <div class="inline-actions" style="justify-content: space-between">
+          <div class="inline-actions" style="justify-content: space-between; flex-wrap: wrap">
             <h2 style="margin: 0">Actividad reciente de red</h2>
             <div class="inline-actions">
+              <button id="btn-load-persistent-net-audit" type="button" class="btn btn-sm" title="Ver historial persistente de los últimos 7 días (si está habilitado en Preferencias)">
+                Últimos 7 días
+              </button>
               <input
                 id="audit-filter-input"
                 type="search"
@@ -747,6 +757,15 @@
             <button id="btn-export-inventory" type="button" class="btn btn-sm">
               Exportar inventario de perfiles (JSON)
             </button>
+            <button id="btn-cleanup-orphan-dbs" type="button" class="btn btn-sm" title="Eliminar carpetas/archivos .db huérfanos de perfiles ya borrados">
+              Limpiar huérfanos (.db)
+            </button>
+          </div>
+          <div id="wal-health-banner" class="warning-box inline-actions" style="justify-content: space-between" hidden>
+            <span id="wal-health-text"></span>
+            <button id="btn-wal-checkpoint" type="button" class="btn btn-sm btn-primary">
+              Ejecutar checkpoint TRUNCATE
+            </button>
           </div>
           <div id="db-schema-versions" class="muted" hidden></div>
           <details class="branding-details">
@@ -768,9 +787,11 @@
                   <input id="ro-sql-db" type="text" value="principal" style="width: 120px" />
                 </label>
                 <button id="btn-run-ro-sql" type="button" class="btn btn-sm btn-primary">Ejecutar SELECT</button>
+                <button id="btn-sql-explain" type="button" class="btn btn-sm" title="Ejecutar EXPLAIN QUERY PLAN y sugerir índices">Analizar plan (EXPLAIN)</button>
                 <button id="btn-export-ro-sql-csv" type="button" class="btn btn-sm" hidden>Exportar resultado CSV</button>
               </div>
               <textarea id="ro-sql-input" class="code-textarea" rows="3" placeholder="SELECT name, type FROM sqlite_master WHERE type='table';"></textarea>
+              <div id="sql-explain-output" class="inspect-box" hidden></div>
               <div id="ro-sql-meta" class="muted"></div>
               <div id="ro-sql-result" class="table-region"></div>
             </div>
@@ -883,6 +904,12 @@
 
           <hr />
           <div class="inline-actions" style="justify-content: space-between">
+            <h2 style="margin: 0">Registro de últimos 10 respaldos y restauraciones</h2>
+          </div>
+          <ul id="backup-history-list" class="profiles-list"></ul>
+
+          <hr />
+          <div class="inline-actions" style="justify-content: space-between">
             <h2 style="margin: 0">Historial de respaldos automáticos (.db)</h2>
             <input
               id="db-backups-filter"
@@ -900,6 +927,9 @@
             <div class="inline-actions">
               <button id="btn-export-private-zip" type="button" class="btn btn-sm" title="Comprimir y descargar todos los archivos privados en un .zip">
                 Exportar todos (.zip)
+              </button>
+              <button id="btn-scan-broken-files" type="button" class="btn btn-sm" title="Detectar archivos vacíos (0 bytes) o con firma corrupta en files/">
+                Verificar archivos rotos
               </button>
               <button id="btn-private-tree-view" type="button" class="btn btn-sm" aria-pressed="true" title="Alternar vista en árbol por subcarpetas">
                 🌳 Árbol
@@ -1064,16 +1094,25 @@
             </div>
           </div>
           <ul id="templates-list" class="profiles-list"></ul>
-          <div class="inline-actions">
+          <div class="inline-actions" style="flex-wrap: wrap">
             <h2>Paquetes @preview</h2>
             <button id="btn-import-typst-pkg" type="button" class="btn btn-sm">
               Importar paquete (.zip)
+            </button>
+            <button id="btn-reverify-typst-pkgs" type="button" class="btn btn-sm" title="Re-verificar SHA-256 de todos los paquetes @preview instalados">
+              Re-verificar SHA-256
+            </button>
+            <button id="btn-prune-typst-pkgs" type="button" class="btn btn-sm btn-ghost" title="Eliminar paquetes @preview que ninguna app instalada utiliza">
+              Purgar sin uso
             </button>
           </div>
           <ul id="typst-packages-list" class="profiles-list"></ul>
         </div>
         <div class="stack">
-          <h2>Editor y vista previa en vivo</h2>
+          <div class="inline-actions" style="justify-content: space-between">
+            <h2 style="margin: 0">Editor y vista previa en vivo</h2>
+            <span id="tpl-compile-time-badge" class="badge" hidden>0 ms</span>
+          </div>
           <label class="form-field">
             <span>Nombre de plantilla (a-z, 0-9, -, _)</span>
             <input id="tpl-name-input" type="text" placeholder="Ej.: recibo-personalizado" />
@@ -1224,6 +1263,19 @@
             </div>
           </div>
           <pre id="dev-console-output" class="dev-console-output"></pre>
+          <details id="ipc-profiler-details" class="branding-details">
+            <summary>Perfilador de llamadas <code>host.*</code> (conteo y latencia IPC)</summary>
+            <div class="stack" style="margin-top: 0.45rem">
+              <div class="inline-actions" style="justify-content: space-between">
+                <span class="muted" style="font-size: 0.84rem">Mide llamadas a SQLite, Red, Archivos, Typst y Exchange en esta sesión.</span>
+                <div class="inline-actions">
+                  <button id="btn-ipc-profiler-refresh" type="button" class="btn btn-sm">Actualizar</button>
+                  <button id="btn-ipc-profiler-reset" type="button" class="btn btn-sm btn-ghost">Reiniciar</button>
+                </div>
+              </div>
+              <pre id="ipc-profiler-output" class="dev-console-output" style="max-height: 180px"></pre>
+            </div>
+          </details>
         </div>
       </div>
 
@@ -1348,6 +1400,14 @@
             <input id="pref-strict-privacy" type="checkbox" />
             <span>Verificación estricta de privacidad (confirmar antes de cada salida a red no cacheada)</span>
           </label>
+          <label class="inline-option">
+            <input id="pref-persist-encrypted-drafts" type="checkbox" />
+            <span>Persistir borradores de formularios cifrados en sesión (sobreviven reinicio del Worker)</span>
+          </label>
+          <label class="inline-option">
+            <input id="pref-persist-net-audit-7d" type="checkbox" />
+            <span>Guardar historial persistente rotativo de auditoría de red (últimos 7 días)</span>
+          </label>
           <label class="form-field">
             <span>Duración de notificaciones emergentes (toasts)</span>
             <select id="pref-toast-duration">
@@ -1359,6 +1419,12 @@
           <div class="inline-actions" style="flex-wrap: wrap">
             <button id="btn-export-privacy-statement" type="button" class="btn btn-sm">
               Exportar declaración de privacidad (.md)
+            </button>
+            <button id="btn-export-host-settings" type="button" class="btn btn-sm" title="Exportar preferencias portables (sin rutas locales ni secretos)">
+              Exportar settings.json
+            </button>
+            <button id="btn-import-host-settings" type="button" class="btn btn-sm" title="Importar preferencias portables desde otro equipo">
+              Importar settings.json
             </button>
           </div>
           <label class="inline-option">
@@ -1462,6 +1528,32 @@
         </div>
 
         <div class="stack">
+          <div class="inline-actions" style="justify-content: space-between">
+            <h2 style="margin: 0">Salud del sistema (100% offline)</h2>
+            <button id="btn-refresh-system-health" type="button" class="btn btn-sm">Re-verificar</button>
+          </div>
+          <div id="system-health-panel" class="health-grid"></div>
+
+          <div class="inline-actions" style="flex-wrap: wrap">
+            <button id="btn-open-app-data-support" type="button" class="btn btn-sm" title="Abrir carpeta de datos de paltaforma o de la app activa en el explorador del SO (modo soporte)">
+              Abrir carpeta de datos (soporte)
+            </button>
+            <button id="btn-reregister-scheme" type="button" class="btn btn-sm" title="Re-registrar la asociación paltaforma:// en el SO (útil en Linux/AppImage)">
+              Registrar asociación paltaforma://
+            </button>
+          </div>
+          <p id="scheme-handler-status-label" class="muted" style="margin: 0; font-size: 0.83rem"></p>
+
+          <details class="branding-details">
+            <summary>Auditoría global de permisos otorgados (todas las apps)</summary>
+            <div id="all-apps-permissions-audit" class="stack" style="margin-top: 0.45rem"></div>
+          </details>
+
+          <details class="branding-details">
+            <summary>Telemetría local de estabilidad (crashes y timeouts)</summary>
+            <div id="stability-telemetry-list" class="stack" style="margin-top: 0.45rem"></div>
+          </details>
+
           <div class="inline-actions" style="justify-content: space-between">
             <h2 style="margin: 0">Instancias activas en RAM</h2>
             <div class="inline-actions">

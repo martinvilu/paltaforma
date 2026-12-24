@@ -3559,3 +3559,119 @@ mark.table-search-mark {
   padding-left: 0.45rem;
   font-weight: 600;
 }
+
+/* Fase 9 QoL (#401, #402, #405, #411, #413, #415, #420) */
+.health-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.health-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+}
+
+.health-dot {
+  display: inline-block;
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.health-dot-ok {
+  background: #2d6a4f;
+}
+
+.health-dot-warn {
+  background: #d97706;
+}
+
+.health-dot-error {
+  background: #b42318;
+}
+
+.draft-saved-indicator {
+  font-size: 0.8rem;
+  margin-bottom: 0.25rem;
+}
+
+.json-viewer {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.5rem 0.7rem;
+  background: var(--bg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.84rem;
+  overflow-x: auto;
+}
+
+.json-viewer-children {
+  padding-left: 1rem;
+  border-left: 1px dashed var(--border);
+  margin-left: 0.25rem;
+}
+
+.json-viewer-summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.json-viewer-leaf {
+  padding: 0.08rem 0;
+}
+
+.json-viewer-key {
+  font-weight: 600;
+}
+
+.json-type-string {
+  color: var(--primary);
+}
+
+.json-type-number {
+  color: #0369a1;
+}
+
+.json-type-boolean {
+  color: #9333ea;
+}
+
+.json-type-null {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.table-col-stats-bar {
+  font-size: 0.82rem;
+  padding: 0.4rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.dashboard-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+:root[data-kiosk="true"] #btn-launcher,
+:root[data-kiosk="true"] #view-launcher {
+  display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none !important;
+  }
+}

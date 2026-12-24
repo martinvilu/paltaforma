@@ -39,6 +39,7 @@ import {
 import { mountSandboxedIframe } from "./sandbox-iframe";
 import { evaluatePasswordStrength, generateSpanishPassphrase } from "./password-strength";
 import type { CsvPreviewData } from "./controls/inputs";
+import { setEncryptedSessionDraftsEnabled } from "./controls";
 
 interface ProfileRecord {
   profile_id: string;
@@ -97,7 +98,7 @@ interface GlobalSettings {
   offline_modules?: string[];
   low_memory_mode?: boolean;
   // Fase 6 QoL (#255, #260, #273, #274, #287, #294, #295)
-  launcher_sort?: "recent" | "most_used" | "alpha";
+  launcher_sort?: "recent" | "most_used" | "alpha" | "disk_size";
   launch_counts?: Record<string, number>;
   do_not_disturb?: boolean;
   auto_backup_retention?: number;
@@ -121,6 +122,13 @@ interface GlobalSettings {
   toast_duration_mode?: "4s" | "8s" | "manual";
   muted_toast_categories?: string[];
   credential_notes?: Record<string, { note: string; expires_at?: string | null }>;
+  // Fase 9 QoL (#404, #412, #436, #442)
+  persist_encrypted_drafts?: boolean;
+  persist_net_audit_7d?: boolean;
+  stability_telemetry?: Record<
+    string,
+    { crashes: number; timeouts: number; last_incident_at?: string | null }
+  >;
 }
 
 interface ProfileStorageStats {
@@ -1117,6 +1125,16 @@ const proxy = createWorkerProxyManager({
       type: "module",
     }),
   runtimeBaseUrl: resolveRuntimeBaseUrl(),
+  onSlowOperation: (moduleId, profileId) => {
+    // Fase 9 #441: Progressive 10s gentle warning before 15s recovery banner
+    if (activeModuleId === moduleId && activeProfileId === profileId) {
+      const msg = "La operación está tardando más de lo habitual (10 s)… Podés cancelar o esperar.";
+      elRecoveryText.textContent = msg;
+      elRecoveryBanner.hidden = false;
+      messageHistory.add("info", msg, activeSourceLabel(moduleId));
+      updateHistoryUi();
+    }
+  },
   onUnresponsive: (moduleId, profileId) => {
     if (activeModuleId === moduleId && activeProfileId === profileId) {
       const msg = "La aplicación no respondió al heartbeat (15 s).";
@@ -1124,6 +1142,15 @@ const proxy = createWorkerProxyManager({
       elRecoveryBanner.hidden = false;
       messageHistory.add("warning", msg, activeSourceLabel(moduleId));
       updateHistoryUi();
+      // Fase 9 #442: Record local stability timeout incident
+      void invoke<GlobalSettings>("record_app_stability_incident_cmd", {
+        moduleId,
+        kind: "timeout",
+      })
+        .then((gs) => {
+          hostSettings = gs;
+        })
+        .catch(() => {});
     }
   },
   onResponsive: (moduleId, profileId) => {
@@ -1153,6 +1180,15 @@ const proxy = createWorkerProxyManager({
       elRecoveryBanner.hidden = false;
       messageHistory.add("error", reason, activeSourceLabel(moduleId));
       updateHistoryUi();
+      // Fase 9 #442: Record local stability crash incident
+      void invoke<GlobalSettings>("record_app_stability_incident_cmd", {
+        moduleId,
+        kind: "crash",
+      })
+        .then((gs) => {
+          hostSettings = gs;
+        })
+        .catch(() => {});
     }
   },
   onSuspended: (moduleId, profileId) => {
@@ -1597,9 +1633,13 @@ function renderLauncher() {
       if (ia !== -1 && ib !== -1) return ia - ib;
       if (ia !== -1) return -1;
       if (ib !== -1) return 1;
-      // Fase 6 #255: User-selected launcher sort (Más usadas / Recientes / Alfabético)
+      // Fase 6 #255 + Fase 9 #404: User-selected launcher sort (Más usadas / Recientes / Alfabético / Tamaño en disco)
       const sortMode = hostSettings.launcher_sort ?? "recent";
-      if (sortMode === "most_used") {
+      if (sortMode === "disk_size") {
+        const da = moduleDiskUsageMap[a.module_id] ?? 0;
+        const db = moduleDiskUsageMap[b.module_id] ?? 0;
+        if (db !== da) return db - da;
+      } else if (sortMode === "most_used") {
         const ca = hostSettings.launch_counts?.[a.module_id] ?? 0;
         const cb = hostSettings.launch_counts?.[b.module_id] ?? 0;
         if (cb !== ca) return cb - ca;
@@ -1748,6 +1788,15 @@ function renderLauncher() {
       privBadge.title = "Sin permisos de red saliente";
     }
     badgesRow.append(status, privBadge);
+    // Fase 9 #404: Show total disk size badge per installed app on launcher cards
+    const diskBytes = moduleDiskUsageMap[mod.module_id];
+    if (typeof diskBytes === "number" && diskBytes > 0) {
+      const diskBadge = document.createElement("span");
+      diskBadge.className = "badge";
+      diskBadge.textContent = formatBytes(diskBytes);
+      diskBadge.title = `Espacio total en disco ocupado por ${mod.name} (paquete y perfiles)`;
+      badgesRow.appendChild(diskBadge);
+    }
 
     const summary = document.createElement("p");
     summary.className = "muted";
@@ -2084,6 +2133,12 @@ async function openApp(
         htmlContent,
         title: mod.name,
         onAction: (action, payload) => executeAction(moduleId, action, payload),
+        onBlockedAction: (action, reason) => {
+          // Fase 9 #439: Surface blocked sandboxed_iframe undeclared/invalid action attempts clearly
+          messageHistory.add("warning", reason, mod.name);
+          updateHistoryUi();
+          showToast("warning", `Sandbox bloqueó acción '${action || "(vacía)"}'`, mod.name);
+        },
       });
       currentViewCleanup = async () => frameHandle.cleanup();
     } else {
@@ -2338,7 +2393,17 @@ async function selectTabByIndex(idx: number, recordHistory = true) {
     el.setAttribute("aria-selected", i === idx ? "true" : "false");
   });
   updateAppBreadcrumb(String(view.title ?? view.id));
-  await renderView(view);
+  // Fase 9 #405: Subtle View Transition when switching declarative views (respects prefers-reduced-motion)
+  const reducedMotion =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const startVT = (document as unknown as { startViewTransition?: (cb: () => Promise<void> | void) => void })
+    .startViewTransition;
+  if (!reducedMotion && typeof startVT === "function") {
+    startVT.call(document, () => renderView(view));
+  } else {
+    await renderView(view);
+  }
 }
 
 // Fase 1 #43, Fase 2 #92 (retry on recoverable error) & Fase 3 #109 (desktop notification > 10 s when hidden)
@@ -5777,7 +5842,27 @@ function renderAuditEntries(filterText: string) {
     const relTime = item.timestamp
       ? ` · ${formatRelativeTimeLocalized(item.timestamp, normalizeUiLocale(hostSettings.locale))}`
       : "";
-    li.textContent = `${errPrefix}[${item.profile_id}] ${item.method} ${item.host} → ${st} (${item.bytes} B)${redirPart}${authPart}${relTime}`;
+    const txtSpan = document.createElement("span");
+    txtSpan.textContent = `${errPrefix}[${item.profile_id}] ${item.method} ${item.host} → ${st} (${item.bytes} B)${redirPart}${authPart}${relTime}`;
+    // Fase 9 #438: Sanitized curl copy button (never exposes auth headers or sensitive tokens)
+    const btnCurl = document.createElement("button");
+    btnCurl.type = "button";
+    btnCurl.className = "btn btn-sm btn-ghost";
+    btnCurl.style.marginLeft = "0.5rem";
+    btnCurl.textContent = "Copiar curl";
+    btnCurl.title = "Copiar comando curl sanitizado (sin cabeceras de autenticación)";
+    btnCurl.addEventListener("click", async () => {
+      const m = String(item.method || "GET").toUpperCase();
+      const targetUrl = `https://${item.host}/`;
+      const cmd = m === "GET" ? `curl -i '${targetUrl}'` : `curl -i -X ${m} '${targetUrl}'`;
+      try {
+        await navigator.clipboard?.writeText(cmd);
+        showToast("success", "Comando curl sanitizado copiado al portapapeles.");
+      } catch {
+        showToast("info", cmd);
+      }
+    });
+    li.append(txtSpan, btnCurl);
     if (item.sanitized_headers && item.sanitized_headers.length > 0) {
       li.title = `Cabeceras enviadas (sin valores): ${item.sanitized_headers.join(", ")}`;
     }
@@ -6446,6 +6531,25 @@ document.getElementById("btn-create-backup")?.addEventListener("click", async ()
 document.getElementById("btn-uninstall-keep")?.addEventListener("click", async () => {
   if (!activeModuleId) return;
   const id = activeModuleId;
+  // Fase 9 #424: Offer portable .appbackup export before uninstalling while keeping data
+  if (
+    window.confirm(
+      "¿Querés exportar una copia portable (.appbackup) antes de quitar la aplicación?\n\nAceptar = Guardar respaldo primero · Cancelar = Quitar directamente conservando datos locales"
+    )
+  ) {
+    try {
+      await invoke("create_backup_dialog", {
+        moduleId: id,
+        profileId: activeProfileId,
+        passphrase: null,
+        comment: "Respaldo previo a desinstalación",
+        compression: "fast",
+        writeSha256: false,
+      });
+    } catch {
+      // proceed even if backup cancelled
+    }
+  }
   await proxy.closeAllProfilesOf(id);
   await invoke("uninstall_app", { moduleId: id, deleteData: false });
   dlgSettings.close();
@@ -6816,6 +6920,19 @@ const commandPalette = bindCommandPalette(
         }
       );
     }
+    // Fase 9 #407: Quick health check command (`> salud`) directly from Ctrl+K
+    cmds.push({
+      id: "diag:health",
+      label: "Diagnóstico rápido de salud del sistema",
+      category: "Diagnóstico",
+      actionToken: "salud",
+      subtitle: "Verificar Pyodide, disco, red, llavero y esquema paltaforma://",
+      keywords: ["salud", "health", "diagnostico", "pyodide", "sqlite", "dns"],
+      run: async () => {
+        openHostPrefsModal();
+        await refreshSystemHealthPanel();
+      },
+    });
     // Fase 2 #56 (`?` Preferencias) & #57 (`!` Diagnóstico) quick commands
     cmds.push(
       {
@@ -7470,6 +7587,10 @@ function openHostPrefsModal() {
   if (prefVim) prefVim.checked = Boolean(hostSettings.vim_navigation);
   const prefStrictPriv = document.getElementById("pref-strict-privacy") as HTMLInputElement | null;
   if (prefStrictPriv) prefStrictPriv.checked = Boolean(hostSettings.strict_privacy_confirm);
+  const prefEncDrafts = document.getElementById("pref-persist-encrypted-drafts") as HTMLInputElement | null;
+  if (prefEncDrafts) prefEncDrafts.checked = Boolean(hostSettings.persist_encrypted_drafts);
+  const prefNet7d = document.getElementById("pref-persist-net-audit-7d") as HTMLInputElement | null;
+  if (prefNet7d) prefNet7d.checked = Boolean(hostSettings.persist_net_audit_7d);
   const prefToastDur = document.getElementById("pref-toast-duration") as HTMLSelectElement | null;
   if (prefToastDur) prefToastDur.value = hostSettings.toast_duration_mode ?? "4s";
   const prefRet = document.getElementById("pref-autobackup-retention") as HTMLInputElement | null;
@@ -7489,6 +7610,10 @@ function openHostPrefsModal() {
   renderBootTelemetryBox();
   void renderHostPrefsDynamicPanels();
   void refreshHostLogViewer();
+  void refreshSystemHealthPanel();
+  void refreshSchemeHandlerStatusUi();
+  renderAllAppsPermissionsAudit();
+  renderStabilityTelemetryPanel();
   dlgHostPrefs.showModal();
 }
 
@@ -7541,6 +7666,10 @@ document.getElementById("btn-check-updates")?.addEventListener("click", async ()
     out.textContent = info.update_available
       ? `Nueva versión disponible: v${info.latest_version} (tenés v${info.current_version})`
       : `Estás al día con paltaforma v${info.current_version}. ${info.changelog[0] ?? ""}`;
+    // Fase 9 #408: Reflect available host update discreetly in the System Tray menu
+    void invoke("set_tray_update_available", {
+      latestVersion: info.update_available ? info.latest_version : null,
+    }).catch(() => {});
   } catch (e: any) {
     out.textContent = e?.message ?? String(e);
   }
@@ -7622,7 +7751,13 @@ document.getElementById("btn-save-host-prefs")?.addEventListener("click", async 
     airgapped_registry_readonly: Boolean(
       (document.getElementById("pref-airgapped-registry") as HTMLInputElement | null)?.checked
     ),
-    // Fase 8 QoL (#351, #352, #354, #358, #387, #392)
+    // Fase 8 QoL (#351, #352, #354, #358, #387, #392) + Fase 9 (#412, #436)
+    persist_encrypted_drafts: Boolean(
+      (document.getElementById("pref-persist-encrypted-drafts") as HTMLInputElement | null)?.checked
+    ),
+    persist_net_audit_7d: Boolean(
+      (document.getElementById("pref-persist-net-audit-7d") as HTMLInputElement | null)?.checked
+    ),
     locale: normalizeUiLocale(
       (document.getElementById("pref-locale") as HTMLSelectElement | null)?.value
     ),
@@ -7749,14 +7884,23 @@ async function renderLiveTemplateDraftPreview() {
   // Fase 1 #30: Non-flicker compiling state on live template draft preview
   elTplLivePreview.classList.add("is-compiling");
   try {
-    const res = await invoke<{ page_count: number; pages: PreviewPage[] }>("preview_typst_draft", {
-      moduleId: activeModuleId,
-      profileId: activeProfileId,
-      source: src,
-      sampleData,
-    });
+    const res = await invoke<{ page_count: number; pages: PreviewPage[]; compile_ms?: number }>(
+      "preview_typst_draft",
+      {
+        moduleId: activeModuleId,
+        profileId: activeProfileId,
+        source: src,
+        sampleData,
+      }
+    );
     elTplLiveError.hidden = true;
     tplDraftPreviewRenderer.renderPages(res.pages, res.page_count);
+    // Fase 9 #426: Show live Typst compile duration in Template Manager
+    const compileBadge = document.getElementById("tpl-compile-time-badge");
+    if (compileBadge && typeof res.compile_ms === "number") {
+      compileBadge.textContent = `Compilado en ${res.compile_ms} ms`;
+      compileBadge.hidden = false;
+    }
   } catch (e: any) {
     const msg = e?.message ?? String(e);
     elTplLiveError.textContent = msg;
@@ -8566,7 +8710,18 @@ async function initShell() {
 
   hostSettings = await invoke<GlobalSettings>("get_global_settings");
   applyHostAppearance(hostSettings);
+  setEncryptedSessionDraftsEnabled(Boolean(hostSettings.persist_encrypted_drafts));
+  // Fase 9 #443: Notify user if corrupt settings.json was auto-repaired on boot
+  const settingsRecovered = await invoke<boolean>("take_settings_recovered_notice").catch(() => false);
+  if (settingsRecovered) {
+    showToast(
+      "warning",
+      "Detectamos un settings.json dañado: se guardó una copia en settings.json.bak y se restablecieron los valores por defecto.",
+      "paltaforma"
+    );
+  }
   await refreshModules();
+  void refreshModulesDiskUsage();
 
   // Fase 2 #93: Check crash sentinel from previous unexpected termination
   const crashInfo = await invoke<{ module_id?: string; profile_id?: string } | null>(
@@ -8588,7 +8743,14 @@ async function initShell() {
     }
     const pendingOpenFile = await invoke<string | null>("take_pending_open_file").catch(() => null);
     const pendingDl = await invoke<ParsedDeepLink | null>("take_pending_deeplink");
-    if (pendingOpenFile) {
+    // Fase 9 #402: Single-app Kiosk mode launched via `--app <id> [--profile <pid>]`
+    const kioskCfg = await invoke<{ module_id: string; profile_id: string } | null>(
+      "get_startup_kiosk_args"
+    ).catch(() => null);
+    if (kioskCfg && modules.some((m) => m.module_id === kioskCfg.module_id)) {
+      document.documentElement.dataset.kiosk = "true";
+      await openApp(kioskCfg.module_id, kioskCfg.profile_id || "default", false);
+    } else if (pendingOpenFile) {
       await handleExternalFileOpenIntent(pendingOpenFile);
     } else if (pendingDl) {
       await handleDeepLink(pendingDl);
@@ -8617,13 +8779,17 @@ document.getElementById("btn-last-report")?.addEventListener("click", () => {
   if (last) void openPrintPreviewModal(last);
 });
 
-// #255: Launcher sort selector (Recientes / Más usadas / Alfabético)
+// #255 + Fase 9 #404: Launcher sort selector (Recientes / Más usadas / Alfabético / Tamaño en disco)
 document.getElementById("launcher-sort")?.addEventListener("change", async (e) => {
-  const val = (e.target as HTMLSelectElement).value as "recent" | "most_used" | "alpha";
+  const val = (e.target as HTMLSelectElement).value as "recent" | "most_used" | "alpha" | "disk_size";
   hostSettings = await invoke<GlobalSettings>("save_global_settings", {
     settings: { ...hostSettings, launcher_sort: val },
   });
-  renderLauncher();
+  if (val === "disk_size") {
+    await refreshModulesDiskUsage();
+  } else {
+    renderLauncher();
+  }
 });
 
 // #260: Do Not Disturb toggle button in status bar
@@ -9690,3 +9856,506 @@ void listen("tauri://drag-drop", () => {
     updateHistoryUi();
   }
 })();
+
+// ── Fase 9 QoL UI wiring (#401–#447) ──
+
+let moduleDiskUsageMap: Record<string, number> = {};
+
+async function refreshModulesDiskUsage() {
+  try {
+    moduleDiskUsageMap = await invoke<Record<string, number>>("compute_all_modules_disk_usage_cmd");
+    if (!activeModuleId) renderLauncher();
+  } catch {
+    // ignore
+  }
+}
+
+// #401: System Health 100% offline panel in Preferences
+async function refreshSystemHealthPanel() {
+  const panel = document.getElementById("system-health-panel");
+  if (!panel) return;
+  panel.replaceChildren();
+  try {
+    const res = await invoke<{
+      overall_ok: boolean;
+      checks: Array<{ id: string; label: string; status: string; detail: string }>;
+    }>("check_system_health_cmd");
+    for (const c of res.checks) {
+      const row = document.createElement("div");
+      row.className = "health-row";
+      const dot = document.createElement("span");
+      dot.className = `health-dot health-dot-${c.status}`;
+      dot.setAttribute("aria-hidden", "true");
+      const strong = document.createElement("strong");
+      strong.textContent = `${c.label}:`;
+      const det = document.createElement("span");
+      det.className = "muted";
+      det.textContent = c.detail;
+      row.append(dot, strong, det);
+      panel.appendChild(row);
+    }
+  } catch (e: any) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = e?.message ?? String(e);
+    panel.appendChild(p);
+  }
+}
+document.getElementById("btn-refresh-system-health")?.addEventListener("click", () => {
+  void refreshSystemHealthPanel();
+});
+
+// #403: Export & import portable sanitized settings.json
+document.getElementById("btn-export-host-settings")?.addEventListener("click", async () => {
+  try {
+    const ok = await invoke<boolean>("export_global_settings_dialog");
+    if (ok) showToast("success", "Preferencias portables exportadas (sin rutas privadas).");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+document.getElementById("btn-import-host-settings")?.addEventListener("click", async () => {
+  try {
+    const updated = await invoke<GlobalSettings | null>("import_global_settings_dialog");
+    if (!updated) return;
+    hostSettings = updated;
+    applyHostAppearance(hostSettings);
+    setEncryptedSessionDraftsEnabled(Boolean(hostSettings.persist_encrypted_drafts));
+    showToast("success", "Preferencias importadas y aplicadas.");
+    openHostPrefsModal();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #406: Open app data folder in support mode from Preferences
+document.getElementById("btn-open-app-data-support")?.addEventListener("click", async () => {
+  try {
+    await invoke("open_app_data_folder_support_cmd", { moduleId: activeModuleId });
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #409: Ctrl+W closes active app and returns to launcher without closing the host window
+window.addEventListener("keydown", (e: KeyboardEvent) => {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "w") {
+    if (activeModuleId && document.documentElement.dataset.kiosk !== "true") {
+      e.preventDefault();
+      elBtnHome.click();
+      showToast("info", "Volviste al lanzador (Ctrl+W).");
+    }
+  }
+});
+
+// #410: Check & re-register paltaforma:// scheme association in Preferences
+async function refreshSchemeHandlerStatusUi() {
+  const lbl = document.getElementById("scheme-handler-status-label");
+  if (!lbl) return;
+  try {
+    const st = await invoke<{ registered: boolean; exec_matches: boolean; detail: string }>(
+      "check_deeplink_scheme_status"
+    );
+    lbl.textContent = `${st.registered && st.exec_matches ? "✓" : "⚠"} paltaforma:// — ${st.detail}`;
+  } catch {
+    lbl.textContent = "";
+  }
+}
+document.getElementById("btn-reregister-scheme")?.addEventListener("click", async () => {
+  try {
+    const msg = await invoke<string>("register_deeplink_scheme");
+    showToast("success", `Asociación paltaforma:// registrada: ${msg}`);
+    await refreshSchemeHandlerStatusUi();
+    await refreshSystemHealthPanel();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #440: Global summary of granted permissions across all installed apps
+function renderAllAppsPermissionsAudit() {
+  const box = document.getElementById("all-apps-permissions-audit");
+  if (!box) return;
+  box.replaceChildren();
+  if (modules.length === 0) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "Todavía no hay aplicaciones instaladas.";
+    box.appendChild(p);
+    return;
+  }
+  for (const mod of modules) {
+    const parts: string[] = [];
+    const sc = mod.granted_scopes;
+    if (sc.net && ((sc.net.allowed_hosts?.length ?? 0) > 0 || sc.net.allow_user_urls)) {
+      parts.push(`Red HTTPS (${sc.net.allowed_hosts?.join(", ") || "bajo demanda"})`);
+    } else if (sc.net && (sc.net.allowed_local_hosts?.length ?? 0) > 0) {
+      parts.push(`Red LAN (${(sc.net.allowed_local_hosts ?? []).join(", ")})`);
+    } else {
+      parts.push("Sin red");
+    }
+    if (sc.sqlite && Object.keys(sc.sqlite).length > 0) {
+      parts.push(`SQLite: ${Object.keys(sc.sqlite).join(", ")}`);
+    }
+    if (sc.files) parts.push("Archivos");
+    if (sc.folders) parts.push("Carpetas");
+    if (sc.sidecar && sc.sidecar.allowed_sidecars.length > 0) {
+      parts.push(`Sidecars: ${sc.sidecar.allowed_sidecars.join(", ")}`);
+    }
+    const row = document.createElement("div");
+    row.className = "isolation-pill";
+    const strong = document.createElement("strong");
+    strong.textContent = `${mod.name} (v${mod.version}): `;
+    row.append(strong, document.createTextNode(parts.join(" · ")));
+    box.appendChild(row);
+  }
+}
+
+// #442: 100% local stability telemetry panel (crashes & timeouts per app)
+function renderStabilityTelemetryPanel() {
+  const box = document.getElementById("stability-telemetry-list");
+  if (!box) return;
+  box.replaceChildren();
+  const entries = Object.entries(hostSettings.stability_telemetry ?? {});
+  if (entries.length === 0) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "Sin incidentes (crashes ni timeouts) registrados localmente ✓";
+    box.appendChild(p);
+    return;
+  }
+  for (const [modId, st] of entries) {
+    const row = document.createElement("div");
+    row.className = "isolation-pill inline-actions";
+    row.style.justifyContent = "space-between";
+    const info = document.createElement("span");
+    const total = (st.crashes ?? 0) + (st.timeouts ?? 0);
+    const tip = total >= 2 ? " · Sugerencia: abrir en Modo seguro" : "";
+    info.textContent = `${activeSourceLabel(modId)} — Crashes: ${st.crashes}, Timeouts: ${st.timeouts}${tip}`;
+    const btnSafe = document.createElement("button");
+    btnSafe.type = "button";
+    btnSafe.className = "btn btn-sm";
+    btnSafe.textContent = "Abrir en modo seguro";
+    btnSafe.addEventListener("click", () => {
+      dlgHostPrefs.close();
+      void openApp(modId, "default", true);
+    });
+    row.append(info, btnSafe);
+    box.appendChild(row);
+  }
+}
+
+// #421, #422, #437: Refresh backup history, WAL health banner, and net rate-limit statuses on Settings open
+async function refreshPhase9SettingsPanels() {
+  if (!activeModuleId) return;
+  const modId = activeModuleId;
+  const pid = activeProfileId;
+
+  // #421: Per-profile backup history (last 10)
+  const histEl = document.getElementById("backup-history-list");
+  if (histEl) {
+    histEl.replaceChildren();
+    const list = await invoke<
+      Array<{
+        timestamp: string;
+        action: string;
+        encrypted: boolean;
+        size_bytes: number;
+        comment?: string | null;
+        file_name: string;
+      }>
+    >("list_backup_history_cmd", { moduleId: modId, profileId: pid }).catch(() => []);
+    if (list.length === 0) {
+      const li = document.createElement("li");
+      li.className = "muted";
+      li.textContent = "Todavía no hay operaciones de respaldo o restauración registradas para este perfil.";
+      histEl.appendChild(li);
+    } else {
+      for (const h of list) {
+        const li = document.createElement("li");
+        const actLbl = h.action === "restore" ? "Restauración" : "Respaldo";
+        const enc = h.encrypted ? " 🔒" : "";
+        const rel = formatRelativeTimeLocalized(h.timestamp, normalizeUiLocale(hostSettings.locale));
+        li.textContent = `${actLbl}${enc} · ${h.file_name} (${formatBytes(h.size_bytes)}) · ${rel}${h.comment ? ` · «${h.comment}»` : ""}`;
+        histEl.appendChild(li);
+      }
+    }
+  }
+
+  // #422: WAL health check
+  const walBanner = document.getElementById("wal-health-banner");
+  const walText = document.getElementById("wal-health-text");
+  if (walBanner && walText) {
+    const entries = await invoke<
+      Array<{ db_name: string; wal_bytes: number; needs_checkpoint: boolean; reason: string }>
+    >("check_profile_wal_health_cmd", { moduleId: modId, profileId: pid }).catch(() => []);
+    const flagged = entries.filter((e) => e.needs_checkpoint);
+    if (flagged.length > 0) {
+      walText.textContent = `⚠ Crecimiento inusual de -wal en: ${flagged.map((f) => `${f.db_name} (${f.reason})`).join(", ")}`;
+      walBanner.hidden = false;
+    } else {
+      walBanner.hidden = true;
+    }
+  }
+
+  // #437: Remaining rate-limit quota per host
+  const rlBox = document.getElementById("settings-net-ratelimit");
+  if (rlBox) {
+    rlBox.replaceChildren();
+    const statuses = await invoke<
+      Array<{ host: string; remaining: number; limit_per_min: number }>
+    >("get_net_rate_limit_status_cmd", { moduleId: modId, profileId: pid }).catch(() => []);
+    for (const st of statuses) {
+      const p = document.createElement("div");
+      p.className = "isolation-pill";
+      p.textContent = `Cuota rate-limit ${st.host}: ${st.remaining} / ${st.limit_per_min} req/min disponibles`;
+      rlBox.appendChild(p);
+    }
+  }
+}
+document.getElementById("btn-app-settings")?.addEventListener("click", () => {
+  void refreshPhase9SettingsPanels();
+});
+
+// #422: One-click WAL checkpoint TRUNCATE
+document.getElementById("btn-wal-checkpoint")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const res = await invoke<{ checked: number }>("checkpoint_profile_wal_truncate_cmd", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    });
+    showToast("success", `Checkpoint WAL (TRUNCATE) ejecutado sobre ${res.checked} base(s).`);
+    await refreshPhase9SettingsPanels();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #423: EXPLAIN QUERY PLAN analyzer in Read-Only SQLite console
+document.getElementById("btn-sql-explain")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const dbAlias = (document.getElementById("ro-sql-db") as HTMLInputElement | null)?.value.trim() || "principal";
+  const sql = (document.getElementById("ro-sql-input") as HTMLTextAreaElement | null)?.value.trim() || "";
+  const outBox = document.getElementById("sql-explain-output");
+  if (!outBox) return;
+  try {
+    const plan = await invoke<{
+      steps: string[];
+      has_full_table_scan: boolean;
+      suggestions: string[];
+    }>("explain_profile_sql_plan_cmd", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+      dbAlias,
+      sql,
+    });
+    outBox.replaceChildren();
+    const hdr = document.createElement("strong");
+    hdr.textContent = plan.has_full_table_scan
+      ? "⚠ EXPLAIN QUERY PLAN — Escaneo completo detectado"
+      : "✓ EXPLAIN QUERY PLAN — Plan eficiente";
+    const ul = document.createElement("ul");
+    for (const s of [...plan.steps, ...plan.suggestions]) {
+      const li = document.createElement("li");
+      li.textContent = s;
+      ul.appendChild(li);
+    }
+    outBox.append(hdr, ul);
+    outBox.hidden = false;
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #425: Cleanup orphaned profile directories / .db backups
+document.getElementById("btn-cleanup-orphan-dbs")?.addEventListener("click", async () => {
+  try {
+    const rep = await invoke<{ removed_profiles: number; freed_bytes: number }>(
+      "cleanup_orphan_profile_dirs_cmd"
+    );
+    showToast(
+      "success",
+      rep.removed_profiles > 0
+        ? `Limpieza completada: ${rep.removed_profiles} perfil(es) huérfano(s) eliminados (${formatBytes(rep.freed_bytes)} liberados).`
+        : "No se encontraron archivos ni perfiles huérfanos en modules/ ✓"
+    );
+    void refreshModulesDiskUsage();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #427: Reset branding / print profile fields to defaults
+document.getElementById("btn-reset-branding")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const clearIds = [
+    "brand-org",
+    "brand-sub",
+    "brand-footer",
+    "brand-logo",
+    "brand-header-left",
+    "brand-header-center",
+    "brand-header-right",
+    "brand-footer-left",
+    "brand-footer-center",
+    "brand-footer-right",
+    "preview-watermark",
+  ];
+  for (const id of clearIds) {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    if (el) el.value = "";
+  }
+  const ff = document.getElementById("brand-font-family") as HTMLSelectElement | null;
+  if (ff) ff.value = "sans";
+  const fsEl = document.getElementById("brand-font-size") as HTMLInputElement | null;
+  if (fsEl) fsEl.value = "10";
+  const pfs = document.getElementById("preview-font-size") as HTMLSelectElement | null;
+  if (pfs) pfs.value = "10";
+  const pfw = document.getElementById("preview-fit-width") as HTMLInputElement | null;
+  if (pfw) pfw.checked = false;
+  document.getElementById("btn-save-branding")?.click();
+  showToast("info", "Membrete y estilos de impresión restablecidos a valores por defecto.");
+});
+
+// #428 & #429: Re-verify all @preview SHA-256 hashes & prune unused Typst packages
+document.getElementById("btn-reverify-typst-pkgs")?.addEventListener("click", async () => {
+  try {
+    const res = await invoke<{ total: number; verified: number; failed: number }>(
+      "reverify_all_typst_packages_cmd"
+    );
+    showToast(
+      res.failed === 0 ? "success" : "warning",
+      `Paquetes @preview verificados: ${res.verified}/${res.total} íntegros (fallidos: ${res.failed}).`
+    );
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+document.getElementById("btn-prune-typst-pkgs")?.addEventListener("click", async () => {
+  try {
+    const res = await invoke<{ removed_count: number; kept_count: number }>(
+      "prune_unused_typst_packages_cmd"
+    );
+    showToast(
+      "info",
+      res.removed_count > 0
+        ? `Se eliminaron ${res.removed_count} paquete(s) @preview sin uso (conservados: ${res.kept_count}).`
+        : "Todos los paquetes @preview instalados están en uso (o no hay paquetes)."
+    );
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #433: Scan broken or 0-byte private files in files/
+document.getElementById("btn-scan-broken-files")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const broken = await invoke<Array<{ key: string; size_bytes: number; reason: string }>>(
+      "scan_broken_private_files_cmd",
+      { moduleId: activeModuleId, profileId: activeProfileId }
+    );
+    if (broken.length === 0) {
+      showToast("success", "No se encontraron archivos vacíos ni dañados en files/ ✓");
+    } else {
+      showToast(
+        "warning",
+        `Se detectaron ${broken.length} archivo(s) con problemas: ${broken.map((b) => `${b.key} (${b.reason})`).slice(0, 3).join("; ")}`
+      );
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #436: Load persistent 7-day rolling network audit log
+document.getElementById("btn-load-persistent-net-audit")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const entries = await invoke<NetAuditEntry[]>("get_persistent_net_audit_cmd", {
+      moduleId: activeModuleId,
+    });
+    if (entries.length === 0) {
+      showToast(
+        "info",
+        "Sin registros en el historial de 7 días (activá la opción en Preferencias para persistirlo)."
+      );
+      return;
+    }
+    lastAuditSnapshot = entries;
+    renderAuditEntries(
+      (document.getElementById("audit-filter-input") as HTMLInputElement | null)?.value ?? ""
+    );
+    showToast("info", `Mostrando ${entries.length} registro(s) de los últimos 7 días.`);
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #447: IPC host.* call profiler panel inside Python Console
+function renderIpcProfiler() {
+  const out = document.getElementById("ipc-profiler-output");
+  if (!out) return;
+  const rows = proxy.getCapabilityProfile();
+  if (rows.length === 0) {
+    out.textContent = "(Todavía no se registraron llamadas host.* en esta sesión.)";
+    return;
+  }
+  const lines = [
+    "CAPACIDAD                      LLAMADAS   ERRORES   PROM (ms)   MAX (ms)",
+    "------------------------------------------------------------------------",
+    ...rows.map((r) => {
+      const name = `${r.capability}.${r.method}`.padEnd(30, " ").slice(0, 30);
+      const avg = (r.total_ms / Math.max(1, r.calls)).toFixed(1).padStart(9, " ");
+      const max = String(r.max_ms).padStart(8, " ");
+      return `${name} ${String(r.calls).padStart(8, " ")} ${String(r.errors).padStart(9, " ")} ${avg} ${max}`;
+    }),
+  ];
+  out.textContent = lines.join("\n");
+}
+document.getElementById("btn-ipc-profiler-refresh")?.addEventListener("click", renderIpcProfiler);
+document.getElementById("btn-ipc-profiler-reset")?.addEventListener("click", () => {
+  proxy.resetCapabilityProfile();
+  renderIpcProfiler();
+});
+document.getElementById("ipc-profiler-details")?.addEventListener("toggle", (ev) => {
+  if ((ev.target as HTMLDetailsElement).open) renderIpcProfiler();
+});
+
+// #431: Track download progress speed (MB/s) & ETA in status bar
+let lastProgressSample: { at: number; fraction: number } | null = null;
+void listen<{ module_id: string; fraction: number; message: string; bytes_done?: number; bytes_total?: number }>(
+  "paltaforma://ui-progress",
+  (ev) => {
+    const p = ev.payload;
+    if (typeof p.bytes_done === "number" && typeof p.bytes_total === "number" && p.bytes_total > 0) {
+      const now = Date.now();
+      let extra = "";
+      if (lastProgressSample && now > lastProgressSample.at && p.fraction > lastProgressSample.fraction) {
+        const dtSec = (now - lastProgressSample.at) / 1000;
+        const deltaBytes = (p.fraction - lastProgressSample.fraction) * p.bytes_total;
+        const mbps = deltaBytes / (1024 * 1024) / dtSec;
+        const remBytes = Math.max(0, p.bytes_total - p.bytes_done);
+        const etaSec = deltaBytes > 0 ? Math.round((remBytes / deltaBytes) * dtSec) : 0;
+        extra = ` · ${mbps.toFixed(1)} MB/s · ~${etaSec}s rest.`;
+      }
+      lastProgressSample = p.fraction >= 1 ? null : { at: now, fraction: p.fraction };
+      elStatusText.textContent = `${p.message} (${formatBytes(p.bytes_done)} / ${formatBytes(p.bytes_total)}${extra})`;
+    } else if (p.fraction >= 1) {
+      lastProgressSample = null;
+    }
+  }
+);
+
+// #432: Clarify folder_id flow when user drops a folder instead of individual files
+void listen<{ paths?: string[] }>("tauri://drag-drop", (ev) => {
+  const paths = ev.payload?.paths ?? [];
+  if (paths.length > 0 && paths.every((p) => !/\.[a-z0-9]{1,8}$/i.test(p))) {
+    showToast(
+      "info",
+      "Las carpetas completas no se cargan por arrastre directo: usá el selector de carpetas persistentes (folder_id) desde la aplicación o Ajustes.",
+      "paltaforma"
+    );
+  }
+});
