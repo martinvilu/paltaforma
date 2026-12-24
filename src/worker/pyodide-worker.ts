@@ -428,8 +428,9 @@ function installRuntimeFetchShim(runtimeBaseUrl: string) {
           status: 200,
           headers: { "Content-Type": guessContentType(relPath) },
         });
-      } catch (err: any) {
-        return new Response(err?.message ?? "Not Found", { status: 404 });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : "Not Found";
+        return new Response(msg, { status: 404 });
       }
     }
 
@@ -696,12 +697,12 @@ if hasattr(app_main, "on_unload"):
         throw new Error(`RPC desconocido: ${kind}`);
       }
       self.postMessage({ type: "worker_rpc_result", rpc_id, ok: true, data: result });
-    } catch (err: any) {
+    } catch (err: unknown) {
       self.postMessage({
         type: "worker_rpc_result",
         rpc_id,
         ok: false,
-        error: err?.message ?? String(err),
+        error: err instanceof Error ? err.message : String(err),
       });
     }
   }

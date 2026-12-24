@@ -41,8 +41,14 @@ export interface CapabilityResponse {
 export interface WorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void;
   terminate(): void;
-  addEventListener(type: "message" | "error", listener: (event: any) => void): void;
-  removeEventListener(type: "message" | "error", listener: (event: any) => void): void;
+  addEventListener(
+    type: "message" | "error",
+    listener: (event: { data?: unknown; message?: string }) => void
+  ): void;
+  removeEventListener(
+    type: "message" | "error",
+    listener: (event: { data?: unknown; message?: string }) => void
+  ): void;
 }
 
 export interface HostBridge {
@@ -132,7 +138,7 @@ interface ManagedWorker {
   slowNotified: boolean;
   unresponsive: boolean;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
-  pendingRpc: Map<string, { resolve: (val: any) => void; reject: (err: Error) => void }>;
+  pendingRpc: Map<string, { resolve: (val: unknown) => void; reject: (err: Error) => void }>;
   activeCapabilityIds: Set<string>;
 }
 
@@ -181,7 +187,7 @@ export function packBinaryFrame(header: Record<string, unknown>, payload?: Uint8
 }
 
 export function unpackBinaryFrame(buf: ArrayBuffer | Uint8Array): {
-  header: any;
+  header: Record<string, unknown>;
   payload: Uint8Array;
 } {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -361,8 +367,8 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       }
     };
 
-    worker.addEventListener("message", (event: { data: any }) => {
-      const msg = event.data;
+    worker.addEventListener("message", (event: { data?: unknown }) => {
+      const msg = event.data as Record<string, any> | null | undefined;
       if (!msg || typeof msg !== "object") return;
 
       markAlive();
@@ -589,7 +595,7 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       }
     });
 
-    worker.addEventListener("error", (event: any) => {
+    worker.addEventListener("error", (event: { message?: string }) => {
       const reason = event?.message || "El Worker terminó de forma inesperada (posible OOM).";
       options.onWorkerCrash?.(moduleId, profileId, reason);
     });
@@ -736,7 +742,7 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
   ): Promise<{
     accepted: unknown[];
     rejected: Array<{ name: string; reason: string }>;
-    actionResult?: any;
+    actionResult?: unknown;
   }> {
     const entry = resolveEntry(moduleId, profileId);
     if (options.bridge.handleFileDropDetailed) {
@@ -744,7 +750,7 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
         entry.launch.instance_token,
         filePaths
       );
-      let actionResult: any = undefined;
+      let actionResult: unknown = undefined;
       if (!skipWorkerDispatch && res.accepted.length > 0) {
         actionResult = await callWorkerRpc(entry, "on_open_file", { files: res.accepted });
       }

@@ -770,7 +770,11 @@ export function loadMarkdownSnippets(): MarkdownSnippet[] {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed) && parsed.length > 0) {
       return parsed.filter(
-        (s: any) => s && typeof s.label === "string" && typeof s.content === "string"
+        (s: unknown): s is MarkdownSnippet =>
+          Boolean(s) &&
+          typeof s === "object" &&
+          typeof (s as Record<string, unknown>).label === "string" &&
+          typeof (s as Record<string, unknown>).content === "string"
       );
     }
   } catch {
@@ -1916,8 +1920,9 @@ export function createCodeEditorControl(
         JSON.parse(textarea.value);
         status.textContent = "JSON válido";
         textarea.setCustomValidity("");
-      } catch (e: any) {
-        status.textContent = `JSON inválido: ${e?.message ?? "error de sintaxis"}`;
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : "error de sintaxis";
+        status.textContent = `JSON inválido: ${msg}`;
         textarea.setCustomValidity("JSON inválido");
       }
     } else {

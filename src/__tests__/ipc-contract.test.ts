@@ -84,7 +84,7 @@ describe("Contrato estático Rust ↔ TypeScript ↔ Templates", () => {
     const fs = await loadFs();
     const configRs = fs.readFileSync("src-tauri/src/config.rs", "utf-8");
     const installerRs = fs.readFileSync("src-tauri/src/installer.rs", "utf-8");
-    const mainTs = fs.readFileSync("src/main.ts", "utf-8");
+    const ipcTypesTs = fs.readFileSync("src/ipc-types.ts", "utf-8");
 
     const extractRustFields = (src: string, structName: string): Set<string> => {
       const m = new RegExp(`pub struct ${structName}\\s*\\{([\\s\\S]*?)\\n\\}`).exec(src);
@@ -94,7 +94,7 @@ describe("Contrato estático Rust ↔ TypeScript ↔ Templates", () => {
       );
     };
     const extractTsFields = (src: string, ifaceName: string): Set<string> => {
-      const m = new RegExp(`interface ${ifaceName}\\s*\\{([\\s\\S]*?)\\n\\}`).exec(src);
+      const m = new RegExp(`export interface ${ifaceName}\\s*\\{([\\s\\S]*?)\\n\\}`).exec(src);
       expect(m, `Interface ${ifaceName} no encontrada`).toBeTruthy();
       return new Set(
         [...(m?.[1] ?? "").matchAll(/^\s*([a-z_0-9]+)\??\s*:/gm)].map((x) => x[1])
@@ -102,16 +102,16 @@ describe("Contrato estático Rust ↔ TypeScript ↔ Templates", () => {
     };
 
     const gsRust = extractRustFields(configRs, "GlobalSettings");
-    const gsTs = extractTsFields(mainTs, "GlobalSettings");
+    const gsTs = extractTsFields(ipcTypesTs, "GlobalSettings");
     expect([...gsTs].filter((f) => !gsRust.has(f))).toEqual([]);
 
     const ppRust = extractRustFields(configRs, "PrintProfile");
-    const ppTs = extractTsFields(mainTs, "PrintProfile");
+    const ppTs = extractTsFields(ipcTypesTs, "PrintProfile");
     expect([...ppTs].filter((f) => !ppRust.has(f))).toEqual([]);
     expect([...ppRust].filter((f) => !ppTs.has(f))).toEqual([]);
 
     const iiRust = extractRustFields(installerRs, "InstallInspection");
-    const iiTs = extractTsFields(mainTs, "InstallInspection");
+    const iiTs = extractTsFields(ipcTypesTs, "InstallInspection");
     expect([...iiTs].filter((f) => !iiRust.has(f))).toEqual([]);
     expect([...iiRust].filter((f) => !iiTs.has(f))).toEqual([]);
   });
