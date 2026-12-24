@@ -10,7 +10,7 @@
 | SQLite | `host.sqlite(alias)` | 5 |
 | `reports` | `host.reports` | 3 |
 | `net` | `host.net` | 4 |
-| `files` | `host.files` | 21 |
+| `files` | `host.files` | 22 |
 | `sidecar` | `host.sidecar` | 1 |
 | `exchange` | `host.exchange` | 4 |
 | `ui` | `host.ui` | 2 |
@@ -49,6 +49,7 @@
 - `async def read_text(file_handle: str, offset: int = 0, max_bytes: int | None = None, encoding: Literal['auto', 'utf-8', 'windows-1252', 'latin1'] = 'auto') -> dict[str, Any]`
 - `async def preview_csv(file_handle: str) -> dict[str, Any]`
 - `async def preview_xlsx(file_handle: str) -> dict[str, Any]`
+- `async def preview_zip(file_handle: str) -> dict[str, Any]`
 - `async def read_bytes(file_handle: str, offset: int = 0, length: int | None = None) -> dict[str, Any]`
 - `async def write_text(write_handle: str, text: str, offset: int | None = None) -> dict[str, Any]`
 - `async def write_bytes(write_handle: str, data: bytes, offset: int | None = None) -> dict[str, Any]`

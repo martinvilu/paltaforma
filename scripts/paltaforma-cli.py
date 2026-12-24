@@ -618,6 +618,9 @@ def validate_module_dir(mod_dir: Path) -> tuple[list[str], list[str], dict | Non
         schema_warnings = inspect_module_ui_schema_warnings(mod_dir, entry, mod)
         warnings.extend(schema_warnings)
 
+    # Fase 5 #246: Validador de seguridad estática AST para archivos Python del módulo
+    warnings.extend(inspect_python_security_warnings(mod_dir))
+
     # Fase 1 #50: Validate total uncompressed size & file count against host package limits
     pkg_files = iter_package_files(mod_dir)
     total_uncompressed = sum(p.stat().st_size for p in pkg_files)
@@ -652,6 +655,13 @@ def cmd_check(args: argparse.Namespace) -> int:
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    # Fase 5 #247: --strict mode fails CI/CD whenever warnings exist
+    if getattr(args, "strict", False) and warnings:
+        print(
+            f"ERROR (--strict): Se encontraron {len(warnings)} advertencia(s) que impiden aprobar el chequeo estricto.",
+            file=sys.stderr,
+        )
         return 1
     assert manifest is not None
     mod = manifest["module"]
@@ -1307,6 +1317,164 @@ def render_sdk_docs_from_pyi(pyi_path: Path) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def inspect_python_security_warnings(mod_dir: Path) -> list[str]:
+    """Fase 5 #246: Analiza el AST de los .py del módulo en busca de eval/exec, urllib/socket o SQL concatenado."""
+    warns: list[str] = []
+    banned_calls = {"eval", "exec", "compile", "__import__"}
+    banned_imports = {"urllib", "http", "socket", "ftplib", "smtplib", "requests"}
+    sql_methods = {"query", "execute"}
+
+    for pyf in sorted(mod_dir.rglob("*.py")):
+        if pyf.name.startswith("test_") or any(p in IGNORED_DIR_NAMES for p in pyf.parts):
+            continue
+        rel = pyf.relative_to(mod_dir).as_posix()
+        try:
+            src = pyf.read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(src, filename=rel)
+        except (OSError, SyntaxError):
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top in banned_imports:
+                        warns.append(
+                            f"Seguridad (#246): '{rel}:{node.lineno}' importa '{alias.name}' directo; usá `host.net` mediado por el host."
+                        )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                if top in banned_imports:
+                    warns.append(
+                        f"Seguridad (#246): '{rel}:{node.lineno}' importa desde '{node.module}'; usá `host.net` mediado por el host."
+                    )
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id in banned_calls:
+                    warns.append(
+                        f"Seguridad (#246): '{rel}:{node.lineno}' invoca `{node.func.id}()` (ejecución dinámica desaconsejada)."
+                    )
+                elif isinstance(node.func, ast.Attribute) and node.func.attr in sql_methods and node.args:
+                    sql_arg = node.args[0]
+                    is_concat = (
+                        isinstance(sql_arg, ast.JoinedStr)
+                        or (isinstance(sql_arg, ast.BinOp) and isinstance(sql_arg.op, (ast.Add, ast.Mod)))
+                        or (
+                            isinstance(sql_arg, ast.Call)
+                            and isinstance(sql_arg.func, ast.Attribute)
+                            and sql_arg.func.attr == "format"
+                        )
+                    )
+                    if is_concat:
+                        warns.append(
+                            f"Seguridad (#246): '{rel}:{node.lineno}' concatena SQL dinámico en `.{node.func.attr}()`; usá parámetros `?1, ?2` para evitar inyección SQL."
+                        )
+    return warns
+
+
+EXAMPLE_MANIFEST_TOML = '''# Ejemplo completo y comentado de `module.toml` para aplicaciones de `paltaforma` (Fase 5 #249)
+# Generado con: python3 scripts/paltaforma-cli.py example-manifest
+
+[module]
+# Identificador único en formato DNS inverso (mínimo 3 segmentos, minúsculas y guiones)
+id = "org.ejemplo.mi-paltapp"
+# Nombre visible en el lanzador y la barra superior
+name = "Mi Paltapp de Ejemplo"
+# Resumen breve que aparece en la tarjeta y en el modal de instalación
+summary = "Plantilla de referencia con todas las secciones válidas de module.toml."
+category = "Gestión"
+keywords = ["ejemplo", "sqlite", "typst", "paltaforma"]
+# Versión SemVer estricta (no se permiten downgrades al actualizar)
+version = "1.0.0"
+# Versión mínima del host paltaforma requerida
+min_host_version = "0.3.0"
+# Archivo Python principal relativo a la raíz del paquete .palta
+entry = "main.py"
+# Ícono PNG válido (<= 128 KB; no se admite SVG por política de seguridad)
+icon = "assets/icon.png"
+# Habilita múltiples perfiles aislados (ej.: Personal, Estudio, Año 2026)
+supports_profiles = true
+
+[runtime]
+python_api = "3.12"
+# Solo paquetes permitidos en src-tauri/runtime-lock.json
+dependencies = []
+
+[ui]
+# Modos soportados: "declarative" (controles nativos) o "sandboxed_iframe"
+mode = "declarative"
+# Obligatorio solo cuando mode = "sandboxed_iframe":
+# entry = "ui/index.html"
+
+# --- Permisos opcionales (principio de mínimo privilegio) ---
+# Nota de seguridad: native.llm y native.crypto NO existen en paltaforma.
+
+[permissions.sqlite.principal]
+# Modos: "read_write" o "read_only"
+mode = "read_write"
+# Cuota máxima en MB para esta base dentro de cada perfil
+max_size_mb = 50
+
+[permissions.typst]
+enabled = true
+allowed_templates = ["@platform/report:1.0", "@platform/table:1.0", "@platform/invoice:1.0"]
+allowed_standards = ["1.7", "a-2b", "ua-1"]
+allow_custom_templates = true
+# Bases SQLite consultables directamente en solo lectura desde render_from_sqlite:
+allow_sqlite_direct = ["principal"]
+
+[permissions.net]
+# Lista blanca estricta de dominios HTTPS (admite wildcard de 1 nivel como *.dolarapi.com)
+allowed_hosts = ["dolarapi.com"]
+allowed_methods = ["GET"]
+allow_user_urls = false
+allow_cache = true
+# Red local/LAN (opcional, dispara aviso naranja de mayor impacto al instalar):
+# allowed_local_hosts = ["localhost:8080"]
+# allow_local_http = false
+
+[permissions.files]
+read_extensions = [".csv", ".xlsx", ".txt", ".json"]
+write_extensions = [".csv", ".txt", ".pdf"]
+max_file_size_mb = 25
+private_storage_mb = 50
+
+[permissions.folders]
+max_folders = 2
+read_only = true
+read_extensions = [".md", ".txt", ".csv"]
+write_extensions = [".md", ".txt"]
+max_file_size_mb = 10
+
+# Intercambio mediado de solo lectura entre aplicaciones (SPEC.md §12)
+[permissions.exchange]
+consumes = ["palta.transaction/v1"]
+max_links = 5
+
+[exchange.feeds.movimientos]
+schema = "palta.transaction/v1"
+mode = "sqlite_view"
+db = "principal"
+view = "v_movimientos"
+columns = ["id", "date", "concept", "amount", "currency"]
+filterable_fields = ["date", "currency"]
+searchable_fields = ["concept"]
+max_rows = 500
+description = "Resumen de movimientos en solo lectura para otras aplicaciones."
+'''
+
+
+def cmd_example_manifest(args: argparse.Namespace) -> int:
+    """Fase 5 #249: Exporta un module.toml completo y comentado con todas las secciones válidas."""
+    if args.out:
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(EXAMPLE_MANIFEST_TOML, encoding="utf-8")
+        print(f"Manifiesto de ejemplo generado ✓ {out_path}")
+    else:
+        print(EXAMPLE_MANIFEST_TOML, end="")
+    return 0
+
+
 def cmd_sdk_docs(args: argparse.Namespace) -> int:
     """Fase 4 #200: Genera docs/SDK.md desde sdk/host.pyi."""
     stub_path = Path(args.stub).resolve() if args.stub else (REPO_ROOT / "sdk" / "host.pyi")
@@ -1354,8 +1522,13 @@ def main(argv: list[str] | None = None) -> int:
     p_new.add_argument("--dir", help="Carpeta destino.")
     p_new.set_defaults(func=cmd_new)
 
-    p_check = sub.add_parser("check", help="Validar module.toml, ícono, dependencias y tamaño de un módulo.")
+    p_check = sub.add_parser("check", help="Validar module.toml, ícono, dependencias, seguridad AST y tamaño.")
     p_check.add_argument("dir", help="Carpeta del módulo a validar.")
+    p_check.add_argument(
+        "--strict",
+        action="store_true",
+        help="Tratar cualquier advertencia como error (código de salida 1, ideal para CI/CD).",
+    )
     p_check.set_defaults(func=cmd_check)
 
     p_pack = sub.add_parser("pack", help="Validar y empaquetar un módulo como archivo .palta reproducible.")
@@ -1399,6 +1572,10 @@ def main(argv: list[str] | None = None) -> int:
     p_sdk_docs.add_argument("--stub", help="Ruta a sdk/host.pyi (opcional).")
     p_sdk_docs.add_argument("--out", help="Ruta de salida para SDK.md (por defecto docs/SDK.md).")
     p_sdk_docs.set_defaults(func=cmd_sdk_docs)
+
+    p_ex = sub.add_parser("example-manifest", help="Exportar un module.toml de referencia comentado.")
+    p_ex.add_argument("--out", help="Ruta del archivo de salida (si se omite imprime por stdout).")
+    p_ex.set_defaults(func=cmd_example_manifest)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

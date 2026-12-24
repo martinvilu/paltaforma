@@ -26,10 +26,13 @@ class HostError(Exception):
 
 
 class SimulatedSqliteAlias:
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, conn: sqlite3.Connection, sim: SimulatedHost | None = None):
         self._conn = conn
+        self._sim = sim
 
     async def query(self, sql: str, args: list[Any] | None = None, max_rows: int | None = None) -> dict[str, Any]:
+        if self._sim:
+            self._sim._maybe_raise("sqlite")
         cur = self._conn.execute(sql, list(args or []))
         cols = [d[0] for d in (cur.description or [])]
         rows = [list(r) for r in cur.fetchall()]
@@ -38,6 +41,8 @@ class SimulatedSqliteAlias:
         return {"columns": cols, "rows": rows[:limit], "truncated": truncated}
 
     async def execute(self, sql: str, args: list[Any] | None = None) -> dict[str, Any]:
+        if self._sim:
+            self._sim._maybe_raise("sqlite")
         cur = self._conn.execute(sql, list(args or []))
         self._conn.commit()
         return {"changes": cur.rowcount, "last_insert_rowid": cur.lastrowid}
@@ -86,6 +91,7 @@ class SimulatedHost:
         self.exported_reports: list[dict[str, Any]] = []
         self.net_handler: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None
         self.sidecar_handler: Callable[[str, str, dict[str, Any]], Any] | None = None
+        self._injected_errors: dict[str, list[dict[str, Any]]] = {}
 
         self.reports = _SimReports(self)
         self.net = _SimNet(self)
@@ -123,12 +129,40 @@ class SimulatedHost:
     def register_powerbox_choice(self, schema: str, link_id: str | None) -> None:
         self._exchange_powerbox_choices[schema] = link_id
 
+    def inject_error(
+        self,
+        capability: str,
+        code: str,
+        message: str = "Error simulado por host_simulator.",
+        recoverable: bool = True,
+        once: bool = True,
+    ) -> None:
+        """Fase 5 #250: Inyecta un HostError simulado (ej. E_OFFLINE, E_QUOTA_EXCEEDED, E_PERMISSION_DENIED)."""
+        self._injected_errors.setdefault(capability, []).append(
+            {"code": code, "message": message, "recoverable": recoverable, "once": once}
+        )
+
+    def clear_injected_errors(self, capability: str | None = None) -> None:
+        if capability is None:
+            self._injected_errors.clear()
+        else:
+            self._injected_errors.pop(capability, None)
+
+    def _maybe_raise(self, capability: str) -> None:
+        queue = self._injected_errors.get(capability)
+        if not queue:
+            return
+        spec = queue[0]
+        if spec.get("once", True):
+            queue.pop(0)
+        raise HostError(spec["code"], spec["message"], bool(spec.get("recoverable", True)))
+
     def sqlite(self, alias: str) -> SimulatedSqliteAlias:
         if alias not in self._dbs:
             conn = sqlite3.connect(":memory:")
             conn.execute("PRAGMA foreign_keys = ON;")
             self._dbs[alias] = conn
-        return SimulatedSqliteAlias(self._dbs[alias])
+        return SimulatedSqliteAlias(self._dbs[alias], self)
 
     def register_fake_file(self, handle: str, name: str, content: bytes | str) -> str:
         raw = content.encode("utf-8") if isinstance(content, str) else content
@@ -175,6 +209,7 @@ class _SimNet:
         self._sim = sim
 
     async def request(self, method: str, url: str, **kwargs):
+        self._sim._maybe_raise("net")
         if self._sim.net_handler:
             return self._sim.net_handler(method, url, kwargs)
         raise HostError("E_OFFLINE", "No hay net_handler configurado en SimulatedHost.", True)
@@ -285,9 +320,43 @@ class _SimFiles:
         return {"data": chunk, "bytes_read": len(chunk), "next_offset": next_off, "eof": next_off >= len(raw)}
 
     async def private_put(self, key: str, data):
+        self._sim._maybe_raise("files")
         raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
         self._sim._private_files[key] = raw
         return {"stored": True, "key": key, "size_bytes": len(raw)}
+
+    async def preview_zip(self, file_handle: str):
+        """Fase 5 #235: Previsualización acotada de estructura interna de un .zip."""
+        self._sim._maybe_raise("files")
+        if file_handle not in self._sim._handles:
+            raise HostError("E_FILE_HANDLE_EXPIRED", "Handle inexistente.")
+        _, raw = self._sim._handles[file_handle]
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            infos = zf.infolist()
+            entries = []
+            total_uncomp = 0
+            suspicious = 0
+            for info in infos[:500]:
+                is_susp = info.filename.startswith("/") or ".." in info.filename or "\\" in info.filename
+                if is_susp:
+                    suspicious += 1
+                total_uncomp += info.file_size
+                entries.append(
+                    {
+                        "name": info.filename,
+                        "is_dir": info.is_dir(),
+                        "compressed_bytes": info.compress_size,
+                        "uncompressed_bytes": info.file_size,
+                        "suspicious": is_susp,
+                    }
+                )
+            return {
+                "entry_count": len(infos),
+                "truncated": len(infos) > 500,
+                "total_uncompressed_bytes": total_uncomp,
+                "suspicious_paths": suspicious,
+                "entries": entries,
+            }
 
     async def private_get(self, key: str, as_text: bool = False):
         if key not in self._sim._private_files:
@@ -414,6 +483,7 @@ class _SimExchange:
         limit: int | None = None,
         offset: int | None = None,
     ) -> dict[str, Any]:
+        self._sim._maybe_raise("exchange")
         f = self._sim._exchange_feeds.get(link_id)
         if not f:
             raise HostError("E_LINK_NOT_FOUND", f"Vínculo no encontrado: {link_id}")
