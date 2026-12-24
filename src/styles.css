@@ -44,6 +44,21 @@
   color-scheme: light;
 }
 
+/* Fase 8 #354: Warm sepia reading theme with WCAG AA+ contrast */
+:root[data-theme="sepia"] {
+  color-scheme: light;
+  --bg: #f4ecd8;
+  --surface: #fbf6e9;
+  --border: #d5c5a3;
+  --text: #2c2216;
+  --muted: #5c4b37;
+  --primary: #5b4628;
+  --primary-hover: #3f2f19;
+  --danger: #9f1d1d;
+  --warn-bg: #f8e5b5;
+  --warn-border: #b45309;
+}
+
 :root[data-density="compact"] .topbar {
   padding: 0.45rem 0.85rem;
 }
@@ -3342,4 +3357,205 @@ input.cell-inline-editor {
   border: 1px solid var(--border);
   font-size: 0.84rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* ── Fase 8 QoL styles (#355, #359, #361-#370, #376, #386) ── */
+
+/* #355 Horizontal scrolling tabs bar with prev/next buttons */
+.tabs-scroll-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex: 1;
+  min-width: 0;
+}
+.tabs-scroll-wrap .tabs {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scroll-behavior: smooth;
+  scrollbar-width: thin;
+}
+.tabs-scroll-btn {
+  flex-shrink: 0;
+  font-weight: 700;
+}
+
+/* #359 Command palette description footer */
+.palette-preview-footer {
+  margin-top: 0.5rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.82rem;
+}
+
+/* #361 Clickable form error summary */
+.form-error-summary {
+  padding: 0.65rem 0.85rem;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+  margin-bottom: 0.75rem;
+}
+.form-error-summary-list {
+  margin: 0.35rem 0 0;
+  padding-left: 1.15rem;
+}
+.form-error-summary-link {
+  background: transparent;
+  border: 0;
+  padding: 0.1rem 0;
+  color: var(--danger);
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
+/* #362 Expandable contextual Markdown help popover */
+.form-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.field-help-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.field-help-popover {
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-size: 0.85rem;
+}
+
+/* #363 Responsive card mode for data_table in narrow windows (< 640px) */
+@media (max-width: 640px) {
+  table.data-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+  table.data-table,
+  table.data-table tbody,
+  table.data-table tr,
+  table.data-table td {
+    display: block;
+    width: 100%;
+  }
+  table.data-table tr {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 0.45rem;
+    margin-bottom: 0.55rem;
+    background: var(--surface);
+  }
+  table.data-table td {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.5rem;
+    border-bottom: 1px dotted var(--border);
+    padding: 0.3rem 0.25rem;
+  }
+  table.data-table td::before {
+    content: attr(data-label);
+    font-weight: 600;
+    color: var(--muted);
+  }
+}
+
+/* #364 Safe search match highlighting inside table cells */
+mark.table-search-mark {
+  background: #fde68a;
+  color: #1b2620;
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+/* #365 Segmented control */
+.segmented-control {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--bg);
+}
+.segmented-btn {
+  border: 0;
+  border-right: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  padding: 0.4rem 0.85rem;
+  font: inherit;
+  cursor: pointer;
+}
+.segmented-btn:last-child {
+  border-right: 0;
+}
+.segmented-btn.is-active {
+  background: var(--primary);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+/* #370 Rich math & textual diagram blocks */
+.md-rich-block {
+  margin: 0.65rem 0;
+  padding: 0.65rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.md-rich-block pre {
+  margin: 0.35rem 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-x: auto;
+}
+
+/* #376 PDF/UA-1 accessibility checklist */
+.ua1-checklist-box {
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--primary);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--primary) 8%, var(--surface));
+  font-size: 0.84rem;
+}
+
+/* #386 Isolation pedagogical card in Settings */
+.isolation-card {
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.isolation-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 0.5rem;
+}
+.isolation-pill {
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 0.83rem;
+}
+
+/* #388 Accessible 4xx/5xx audit row highlight */
+.audit-item.audit-http-error {
+  border-left: 3px solid var(--danger);
+  padding-left: 0.45rem;
+  font-weight: 600;
 }

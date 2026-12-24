@@ -12,7 +12,7 @@
       <header class="topbar">
         <div class="topbar-left">
           <img id="brand-icon" src="/icon.png" alt="" class="brand-icon" width="24" height="24" />
-          <button id="btn-home" type="button" class="btn btn-sm btn-ghost">Apps</button>
+          <button id="btn-home" type="button" class="btn btn-sm btn-ghost" data-i18n="topbar.apps" title="Ir a Apps (clic derecho: favoritas y recientes)">Apps</button>
           <span id="active-app-title" class="app-title">paltaforma</span>
           <span id="app-breadcrumb" class="app-breadcrumb muted" hidden></span>
           <button id="btn-dev-reload" type="button" class="btn btn-sm badge-dev" title="Recargar carpeta local (Ctrl+R)" hidden>
@@ -27,14 +27,14 @@
           <button id="btn-registry" type="button" class="btn btn-sm btn-ghost" title="Explorar catálogo firmado (registry.json)">
             Catálogo
           </button>
-          <button id="btn-install-zip" type="button" class="btn btn-sm btn-primary">
+          <button id="btn-install-zip" type="button" class="btn btn-sm btn-primary" data-i18n="topbar.install">
             Instalar (.palta)
           </button>
-          <button id="btn-templates" type="button" class="btn btn-sm" hidden>Plantillas</button>
+          <button id="btn-templates" type="button" class="btn btn-sm" data-i18n="topbar.templates" hidden>Plantillas</button>
           <button id="btn-last-report" type="button" class="btn btn-sm" title="Reabrir último informe Typst generado en este perfil" hidden>
             📄 Último informe
           </button>
-          <button id="btn-print-settings" type="button" class="btn btn-sm" hidden>Impresión</button>
+          <button id="btn-print-settings" type="button" class="btn btn-sm" data-i18n="topbar.print" hidden>Impresión</button>
           <button id="btn-prefetch-offline" type="button" class="btn btn-sm btn-ghost" title="Precargar datos de red para trabajar sin conexión" hidden>
             ↓ Offline
           </button>
@@ -44,8 +44,8 @@
           <button id="btn-focus-mode" type="button" class="btn btn-sm btn-ghost" aria-pressed="false" title="Modo foco / lectura (F11)" hidden>
             ⤢ Foco
           </button>
-          <button id="btn-app-settings" type="button" class="btn btn-sm" hidden>Ajustes</button>
-          <button id="btn-host-prefs" type="button" class="btn btn-sm btn-ghost" title="Preferencias del host">
+          <button id="btn-app-settings" type="button" class="btn btn-sm" data-i18n="topbar.settings" hidden>Ajustes</button>
+          <button id="btn-host-prefs" type="button" class="btn btn-sm btn-ghost" data-i18n="topbar.prefs" title="Preferencias del host">
             Preferencias
           </button>
         </div>
@@ -160,7 +160,11 @@
               <button id="btn-nav-forward" type="button" class="btn btn-sm btn-ghost" title="Vista siguiente (Alt+→)" disabled>→</button>
               <button id="btn-exit-focus" type="button" class="btn btn-sm" hidden title="Salir del modo foco (F11)">Salir foco (F11)</button>
             </div>
-            <nav id="app-tabs" class="tabs" aria-label="Vistas de la aplicación"></nav>
+            <div class="tabs-scroll-wrap">
+              <button id="btn-tabs-scroll-left" type="button" class="btn btn-sm btn-ghost tabs-scroll-btn" aria-label="Desplazar pestañas a la izquierda" hidden>‹</button>
+              <nav id="app-tabs" class="tabs" aria-label="Vistas de la aplicación"></nav>
+              <button id="btn-tabs-scroll-right" type="button" class="btn btn-sm btn-ghost tabs-scroll-btn" aria-label="Desplazar pestañas a la derecha" hidden>›</button>
+            </div>
             <div id="split-view-controls" class="inline-actions" hidden>
               <label class="inline-option">
                 <span class="muted">Panel derecho:</span>
@@ -237,7 +241,9 @@
 
       <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
       <div id="toast-container-urgent" class="toast-container toast-container-urgent" role="alert" aria-live="assertive"></div>
+      <div id="dnd-aria-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
       <div id="launcher-context-menu" class="context-menu" role="menu" hidden></div>
+      <div id="apps-quick-menu" class="context-menu" role="menu" hidden></div>
       <!-- Fase 5 #201/#208: Privacy lock screen curtain (keeps Workers alive underneath) -->
       <div id="privacy-lock-overlay" class="privacy-lock-overlay" role="dialog" aria-modal="true" aria-labelledby="privacy-lock-title" hidden>
         <div class="privacy-lock-card stack">
@@ -368,10 +374,19 @@
             <option value="mono">Mono</option>
           </select>
         </label>
-        <label class="inline-option" title="Tamaño de letra base del documento (pt)">
+        <label class="inline-option" title="Tamaño de letra base del documento (pt) — útil para baja visión">
           <span>Tamaño</span>
-          <input id="preview-font-size" type="number" min="7.5" max="16" step="0.5" value="10" style="width: 58px" />
-          <span class="muted">pt</span>
+          <select id="preview-font-size" aria-label="Tamaño base de fuente de impresión">
+            <option value="9">9 pt</option>
+            <option value="10" selected>10 pt</option>
+            <option value="11">11 pt</option>
+            <option value="12">12 pt (Grande)</option>
+            <option value="14">14 pt (Muy grande)</option>
+          </select>
+        </label>
+        <label class="inline-option" title="Escalar tablas anchas para que entren en 1 página de ancho sin cortarse">
+          <input id="preview-fit-width" type="checkbox" />
+          <span>Ajustar a 1 pág. ancho</span>
         </label>
         <label class="inline-option">
           <span>Páginas PDF</span>
@@ -529,6 +544,7 @@
       </details>
 
       <div id="preview-glyph-warnings" class="warning-box" hidden></div>
+      <div id="preview-ua1-checklist" class="ua1-checklist-box" hidden></div>
       <div id="preview-ticket-ruler" class="ticket-ruler-bar" hidden></div>
       <div id="preview-pages-container" class="preview-pages"></div>
       <div class="dialog-actions">
@@ -584,6 +600,10 @@
 
       <div id="panel-settings-config" role="tabpanel" aria-labelledby="tab-settings-config">
         <div class="dialog-tabpanel-body stack">
+          <section id="settings-isolation-card" class="isolation-card stack" aria-label="Modelo de aislamiento de esta aplicación">
+            <h2 style="margin: 0">¿Qué puede ver esta aplicación?</h2>
+            <div id="settings-isolation-grid" class="isolation-grid"></div>
+          </section>
           <h2>Permisos de la aplicación</h2>
           <label class="inline-option">
             <input id="settings-app-offline-toggle" type="checkbox" />
@@ -714,6 +734,12 @@
             </button>
             <button id="btn-quick-check-db" type="button" class="btn btn-sm">
               Verificar integridad SQLite
+            </button>
+            <button id="btn-fk-check-db" type="button" class="btn btn-sm" title="Ejecutar PRAGMA foreign_key_check sobre todas las bases SQLite del perfil">
+              Verificar claves foráneas (FK)
+            </button>
+            <button id="btn-export-audit-bundle" type="button" class="btn btn-sm" title="Exportar carpeta Solo lectura / Auditoría (DBs + CSVs + resumen PDF/A-2b)">
+              Exportar carpeta Auditoría
             </button>
             <button id="btn-export-profile-cfg" type="button" class="btn btn-sm">
               Exportar solo config/plantillas
@@ -892,6 +918,7 @@
                 <option value="name">Por nombre</option>
                 <option value="size">Por tamaño</option>
                 <option value="date">Por fecha</option>
+                <option value="stale">Antiguos (&gt; 180 días)</option>
               </select>
             </div>
           </div>
@@ -1083,8 +1110,22 @@
             <button id="btn-tpl-compare" type="button" class="btn btn-sm" title="Comparar vista previa antes/después respecto a la última versión guardada">
               Comparar con guardada
             </button>
+            <button id="btn-tpl-syntax-guide" type="button" class="btn btn-sm" title="Abrir referencia offline de sintaxis Typst y variables disponibles">
+              Guía rápida Typst
+            </button>
             <button id="btn-tpl-export" type="button" class="btn btn-sm">Exportar (.typ)</button>
             <button id="btn-tpl-preview" type="button" class="btn">Abrir en visor completo</button>
+          </div>
+          <div id="tpl-syntax-guide-box" class="inspect-box stack" hidden>
+            <strong>Guía rápida offline de sintaxis Typst en paltaforma</strong>
+            <ul style="margin: 0.25rem 0 0 1rem; font-size: 0.84rem">
+              <li><code>#let data = json("/_ctx/data.json")</code> — Datos enviados por Python.</li>
+              <li><code>#let meta = json("/_ctx/meta.json")</code> — Metadatos (<code>meta.title</code>, <code>meta.profile</code>, <code>meta.branding</code>).</li>
+              <li><code>#set text(font: "Linux Libertine", size: 11pt)</code> — Sobrescribir tipografía directamente en la plantilla.</li>
+              <li><code>#set page(header: [Mi encabezado], footer: [Pág. #counter(page).display()])</code> — Sobrescribir encabezado/pie.</li>
+              <li><code>#table(columns: (1fr, auto), [*Concepto*], [*Importe*], ..rows)</code> — Tablas dinámicas.</li>
+              <li><code>#image("/_assets/logo.png", height: 14mm)</code> — Logo guardado en assets del perfil.</li>
+            </ul>
           </div>
           <div id="tpl-compare-box" class="inspect-box" hidden></div>
           <div id="tpl-history-bar" class="inline-actions" hidden>
@@ -1133,7 +1174,27 @@
       </div>
 
       <div id="panel-log-messages" role="tabpanel" aria-labelledby="tab-log-messages">
-        <div class="dialog-tabpanel-body">
+        <div class="dialog-tabpanel-body stack">
+          <div class="inline-actions" style="flex-wrap: wrap">
+            <input
+              id="history-search-input"
+              type="search"
+              class="search-input"
+              style="flex: 1; min-width: 170px"
+              placeholder="Buscar en el historial de mensajes..."
+              aria-label="Buscar mensajes"
+            />
+            <select id="history-level-filter" aria-label="Filtrar mensajes por nivel">
+              <option value="all">Todos los niveles</option>
+              <option value="info">Información</option>
+              <option value="success">Éxito</option>
+              <option value="warning">Aviso</option>
+              <option value="error">Error</option>
+            </select>
+            <select id="history-source-filter" aria-label="Filtrar mensajes por aplicación">
+              <option value="all">Todas las apps</option>
+            </select>
+          </div>
           <div id="history-container"></div>
         </div>
       </div>
@@ -1190,15 +1251,54 @@
       <h1 id="host-prefs-title">Preferencias de paltaforma</h1>
       <div class="templates-grid">
         <div class="stack">
-          <h2>Apariencia y bandeja</h2>
-          <label class="form-field">
-            <span>Tema visual</span>
-            <select id="pref-theme">
-              <option value="system">Seguir al sistema</option>
-              <option value="light">Claro</option>
-              <option value="dark">Oscuro</option>
-            </select>
-          </label>
+          <h2>Apariencia, idioma y accesibilidad</h2>
+          <div class="inline-actions" style="flex-wrap: wrap">
+            <label class="form-field" style="flex: 1; min-width: 150px">
+              <span>Idioma de interfaz</span>
+              <select id="pref-locale">
+                <option value="es-AR">Español (Argentina · rioplatense)</option>
+                <option value="es-ES">Español (España)</option>
+                <option value="en">English</option>
+                <option value="pt-BR">Português (Brasil)</option>
+              </select>
+            </label>
+            <label class="form-field" style="flex: 1; min-width: 140px">
+              <span>Tema visual</span>
+              <select id="pref-theme">
+                <option value="system">Seguir al sistema</option>
+                <option value="light">Claro</option>
+                <option value="dark">Oscuro</option>
+                <option value="sepia">Sepia / Cálido (lectura)</option>
+              </select>
+            </label>
+          </div>
+          <div class="inline-actions" style="flex-wrap: wrap">
+            <label class="form-field" style="flex: 1; min-width: 130px">
+              <span>Formato numérico</span>
+              <select id="pref-number-locale">
+                <option value="es-AR">1.234,56 (es-AR)</option>
+                <option value="en-US">1,234.56 (en-US)</option>
+                <option value="es-ES">1.234,56 (es-ES)</option>
+                <option value="pt-BR">1.234,56 (pt-BR)</option>
+              </select>
+            </label>
+            <label class="form-field" style="width: 105px">
+              <span>Moneda</span>
+              <select id="pref-currency">
+                <option value="ARS">ARS ($)</option>
+                <option value="USD">USD (US$)</option>
+                <option value="EUR">EUR (€)</option>
+                <option value="BRL">BRL (R$)</option>
+              </select>
+            </label>
+            <label class="form-field" style="width: 130px">
+              <span>Inicio semana</span>
+              <select id="pref-week-start">
+                <option value="1">Lunes</option>
+                <option value="0">Domingo</option>
+              </select>
+            </label>
+          </div>
           <label class="form-field">
             <span>Acento de color del host</span>
             <select id="pref-accent-theme">
@@ -1240,6 +1340,27 @@
             <input id="pref-high-contrast" type="checkbox" />
             <span>Modo alto contraste (WCAG AAA)</span>
           </label>
+          <label class="inline-option">
+            <input id="pref-vim-nav" type="checkbox" />
+            <span>Navegación estilo Vim (<code>j</code>/<code>k</code> en tablas y listas)</span>
+          </label>
+          <label class="inline-option">
+            <input id="pref-strict-privacy" type="checkbox" />
+            <span>Verificación estricta de privacidad (confirmar antes de cada salida a red no cacheada)</span>
+          </label>
+          <label class="form-field">
+            <span>Duración de notificaciones emergentes (toasts)</span>
+            <select id="pref-toast-duration">
+              <option value="4s">4 segundos (predeterminado)</option>
+              <option value="8s">8 segundos (lectura pausada)</option>
+              <option value="manual">Manual (cerrar con botón ×)</option>
+            </select>
+          </label>
+          <div class="inline-actions" style="flex-wrap: wrap">
+            <button id="btn-export-privacy-statement" type="button" class="btn btn-sm">
+              Exportar declaración de privacidad (.md)
+            </button>
+          </div>
           <label class="inline-option">
             <input id="pref-dnd" type="checkbox" />
             <span>Modo No molestar (silenciar avisos emergentes; sigue registrando en historial)</span>

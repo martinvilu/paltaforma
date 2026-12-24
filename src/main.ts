@@ -15,7 +15,20 @@ import {
   renderVisualizationBlock,
   type PickedFilePayload,
 } from "./declarative";
-import { createMessageHistory, renderHistoryList } from "./history";
+import {
+  createMessageHistory,
+  renderHistoryList,
+  type HistoryFilterOptions,
+  type MessageLevel,
+} from "./history";
+import {
+  applyI18nToDocument,
+  formatRelativeTimeLocalized,
+  normalizeUiLocale,
+  setRegionalFormatConfig,
+  type CurrencyCode,
+  type RegionalNumberLocale,
+} from "./i18n";
 import { createSafeSvgPreviewHost, type PreviewPage, type PreviewZoom } from "./print-preview";
 import {
   bindCommandPalette,
@@ -53,7 +66,7 @@ interface RecentSession {
 }
 
 interface GlobalSettings {
-  theme: "system" | "light" | "dark";
+  theme: "system" | "light" | "dark" | "sepia";
   locale: string;
   default_paper: string;
   idle_suspend_minutes: number;
@@ -99,6 +112,15 @@ interface GlobalSettings {
   accent_theme?: "palta" | "azul" | "grafito" | "terracota";
   trusted_mirrors?: Array<{ label: string; pyodide_url: string; registry_url?: string | null; pubkey?: string | null }>;
   airgapped_registry_readonly?: boolean;
+  // Fase 8 QoL (#351, #352, #354, #358, #387, #389, #392, #394)
+  number_format_locale?: RegionalNumberLocale;
+  currency_code?: CurrencyCode;
+  week_starts_on?: 0 | 1;
+  vim_navigation?: boolean;
+  strict_privacy_confirm?: boolean;
+  toast_duration_mode?: "4s" | "8s" | "manual";
+  muted_toast_categories?: string[];
+  credential_notes?: Record<string, { note: string; expires_at?: string | null }>;
 }
 
 interface ProfileStorageStats {
@@ -339,6 +361,7 @@ interface PrintProfile {
   footer_right?: string;
   header_divider?: boolean;
   footer_divider?: boolean;
+  fit_to_page_width?: boolean;
 }
 
 interface VerifiedTypstPackageStatus {
@@ -594,11 +617,21 @@ function refreshStatusIdleText() {
 
 function applyHostAppearance(s: GlobalSettings) {
   const root = document.documentElement;
-  if (s.theme === "light" || s.theme === "dark") {
+  if (s.theme === "light" || s.theme === "dark" || s.theme === "sepia") {
     root.setAttribute("data-theme", s.theme);
   } else {
     root.removeAttribute("data-theme");
   }
+  // Fase 8 #351 & #352: Apply UI locale & independent regional format config
+  const uiLoc = normalizeUiLocale(s.locale);
+  applyI18nToDocument(document, uiLoc);
+  setRegionalFormatConfig({
+    numberLocale: s.number_format_locale ?? "es-AR",
+    currency: s.currency_code ?? "ARS",
+    weekStartsOn: s.week_starts_on === 0 ? 0 : 1,
+  });
+  // Fase 8 #358: Opt-in Vim navigation flag for tables and lists
+  root.dataset.vimNav = s.vim_navigation ? "true" : "false";
   root.setAttribute("data-density", s.density === "compact" ? "compact" : "comfortable");
   // Fase 3 #143: Explicit WCAG AAA High-Contrast mode
   root.setAttribute("data-contrast", s.high_contrast ? "high" : "normal");
@@ -850,6 +883,16 @@ function activeSourceLabel(moduleId?: string | null): string {
   return modules.find((m) => m.module_id === target)?.name ?? target;
 }
 
+function getHistoryFilterOptions(): HistoryFilterOptions {
+  const query =
+    (document.getElementById("history-search-input") as HTMLInputElement | null)?.value ?? "";
+  const level = ((document.getElementById("history-level-filter") as HTMLSelectElement | null)
+    ?.value ?? "all") as MessageLevel | "all";
+  const source =
+    (document.getElementById("history-source-filter") as HTMLSelectElement | null)?.value ?? "all";
+  return { query, level, source };
+}
+
 function updateHistoryUi() {
   const msgCount = messageHistory.count();
   const pyCount = devConsoleEntries.length;
@@ -859,7 +902,26 @@ function updateHistoryUi() {
       : `Mensajes y consola (${msgCount})`;
   if (dlgHistory.open) {
     lastReadHistoryCount = msgCount;
-    renderHistoryList(document, elHistoryContainer, messageHistory.list());
+    const allEntries = messageHistory.list();
+    // Fase 8 #393: Populate dynamic source app filter options
+    const srcSel = document.getElementById("history-source-filter") as HTMLSelectElement | null;
+    if (srcSel) {
+      const prev = srcSel.value || "all";
+      const sources = Array.from(new Set(allEntries.map((e) => e.source))).sort();
+      srcSel.replaceChildren();
+      const allOpt = document.createElement("option");
+      allOpt.value = "all";
+      allOpt.textContent = "Todas las apps";
+      srcSel.appendChild(allOpt);
+      for (const s of sources) {
+        const o = document.createElement("option");
+        o.value = s;
+        o.textContent = s;
+        srcSel.appendChild(o);
+      }
+      srcSel.value = sources.includes(prev) ? prev : "all";
+    }
+    renderHistoryList(document, elHistoryContainer, allEntries, getHistoryFilterOptions());
     renderDevConsoleOutput();
   }
   // Fase 4 #160: Sync unread notification count to System Tray tooltip
@@ -908,6 +970,16 @@ function showToast(
     return;
   }
 
+  // Fase 8 #394: Suppress info categories muted by user
+  const toastCategory = `${effectiveLevel}:${source ?? activeSourceLabel()}`;
+  if (
+    effectiveLevel === "info" &&
+    !action &&
+    (hostSettings.muted_toast_categories ?? []).includes(toastCategory)
+  ) {
+    return;
+  }
+
   // Fase 1 #39: Detect missing auth_profile credential errors and offer direct jump to Credentials
   let effectiveAction = action;
   if (
@@ -926,34 +998,100 @@ function showToast(
     };
   }
 
+  const durMode = hostSettings.toast_duration_mode ?? "4s";
   const div = document.createElement("div");
   div.className = `toast toast-${effectiveLevel}`;
-  if (effectiveAction) {
+  const showMuteBtn = effectiveLevel === "info" && !effectiveAction;
+  if (effectiveAction || durMode === "manual" || showMuteBtn) {
     div.classList.add("toast-row");
     const span = document.createElement("span");
     span.textContent = effectiveMessage;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "btn btn-sm";
-    btn.textContent = effectiveAction.label;
-    btn.addEventListener("click", () => {
-      effectiveAction!.onClick();
-      div.remove();
-    });
-    div.append(span, btn);
+    div.appendChild(span);
+    if (effectiveAction) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      btn.textContent = effectiveAction.label;
+      btn.addEventListener("click", () => {
+        effectiveAction!.onClick();
+        div.remove();
+      });
+      div.appendChild(btn);
+    }
+    if (showMuteBtn) {
+      const btnMute = document.createElement("button");
+      btnMute.type = "button";
+      btnMute.className = "btn btn-sm btn-ghost";
+      btnMute.textContent = "Silenciar";
+      btnMute.title = "Silenciar esta categoría de avisos informativos";
+      btnMute.addEventListener("click", () => {
+        const nextMuted = Array.from(
+          new Set([...(hostSettings.muted_toast_categories ?? []), toastCategory])
+        );
+        hostSettings.muted_toast_categories = nextMuted;
+        void invoke<GlobalSettings>("save_global_settings", {
+          settings: { ...hostSettings, muted_toast_categories: nextMuted },
+        }).then((s) => {
+          hostSettings = s;
+        });
+        div.remove();
+      });
+      div.appendChild(btnMute);
+    }
+    if (durMode === "manual") {
+      const btnClose = document.createElement("button");
+      btnClose.type = "button";
+      btnClose.className = "btn btn-sm btn-ghost";
+      btnClose.textContent = "×";
+      btnClose.setAttribute("aria-label", "Cerrar notificación");
+      btnClose.addEventListener("click", () => div.remove());
+      div.appendChild(btnClose);
+    }
   } else {
     div.textContent = effectiveMessage;
   }
   // Fase 1 #42: aria-live="assertive" strictly for critical errors; polite for info/success/warning
   const targetHost = effectiveLevel === "error" ? elToastContainerUrgent : elToastContainer;
   targetHost.appendChild(div);
-  setTimeout(() => div.remove(), effectiveAction ? 7500 : 4500);
+  // Fase 8 #392: Configurable toast timeout (4s, 8s, or manual dismiss)
+  if (durMode !== "manual") {
+    const baseMs = durMode === "8s" ? 8000 : 4500;
+    setTimeout(() => div.remove(), effectiveAction ? Math.max(baseMs, 7500) : baseMs);
+  }
 }
 
 const proxy = createWorkerProxyManager({
   bridge: {
-    invokeCapability: (request) =>
-      invoke<CapabilityResponse>("capability_call", { request }),
+    invokeCapability: async (request) => {
+      // Fase 8 #387: Strict privacy confirmation before any outbound non-cached net request
+      if (
+        hostSettings.strict_privacy_confirm &&
+        request.capability === "net" &&
+        (request.method === "request" || request.method === "download_and_save")
+      ) {
+        const params = (request.params ?? {}) as Record<string, unknown>;
+        const targetUrl = String(params.url ?? "(URL desconocida)");
+        const httpMethod = String(params.method ?? "GET").toUpperCase();
+        const useCache = Boolean(params.use_cache);
+        if (!useCache) {
+          const ok = window.confirm(
+            `Verificación estricta de privacidad:\n\nLa aplicación intenta realizar una petición de red no cacheada:\n${httpMethod} ${targetUrl}\n\n¿Autorizás esta salida a internet?`
+          );
+          if (!ok) {
+            return {
+              request_id: request.request_id,
+              ok: false,
+              error: {
+                code: "E_PERMISSION_DENIED",
+                message: "Petición cancelada por el modo de verificación estricta de privacidad.",
+                recoverable: true,
+              },
+            };
+          }
+        }
+      }
+      return invoke<CapabilityResponse>("capability_call", { request });
+    },
     invokeCapabilityBinary: (frame) =>
       invoke<ArrayBuffer>("capability_call_binary", frame),
     readRuntimeAsset: (path) =>
@@ -1868,6 +2006,46 @@ async function openApp(
     checkBackupReminder(mod, profileId);
     refreshStatusIdleText();
 
+    // Fase 8 #374: Offer to label `default` profile on first launch if app supports profiles
+    const defaultProf = mod.profiles?.["default"];
+    const launchCount = hostSettings.launch_counts?.[moduleId] ?? 0;
+    if (
+      profileId === "default" &&
+      mod.supports_profiles !== false &&
+      launchCount <= 1 &&
+      defaultProf &&
+      (defaultProf.label === "Principal" || defaultProf.label === "default")
+    ) {
+      showToast(
+        "info",
+        "Es tu primer inicio con el perfil «Principal». ¿Querés darle un nombre según tu uso?",
+        mod.name,
+        {
+          label: "Etiquetar perfil",
+          onClick: async () => {
+            const nextLabel = window.prompt(
+              "Elegí un nombre para este perfil inicial (ej.: Personal, Estudio, Año 2026):",
+              "Personal"
+            );
+            if (!nextLabel || !nextLabel.trim()) return;
+            try {
+              await invoke("rename_profile", {
+                moduleId,
+                profileId: "default",
+                newLabel: nextLabel.trim(),
+              });
+              await refreshModules();
+              renderProfileSelector();
+              updateAppBreadcrumb();
+              showToast("success", `Perfil inicial etiquetado como «${nextLabel.trim()}».`, mod.name);
+            } catch (e: any) {
+              showToast("error", e?.message ?? String(e));
+            }
+          },
+        }
+      );
+    }
+
     // QoL #77: Differentiated privacy badge (Solo local / Red LAN / Internet HTTPS) with detailed tooltip
     const netHosts = mod.granted_scopes.net?.allowed_hosts ?? [];
     const localHosts = mod.granted_scopes.net?.allowed_local_hosts ?? [];
@@ -1994,6 +2172,16 @@ function renderAppTabs() {
     elAppTabs.appendChild(btn);
   });
   syncTabDraftIndicators();
+  // Fase 8 #355: Show smooth horizontal tab scroll buttons when app has > 8 tabs or overflows
+  const btnL = document.getElementById("btn-tabs-scroll-left") as HTMLButtonElement | null;
+  const btnR = document.getElementById("btn-tabs-scroll-right") as HTMLButtonElement | null;
+  const manyTabs = activeSchema.views.length > 8;
+  const syncTabScrollBtns = () => {
+    const overflow = manyTabs || elAppTabs.scrollWidth > elAppTabs.clientWidth + 4;
+    if (btnL) btnL.hidden = !overflow;
+    if (btnR) btnR.hidden = !overflow;
+  };
+  requestAnimationFrame(syncTabScrollBtns);
 }
 
 function syncNavHistoryButtons() {
@@ -2638,8 +2826,10 @@ async function openPrintPreviewModal(job: ActivePrintJob | null) {
   const fontSize = String(pp.font_size_pt ?? 10);
   const brandSizeEl = document.getElementById("brand-font-size") as HTMLInputElement | null;
   if (brandSizeEl) brandSizeEl.value = fontSize;
-  const prevSizeEl = document.getElementById("preview-font-size") as HTMLInputElement | null;
+  const prevSizeEl = document.getElementById("preview-font-size") as HTMLSelectElement | HTMLInputElement | null;
   if (prevSizeEl) prevSizeEl.value = fontSize;
+  const fitWidthEl = document.getElementById("preview-fit-width") as HTMLInputElement | null;
+  if (fitWidthEl) fitWidthEl.checked = Boolean(pp.fit_to_page_width);
   const brandLineEl = document.getElementById("brand-line-spacing") as HTMLInputElement | null;
   if (brandLineEl) brandLineEl.value = String(pp.line_spacing ?? 0.65);
   const brandHeadScaleEl = document.getElementById("brand-heading-scale") as HTMLInputElement | null;
@@ -2812,6 +3002,9 @@ function getActiveDirectPrintStyleOptions() {
     footer_divider:
       (document.getElementById("brand-footer-divider") as HTMLInputElement | null)?.checked !==
       false,
+    fit_to_page_width: Boolean(
+      (document.getElementById("preview-fit-width") as HTMLInputElement | null)?.checked
+    ),
   };
 }
 
@@ -2876,9 +3069,36 @@ async function refreshPrintPreview() {
     glyph_warnings?: string[];
     page_width_mm?: number;
     page_height_mm?: number;
+    ua1_checklist?: {
+      ready: boolean;
+      checks: Array<{ id: string; label: string; passed: boolean }>;
+    };
   };
   activePrintJob.totalPages = data.page_count;
   previewRenderer.renderPages(data.pages, data.page_count);
+
+  // Fase 8 #376: Display green PDF/UA-1 accessibility readiness checklist
+  const ua1Box = document.getElementById("preview-ua1-checklist") as HTMLElement | null;
+  if (ua1Box) {
+    if (pdfStandard === "ua-1" && data.ua1_checklist) {
+      ua1Box.replaceChildren();
+      const hdr = document.createElement("strong");
+      hdr.textContent = data.ua1_checklist.ready
+        ? "✓ Accesibilidad PDF/UA-1 verificada:"
+        : "⚠ Revisión PDF/UA-1:";
+      const ul = document.createElement("ul");
+      ul.style.margin = "0.25rem 0 0 1.1rem";
+      for (const chk of data.ua1_checklist.checks) {
+        const li = document.createElement("li");
+        li.textContent = `${chk.passed ? "✓" : "✗"} ${chk.label}`;
+        ul.appendChild(li);
+      }
+      ua1Box.append(hdr, ul);
+      ua1Box.hidden = false;
+    } else {
+      ua1Box.hidden = true;
+    }
+  }
 
   // Fase 7 #327: Show thermal paper mm ruler & estimated total roll length for 58mm / 80mm tickets
   const ticketRulerEl = document.getElementById("preview-ticket-ruler") as HTMLElement | null;
@@ -3850,6 +4070,7 @@ document.getElementById("btn-save-branding")?.addEventListener("click", async ()
     footer_right: directStyle.footer_right,
     header_divider: directStyle.header_divider,
     footer_divider: directStyle.footer_divider,
+    fit_to_page_width: directStyle.fit_to_page_width,
   };
   try {
     await invoke("save_print_profile", {
@@ -4249,12 +4470,22 @@ function renderPrivateFilesList() {
 
   pfList.replaceChildren();
   syncPrivateBatchDeleteBtn();
-  const filtered = lastPrivateFilesSnapshot.filter(
-    (pf) => !filterVal || pf.key.toLowerCase().includes(filterVal)
-  );
+  const nowMs = Date.now();
+  const STALE_180D_MS = 180 * 24 * 60 * 60 * 1000;
+  const filtered = lastPrivateFilesSnapshot.filter((pf) => {
+    if (filterVal && !pf.key.toLowerCase().includes(filterVal)) return false;
+    // Fase 8 #382: Filter stale private files older than 180 days
+    if (sortMode === "stale") {
+      const mMs = pf.modified_at ? Date.parse(pf.modified_at) : 0;
+      return mMs > 0 && nowMs - mMs >= STALE_180D_MS;
+    }
+    return true;
+  });
   filtered.sort((a, b) => {
     if (sortMode === "size") return b.size_bytes - a.size_bytes;
-    if (sortMode === "date") return (b.modified_at || "").localeCompare(a.modified_at || "");
+    if (sortMode === "date" || sortMode === "stale") {
+      return (b.modified_at || "").localeCompare(a.modified_at || "");
+    }
     return a.key.localeCompare(b.key, "es-AR");
   });
 
@@ -5405,12 +5636,62 @@ function renderBackupInspectionBox(path: string, insp: BackupInspection) {
         dlgSettings.close();
         await openApp(modId, res.profile_id, false);
       } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
+        const msg = e?.message ?? String(e);
+        renderBackupErrorWizard(msg);
+        showToast("error", msg);
       }
     });
 
     box.append(selGroup, newProfLbl, newNameIn, btnConfirm);
+  } else if (!insp.integrity_ok || !insp.matches_module) {
+    // Fase 8 #372: Explain why restore is blocked
+    const reason = !insp.integrity_ok
+      ? "La verificación SHA-256 falló: el archivo .appbackup está truncado o alterado."
+      : `El respaldo corresponde al módulo '${insp.module_id ?? "?"}', distinto de '${activeModuleId ?? "?"}'.`;
+    const hintBox = document.createElement("div");
+    hintBox.className = "warning-box";
+    hintBox.style.marginTop = "0.45rem";
+    hintBox.textContent = `⚠ Restauración detenida: ${reason} Probá con otro archivo .appbackup o abrí la aplicación correspondiente.`;
+    box.appendChild(hintBox);
   }
+}
+
+function renderBackupErrorWizard(errMsg: string) {
+  // Fase 8 #372: Step-by-step guided recovery assistant on backup/restore failure
+  const box = document.getElementById("backup-inspect-box") as HTMLElement | null;
+  if (!box) return;
+  box.replaceChildren();
+  box.hidden = false;
+
+  const heading = document.createElement("strong");
+  heading.textContent = "Asistente de recuperación tras error de respaldo";
+  const errEl = document.createElement("p");
+  errEl.className = "warning-box";
+  errEl.style.marginTop = "0.35rem";
+  errEl.textContent = errMsg;
+
+  const lower = errMsg.toLowerCase();
+  const hints: string[] = [];
+  if (lower.includes("clave") || lower.includes("contraseña") || lower.includes("decrypt") || lower.includes("aead") || lower.includes("passphrase")) {
+    hints.push("1. Clave incorrecta: verificá mayúsculas, espacios al final o teclado numérico e intentá desbloquear nuevamente.");
+  } else if (lower.includes("correspond") || lower.includes("module") || lower.includes("distint")) {
+    hints.push("1. Aplicación distinta: este archivo pertenece a otra Paltapp. Abrí primero la aplicación correcta desde el lanzador.");
+  } else if (lower.includes("sha") || lower.includes("zip") || lower.includes("trunc") || lower.includes("corrupt") || lower.includes("eof")) {
+    hints.push("1. Archivo truncado o dañado: verificá que la copia desde pendrive o nube haya finalizado y probá con un respaldo anterior.");
+  } else {
+    hints.push("1. Revisá si el archivo es un .appbackup válido generado desde paltaforma y si la contraseña (en caso de estar cifrado) coincide.");
+  }
+  hints.push("2. Antes de reintentar sobre datos actuales, marcá «Restaurar como perfil separado» para probar sin sobrescribir tu perfil activo.");
+  hints.push("3. Si el error persiste, podés revisar los respaldos rotativos automáticos desde el botón «Historial de respaldos» o abrir «Diagnóstico».");
+
+  const list = document.createElement("ul");
+  list.style.margin = "0.4rem 0 0.5rem 1.2rem";
+  for (const h of hints) {
+    const li = document.createElement("li");
+    li.textContent = h;
+    list.appendChild(li);
+  }
+  box.append(heading, errEl, list);
 }
 
 document.getElementById("btn-inspect-backup")?.addEventListener("click", async () => {
@@ -5425,7 +5706,9 @@ document.getElementById("btn-inspect-backup")?.addEventListener("click", async (
     if (!res) return;
     renderBackupInspectionBox(res[0], res[1]);
   } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+    const msg = e?.message ?? String(e);
+    renderBackupErrorWizard(msg);
+    showToast("error", msg);
   }
 });
 
@@ -5482,7 +5765,19 @@ function renderAuditEntries(filterText: string) {
         ? ` · ↪ ${item.redirect_count} redir.${item.final_host ? ` → ${item.final_host}` : ""}`
         : "";
     const authPart = item.injected_auth_header ? ` · auth[${item.injected_auth_header}]` : "";
-    li.textContent = `[${item.profile_id}] ${item.method} ${item.host} → ${st} (${item.bytes} B)${redirPart}${authPart}`;
+    const isHttp4xx5xx =
+      Boolean(item.error_code) || (typeof item.status === "number" && item.status >= 400);
+    // Fase 8 #388: Accessible non-color-only symbol highlight for 4xx/5xx & network errors
+    const errPrefix = isHttp4xx5xx
+      ? typeof item.status === "number" && item.status >= 500
+        ? "⛔ "
+        : "⚠ "
+      : "";
+    if (isHttp4xx5xx) li.classList.add("audit-http-error");
+    const relTime = item.timestamp
+      ? ` · ${formatRelativeTimeLocalized(item.timestamp, normalizeUiLocale(hostSettings.locale))}`
+      : "";
+    li.textContent = `${errPrefix}[${item.profile_id}] ${item.method} ${item.host} → ${st} (${item.bytes} B)${redirPart}${authPart}${relTime}`;
     if (item.sanitized_headers && item.sanitized_headers.length > 0) {
       li.title = `Cabeceras enviadas (sin valores): ${item.sanitized_headers.join(", ")}`;
     }
@@ -5883,10 +6178,18 @@ async function openSettingsModal(
       const lbl = document.createElement("span");
       const statusBadge = document.createElement("span");
       statusBadge.className = "badge";
-      const rotIso = hostSettings.credential_updated_at?.[`${modId}::${activeProfileId}::${name}`];
+      const credKey = `${modId}::${activeProfileId}::${name}`;
+      const rotIso = hostSettings.credential_updated_at?.[credKey];
       const rotDate = rotIso ? ` · rotada ${new Date(rotIso).toLocaleDateString("es-AR")}` : "";
-      statusBadge.textContent = statusMap[name] ? `Configurada ✓${rotDate}` : "Sin configurar";
-      lbl.textContent = `${cfg.label ?? name} (${cfg.host} · ${cfg.header})`;
+      const credNote = hostSettings.credential_notes?.[credKey];
+      const expSuffix = credNote?.expires_at ? ` · vence ${credNote.expires_at}` : "";
+      statusBadge.textContent = statusMap[name]
+        ? `Configurada ✓${rotDate}${expSuffix}`
+        : `Sin configurar${expSuffix}`;
+      if (credNote?.note) {
+        statusBadge.title = `Nota: ${credNote.note}`;
+      }
+      lbl.textContent = `${cfg.label ?? name} (${cfg.host} · ${cfg.header})${credNote?.note ? ` — ${credNote.note}` : ""}`;
       const inp = document.createElement("input");
       inp.type = "password";
       inp.autocomplete = "off";
@@ -5947,7 +6250,44 @@ async function openSettingsModal(
           showToast("error", e?.message ?? String(e));
         }
       });
-      row.append(lbl, statusBadge, inp, btnSave, btnTest, btnDel);
+      // Fase 8 #389: Credential custom note & expiration reminder
+      const btnNote = document.createElement("button");
+      btnNote.type = "button";
+      btnNote.className = "btn btn-sm";
+      btnNote.textContent = "Nota / Venc.";
+      btnNote.title = "Agregar nota o fecha de vencimiento a esta credencial";
+      btnNote.addEventListener("click", async () => {
+        const cur = hostSettings.credential_notes?.[credKey] ?? { note: "", expires_at: null };
+        const nextNote = window.prompt(
+          `Nota descriptiva para la credencial '${name}' (nunca guardes el secreto acá):`,
+          cur.note ?? ""
+        );
+        if (nextNote === null) return;
+        const nextExp = window.prompt(
+          "Fecha de expiración (YYYY-MM-DD, dejalo vacío si no vence):",
+          cur.expires_at ?? ""
+        );
+        if (nextExp === null) return;
+        const nextMap = { ...(hostSettings.credential_notes ?? {}) };
+        if (!nextNote.trim() && !nextExp.trim()) {
+          delete nextMap[credKey];
+        } else {
+          nextMap[credKey] = {
+            note: nextNote.trim(),
+            expires_at: nextExp.trim() || null,
+          };
+        }
+        try {
+          hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+            settings: { ...hostSettings, credential_notes: nextMap },
+          });
+          showToast("success", `Nota de credencial '${name}' actualizada.`);
+          await openSettingsModal("config");
+        } catch (e: any) {
+          showToast("error", e?.message ?? String(e));
+        }
+      });
+      row.append(lbl, statusBadge, inp, btnSave, btnTest, btnNote, btnDel);
       authContainer.appendChild(row);
     }
   } else {
@@ -7117,6 +7457,21 @@ function openHostPrefsModal() {
   if (prefAccent) prefAccent.value = hostSettings.accent_theme ?? "palta";
   const prefAir = document.getElementById("pref-airgapped-registry") as HTMLInputElement | null;
   if (prefAir) prefAir.checked = Boolean(hostSettings.airgapped_registry_readonly);
+  // Fase 8 #351, #352, #358, #387, #392
+  const prefLocale = document.getElementById("pref-locale") as HTMLSelectElement | null;
+  if (prefLocale) prefLocale.value = normalizeUiLocale(hostSettings.locale);
+  const prefNumLoc = document.getElementById("pref-number-locale") as HTMLSelectElement | null;
+  if (prefNumLoc) prefNumLoc.value = hostSettings.number_format_locale ?? "es-AR";
+  const prefCurr = document.getElementById("pref-currency") as HTMLSelectElement | null;
+  if (prefCurr) prefCurr.value = hostSettings.currency_code ?? "ARS";
+  const prefWk = document.getElementById("pref-week-start") as HTMLSelectElement | null;
+  if (prefWk) prefWk.value = String(hostSettings.week_starts_on ?? 1);
+  const prefVim = document.getElementById("pref-vim-nav") as HTMLInputElement | null;
+  if (prefVim) prefVim.checked = Boolean(hostSettings.vim_navigation);
+  const prefStrictPriv = document.getElementById("pref-strict-privacy") as HTMLInputElement | null;
+  if (prefStrictPriv) prefStrictPriv.checked = Boolean(hostSettings.strict_privacy_confirm);
+  const prefToastDur = document.getElementById("pref-toast-duration") as HTMLSelectElement | null;
+  if (prefToastDur) prefToastDur.value = hostSettings.toast_duration_mode ?? "4s";
   const prefRet = document.getElementById("pref-autobackup-retention") as HTMLInputElement | null;
   if (prefRet) prefRet.value = String(hostSettings.auto_backup_retention ?? 5);
   const prefSchedEn = document.getElementById(
@@ -7267,6 +7622,34 @@ document.getElementById("btn-save-host-prefs")?.addEventListener("click", async 
     airgapped_registry_readonly: Boolean(
       (document.getElementById("pref-airgapped-registry") as HTMLInputElement | null)?.checked
     ),
+    // Fase 8 QoL (#351, #352, #354, #358, #387, #392)
+    locale: normalizeUiLocale(
+      (document.getElementById("pref-locale") as HTMLSelectElement | null)?.value
+    ),
+    number_format_locale:
+      ((document.getElementById("pref-number-locale") as HTMLSelectElement | null)?.value as
+        | RegionalNumberLocale
+        | undefined) ?? "es-AR",
+    currency_code:
+      ((document.getElementById("pref-currency") as HTMLSelectElement | null)?.value as
+        | CurrencyCode
+        | undefined) ?? "ARS",
+    week_starts_on:
+      (document.getElementById("pref-week-start") as HTMLSelectElement | null)?.value === "0"
+        ? 0
+        : 1,
+    vim_navigation: Boolean(
+      (document.getElementById("pref-vim-nav") as HTMLInputElement | null)?.checked
+    ),
+    strict_privacy_confirm: Boolean(
+      (document.getElementById("pref-strict-privacy") as HTMLInputElement | null)?.checked
+    ),
+    toast_duration_mode:
+      ((document.getElementById("pref-toast-duration") as HTMLSelectElement | null)?.value as
+        | "4s"
+        | "8s"
+        | "manual"
+        | undefined) ?? "4s",
     auto_backup_retention: Math.max(
       2,
       Math.min(
@@ -9070,3 +9453,240 @@ document.getElementById("btn-export-diag-zip")?.addEventListener("click", () => 
 document.getElementById("btn-history-diag-zip")?.addEventListener("click", () => {
   void exportDiagnosticZipFlow();
 });
+
+// ── Fase 8 QoL UI wiring (#353, #355, #357, #360, #372-#375, #379-#380, #384, #386, #389-#391, #393) ──
+
+// #353: Quick zoom Ctrl++ / Ctrl+- / Ctrl+0 synced with font_scale (90%..125%)
+// #357: Alt+Shift+1..9 jumps directly to favorite launcher apps
+document.addEventListener("keydown", (e: KeyboardEvent) => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    if (e.key === "+" || e.key === "=" || e.key === "-" || e.key === "0") {
+      e.preventDefault();
+      const cur = Number(hostSettings.font_scale) || 100;
+      const nextScale =
+        e.key === "0"
+          ? 100
+          : e.key === "-"
+            ? Math.max(90, cur - 5)
+            : Math.min(125, cur + 5);
+      if (nextScale !== cur) {
+        hostSettings.font_scale = nextScale;
+        applyHostAppearance(hostSettings);
+        void invoke<GlobalSettings>("save_global_settings", {
+          settings: { ...hostSettings, font_scale: nextScale },
+        }).then((saved) => {
+          hostSettings = saved;
+        });
+        showToast("info", `Escala tipográfica ajustada a ${nextScale}%.`);
+      }
+      return;
+    }
+  }
+  if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && /^[1-9]$/.test(e.key)) {
+    const idx = Number(e.key) - 1;
+    const favId = (hostSettings.favorite_modules ?? [])[idx];
+    if (favId && modules.some((m) => m.module_id === favId)) {
+      e.preventDefault();
+      void openApp(favId, "default", false);
+    }
+  }
+});
+
+// #355: Smooth horizontal scroll buttons on tabs bar
+document.getElementById("btn-tabs-scroll-left")?.addEventListener("click", () => {
+  elAppTabs.scrollBy({ left: -220, behavior: "smooth" });
+});
+document.getElementById("btn-tabs-scroll-right")?.addEventListener("click", () => {
+  elAppTabs.scrollBy({ left: 220, behavior: "smooth" });
+});
+
+// #360: Right-click quick menu on "Apps" button (favorites & recent apps)
+const elAppsQuickMenu = document.getElementById("apps-quick-menu") as HTMLElement | null;
+function closeAppsQuickMenu() {
+  if (elAppsQuickMenu) elAppsQuickMenu.hidden = true;
+}
+document.addEventListener("click", closeAppsQuickMenu);
+elBtnHome.addEventListener("contextmenu", (ev: MouseEvent) => {
+  if (!elAppsQuickMenu) return;
+  ev.preventDefault();
+  elAppsQuickMenu.replaceChildren();
+
+  const favIds = hostSettings.favorite_modules ?? [];
+  const recents = (hostSettings.recent_sessions ?? []).slice(0, 5);
+  const addItem = (label: string, onClick: () => void) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "context-menu-item";
+    b.setAttribute("role", "menuitem");
+    b.textContent = label;
+    b.addEventListener("click", () => {
+      closeAppsQuickMenu();
+      onClick();
+    });
+    elAppsQuickMenu.appendChild(b);
+  };
+  for (const id of favIds.slice(0, 5)) {
+    const m = modules.find((x) => x.module_id === id);
+    if (m) addItem(`★ ${m.name}`, () => void openApp(m.module_id, "default", false));
+  }
+  for (const r of recents) {
+    const m = modules.find((x) => x.module_id === r.module_id);
+    if (m) addItem(`↺ ${m.name} (${r.profile_id})`, () => void openApp(m.module_id, r.profile_id, false));
+  }
+  if (elAppsQuickMenu.childElementCount === 0) {
+    addItem("Ir al lanzador de Apps", () => elBtnHome.click());
+  }
+  elAppsQuickMenu.style.left = `${Math.min(window.innerWidth - 220, ev.clientX)}px`;
+  elAppsQuickMenu.style.top = `${Math.min(window.innerHeight - 200, ev.clientY)}px`;
+  elAppsQuickMenu.hidden = false;
+});
+
+// #373: Export read-only / audit bundle folder (DB + CSVs + PDF summary)
+document.getElementById("btn-export-audit-bundle")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const res = await invoke<{ db_files: number; csv_files: number; pdf_generated: boolean } | null>(
+      "export_audit_bundle_dialog",
+      { moduleId: activeModuleId, profileId: activeProfileId }
+    );
+    if (res) {
+      showToast(
+        "success",
+        `Entrega de auditoría generada: ${res.db_files} DB(s), ${res.csv_files} CSV(s)${res.pdf_generated ? " + RESUMEN-AUDITORIA.pdf" : ""}.`
+      );
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #375: Run PRAGMA foreign_key_check across all SQLite databases of active profile
+document.getElementById("btn-fk-check-db")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const checks = await invoke<
+      Array<{ alias: string; ok: boolean; violation_count: number }>
+    >("check_profile_foreign_keys_cmd", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    });
+    if (checks.length === 0) {
+      showToast("info", "Este perfil todavía no tiene bases SQLite creadas.");
+      return;
+    }
+    const bad = checks.filter((c) => !c.ok);
+    if (bad.length === 0) {
+      showToast("success", `Claves foráneas OK ✓ (${checks.length} base(s) verificada(s)).`);
+    } else {
+      const detail = bad.map((b) => `${b.alias}: ${b.violation_count} violación(es)`).join(" · ");
+      showToast("warning", `Se detectaron referencias huérfanas en SQLite — ${detail}`);
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #380: Toggle offline Typst quick syntax guide inside Templates Manager
+document.getElementById("btn-tpl-syntax-guide")?.addEventListener("click", () => {
+  const box = document.getElementById("tpl-syntax-guide-box") as HTMLElement | null;
+  if (box) box.hidden = !box.hidden;
+});
+
+// #379: Refresh print preview immediately when fit-to-page-width changes
+document.getElementById("preview-fit-width")?.addEventListener("change", () => {
+  if (activePrintJob) void refreshPrintPreview();
+});
+
+// #386: Populate pedagogical isolation summary ("¿Qué puede ver esta app?") in Settings
+function renderIsolationSummaryCard() {
+  const grid = document.getElementById("settings-isolation-grid") as HTMLElement | null;
+  if (!grid || !activeModuleId) return;
+  const mod = getActiveModuleRecord();
+  if (!mod) return;
+  grid.replaceChildren();
+  const netHosts = mod.granted_scopes.net?.allowed_hosts ?? [];
+  const dbs = Object.keys(mod.granted_scopes.sqlite ?? {});
+  const items = [
+    {
+      icon: "🗄",
+      title: "Bases SQLite",
+      body: dbs.length > 0 ? `Aisladas al perfil «${activeProfileId}» (${dbs.join(", ")})` : "Sin bases SQLite",
+    },
+    {
+      icon: "🌐",
+      title: "Acceso a red",
+      body:
+        netHosts.length > 0
+          ? `Solo HTTPS a: ${netHosts.join(", ")}`
+          : "100% local (sin salida a internet)",
+    },
+    {
+      icon: "📂",
+      title: "Archivos del SO",
+      body: mod.granted_scopes.files
+        ? "Solo los archivos que elijas explícitamente"
+        : "Sin acceso a archivos externos",
+    },
+    {
+      icon: "🔒",
+      title: "Aislamiento",
+      body: "Sin acceso a otras apps, contraseñas ni rutas absolutas del equipo",
+    },
+  ];
+  for (const it of items) {
+    const card = document.createElement("div");
+    card.className = "isolation-pill";
+    const strong = document.createElement("strong");
+    strong.textContent = `${it.icon} ${it.title}: `;
+    card.append(strong, document.createTextNode(it.body));
+    grid.appendChild(card);
+  }
+}
+document.getElementById("btn-app-settings")?.addEventListener("click", () => {
+  renderIsolationSummaryCard();
+});
+
+// #390: Export Markdown privacy statement of all installed applications
+document.getElementById("btn-export-privacy-statement")?.addEventListener("click", async () => {
+  try {
+    const saved = await invoke<boolean>("export_privacy_statement_dialog");
+    if (saved) showToast("success", "Declaración de privacidad exportada en Markdown.");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #393: Wire live search & filters inside Message History modal
+for (const id of ["history-search-input", "history-level-filter", "history-source-filter"]) {
+  const el = document.getElementById(id);
+  el?.addEventListener("input", () => updateHistoryUi());
+  el?.addEventListener("change", () => updateHistoryUi());
+}
+
+// #384: Screen reader announcements during drag-and-drop
+function announceDnd(msg: string) {
+  const live = document.getElementById("dnd-aria-live");
+  if (live) live.textContent = msg;
+}
+void listen("tauri://drag-enter", () => {
+  announceDnd("Archivo detectado sobre la ventana. Soltalo para procesarlo.");
+});
+void listen("tauri://drag-drop", () => {
+  announceDnd("Archivo soltado correctamente.");
+});
+
+// #391: Detect degraded WASM / low-RAM WebView environment and advise 1-Worker mode
+(() => {
+  const memGb = (navigator as any).deviceMemory;
+  const wasmMissing = typeof WebAssembly !== "object";
+  if (wasmMissing || (typeof memGb === "number" && memGb <= 2)) {
+    messageHistory.add(
+      "warning",
+      wasmMissing
+        ? "WebAssembly no parece habilitado en este WebView; algunas apps Python pueden no iniciar."
+        : `Memoria reducida detectada (${memGb} GB): te sugerimos activar 'Modo de bajo consumo (1 Worker)' en Preferencias.`,
+      "paltaforma"
+    );
+    updateHistoryUi();
+  }
+})();
