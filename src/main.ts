@@ -234,6 +234,17 @@ interface ExchangeLinkSummary {
   created_at: string;
 }
 
+interface ExchangeAuditEntry {
+  timestamp: string;
+  link_id: string;
+  source_label: string;
+  target_label: string;
+  schema: string;
+  row_count: number;
+  duration_ms: number;
+  outcome: string;
+}
+
 interface ParsedDeepLink {
   module_id: string;
   profile_id: string;
@@ -3572,6 +3583,7 @@ async function renderExchangeLinksSection() {
     li.className = "muted";
     li.textContent = "Todavía no hay vínculos activos entre aplicaciones.";
     listEl.appendChild(li);
+    await renderExchangeAuditBox();
     return;
   }
 
@@ -3655,7 +3667,45 @@ async function renderExchangeLinksSection() {
     li.append(info, actions);
     listEl.appendChild(li);
   }
+
+  await renderExchangeAuditBox();
 }
+
+async function renderExchangeAuditBox() {
+  const box = document.getElementById("exchange-audit-list") as HTMLElement | null;
+  if (!box) return;
+  let entries: ExchangeAuditEntry[] = [];
+  try {
+    entries = await invoke<ExchangeAuditEntry[]>("exchange_get_audit", { limit: 100 });
+  } catch {
+    entries = [];
+  }
+  box.replaceChildren();
+  if (entries.length === 0) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "Sin consultas entre aplicaciones registradas todavía.";
+    box.appendChild(p);
+    return;
+  }
+  for (const e of entries) {
+    const row = document.createElement("div");
+    row.className = "audit-row";
+    const statusSym = e.outcome === "ok" ? "✓" : "✗";
+    row.textContent = `${e.timestamp.slice(0, 19).replace("T", " ")} · ${e.source_label} → ${e.target_label} [${e.schema}] · ${statusSym} ${e.outcome} · ${e.row_count} fila(s) (${e.duration_ms} ms)`;
+    box.appendChild(row);
+  }
+}
+
+document.getElementById("btn-clear-exchange-audit")?.addEventListener("click", async () => {
+  try {
+    await invoke("exchange_clear_audit");
+    await renderExchangeAuditBox();
+    showToast("info", "Historial de auditoría de intercambios limpiado.");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
 
 document.getElementById("btn-exchange-connect-manual")?.addEventListener("click", async () => {
   if (!activeModuleId) return;

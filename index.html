@@ -593,6 +593,20 @@
               Conectá fuentes contractuales de solo lectura entre tus aplicaciones sin compartir bases SQLite crudas. Podés pausar o revocar cualquier vínculo al instante.
             </p>
             <ul id="exchange-links-list" class="profiles-list"></ul>
+            <details class="branding-details">
+              <summary>Historial de accesos entre aplicaciones (auditoría sin datos)</summary>
+              <div class="stack" style="margin-top: 0.5rem">
+                <div class="inline-actions" style="justify-content: space-between">
+                  <span class="muted" style="font-size: 0.82rem">
+                    Registra solo metadatos (fecha, apps, esquema, cantidad de filas y resultado).
+                  </span>
+                  <button id="btn-clear-exchange-audit" type="button" class="btn btn-sm btn-ghost">
+                    Limpiar historial
+                  </button>
+                </div>
+                <div id="exchange-audit-list" class="audit-box"></div>
+              </div>
+            </details>
           </section>
         </div>
       </div>
