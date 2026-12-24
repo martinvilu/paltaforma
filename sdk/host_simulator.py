@@ -42,12 +42,11 @@ class SimulatedSqliteAlias:
         if self._sim:
             self._sim._maybe_raise("sqlite")
         # Fase 8 #398: Enforce real Rust broker row cap (1,000) & SQL timeout linter
-        if max_rows is not None and max_rows > MAX_SQLITE_QUERY_ROWS:
-            if self._sim and self._sim.strict_limits:
-                raise HostError(
-                    "E_INVALID_PARAMS",
-                    f"max_rows ({max_rows}) supera el tope real del broker ({MAX_SQLITE_QUERY_ROWS} filas).",
-                )
+        if max_rows is not None and max_rows > MAX_SQLITE_QUERY_ROWS and self._sim and self._sim.strict_limits:
+            raise HostError(
+                "E_INVALID_PARAMS",
+                f"max_rows ({max_rows}) supera el tope real del broker ({MAX_SQLITE_QUERY_ROWS} filas).",
+            )
         t0 = time.monotonic()
         timeout_s = ((self._sim.sql_timeout_ms if self._sim else DEFAULT_SQL_TIMEOUT_MS) or DEFAULT_SQL_TIMEOUT_MS) / 1000.0
         if timeout_s > 0:
@@ -554,6 +553,101 @@ class _SimFiles:
         self._sim._handles.pop(file_handle, None)
         return {"released": True}
 
+    async def pick_open(
+        self,
+        extensions: list[str] | None = None,
+        multiple: bool = False,
+        title: str | None = None,
+        max_bytes: int | None = None,
+    ):
+        """Simula el diálogo nativo de apertura devolviendo los handles registrados."""
+        self._sim._maybe_raise("files")
+        handles = list(self._sim._handles.items())
+        if extensions:
+            norm = {e.lower().lstrip(".") for e in extensions}
+            handles = [(h, v) for h, v in handles if Path(v[0]).suffix.lower().lstrip(".") in norm]
+        if not handles:
+            return {"cancelled": True, "files": []} if multiple else {"cancelled": True}
+
+        def _entry(fh: str, item: tuple[str, bytes]) -> dict[str, Any]:
+            name, raw = item
+            return {
+                "file_handle": fh,
+                "display_name": name,
+                "extension": Path(name).suffix.lower(),
+                "size_bytes": len(raw),
+            }
+
+        if multiple:
+            return {"cancelled": False, "files": [_entry(fh, item) for fh, item in handles]}
+        fh, item = handles[0]
+        return {"cancelled": False, **_entry(fh, item)}
+
+    async def pick_save(
+        self,
+        suggested_name: str,
+        extensions: list[str] | None = None,
+        title: str | None = None,
+        max_bytes: int | None = None,
+    ):
+        """Simula el diálogo nativo de guardado creando un write_handle en memoria."""
+        self._sim._maybe_raise("files")
+        wmap = getattr(self._sim, "_write_handles", {})
+        wh = f"wh_{len(wmap) + 1}"
+        wmap[wh] = {"suggested_name": suggested_name, "buf": bytearray(), "max_bytes": max_bytes}
+        self._sim._write_handles = wmap
+        return {"cancelled": False, "write_handle": wh, "suggested_name": suggested_name}
+
+    async def write_text(self, write_handle: str, text: str, offset: int | None = None):
+        return await self.write_bytes(write_handle, text.encode("utf-8"), offset=offset)
+
+    async def write_bytes(self, write_handle: str, data: bytes, offset: int | None = None):
+        self._sim._maybe_raise("files")
+        wmap = getattr(self._sim, "_write_handles", {})
+        entry = wmap.get(write_handle)
+        if entry is None:
+            raise HostError("E_FILE_HANDLE_EXPIRED", "write_handle inexistente.")
+        buf: bytearray = entry["buf"]
+        raw = bytes(data)
+        pos = len(buf) if offset is None else max(0, int(offset))
+        end = pos + len(raw)
+        max_b = entry.get("max_bytes")
+        if max_b is not None and end > int(max_b):
+            raise HostError("E_QUOTA_EXCEEDED", "Se superó el límite max_bytes del write_handle.")
+        if end > len(buf):
+            buf.extend(b"\x00" * (end - len(buf)))
+        buf[pos:end] = raw
+        return {"bytes_written": len(raw), "total_bytes": len(buf)}
+
+    async def commit_save(self, write_handle: str):
+        self._sim._maybe_raise("files")
+        wmap = getattr(self._sim, "_write_handles", {})
+        entry = wmap.pop(write_handle, None)
+        if entry is None:
+            raise HostError("E_FILE_HANDLE_EXPIRED", "write_handle inexistente o ya confirmado.")
+        saved_map = getattr(self._sim, "_saved_outputs", {})
+        saved_map[entry["suggested_name"]] = bytes(entry["buf"])
+        self._sim._saved_outputs = saved_map
+        return {"committed": True, "size_bytes": len(entry["buf"]), "suggested_name": entry["suggested_name"]}
+
+    async def copy_to_profile_asset(self, file_handle: str, asset_slot: str):
+        self._sim._maybe_raise("files")
+        if file_handle not in self._sim._handles:
+            raise HostError("E_FILE_HANDLE_EXPIRED", "Handle inexistente.")
+        name, raw = self._sim._handles[file_handle]
+        assets = getattr(self._sim, "_profile_assets", {})
+        assets[asset_slot] = raw
+        self._sim._profile_assets = assets
+        return {"stored": True, "slot": asset_slot, "source_name": name, "size_bytes": len(raw)}
+
+    async def folder_list_granted(self):
+        meta = getattr(self._sim, "_folder_meta", {})
+        items = [
+            {"folder_id": fid, "display_name": m.get("display_name", fid), "read_only": bool(m.get("read_only", True))}
+            for fid, m in sorted(meta.items())
+        ]
+        return {"folders": items}
+
     # Fase 3 #148: Persistent folders (`pick_folder`, `folder_*`) simulation
     async def pick_folder(self, title: str | None = None, read_only: bool = True):
         fid = f"fld_{len(self._sim._folders) + 1}"
@@ -813,7 +907,7 @@ async def fuzz_run_action(
             except HostError:
                 # Expected controlled HostError is acceptable during fuzzing
                 pass
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — el fuzzer debe capturar cualquier excepción inesperada de run_action
                 crashes.append(
                     {
                         "action": act,

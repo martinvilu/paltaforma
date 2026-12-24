@@ -958,6 +958,61 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             self.assertEqual(aud["grade"], "A")
             self.assertIn("seguridad_ast", aud["categories"])
 
+    def test_host_pyi_and_simulator_full_method_parity(self):
+        """Garantiza paridad 100% de métodos públicos entre sdk/host.pyi y sdk/host_simulator.py."""
+        import ast
+
+        def class_methods(path: Path, cls_name: str) -> set[str]:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                    return {
+                        m.name
+                        for m in node.body
+                        if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and not m.name.startswith("_")
+                    }
+            return set()
+
+        pyi_path = REPO_ROOT / "sdk" / "host.pyi"
+        sim_path = REPO_ROOT / "sdk" / "host_simulator.py"
+        pairs = [
+            ("_SqliteAlias", "SimulatedSqliteAlias"),
+            ("_Reports", "_SimReports"),
+            ("_Net", "_SimNet"),
+            ("_Files", "_SimFiles"),
+            ("_Sidecar", "_SimSidecar"),
+            ("_Exchange", "_SimExchange"),
+            ("_Ui", "_SimUi"),
+            ("_App", "_SimApp"),
+        ]
+        for pyi_cls, sim_cls in pairs:
+            missing = sorted(class_methods(pyi_path, pyi_cls) - class_methods(sim_path, sim_cls))
+            self.assertEqual(missing, [], f"Métodos faltantes en {sim_cls}: {missing}")
+
+        async def exercise_new_files_methods():
+            with install_simulator() as sim:
+                sim.register_fake_file("fh_1", "logo.png", b"\x89PNG\r\n\x1a\n")
+                opened = await sim.files.pick_open(extensions=["png"])
+                self.assertFalse(opened["cancelled"])
+                self.assertEqual(opened["file_handle"], "fh_1")
+
+                asset = await sim.files.copy_to_profile_asset("fh_1", "logo")
+                self.assertTrue(asset["stored"])
+
+                saved = await sim.files.pick_save("salida.txt", max_bytes=64)
+                wh = saved["write_handle"]
+                await sim.files.write_text(wh, "hola ")
+                await sim.files.write_bytes(wh, b"paltaforma")
+                committed = await sim.files.commit_save(wh)
+                self.assertTrue(committed["committed"])
+                self.assertEqual(committed["size_bytes"], 15)
+
+                fld = await sim.files.pick_folder("Facturas", read_only=False)
+                granted = await sim.files.folder_list_granted()
+                self.assertEqual(granted["folders"][0]["folder_id"], fld["folder_id"])
+
+        asyncio.run(exercise_new_files_methods())
+
 
 if __name__ == "__main__":
     unittest.main()
