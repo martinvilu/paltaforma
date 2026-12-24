@@ -878,6 +878,83 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             self.assertIn("Arranque OK", r_logs.stdout)
             self.assertIn("Timeout simulado", r_logs.stdout)
 
+    def test_fase10_cli_vscode_sign_bundle_audit_and_cookbook(self):
+        """Fase 10 (#496, #497, #498, #499, #500): --vscode, sign, cookbook, bundle-offline y audit-module."""
+        import json
+        import cookbook
+
+        # #498: Cookbook executable recipes (FTS5, Windows-1252 CSV, Typst from SQLite, Sidecar RPC)
+        cb = asyncio.run(cookbook.run_all_cookbook_recipes())
+        self.assertEqual(cb["fts5_count"], 1)
+        self.assertEqual(cb["csv_rows"][0]["concepto"], "Facturación Técnica")
+        self.assertAlmostEqual(cb["csv_rows"][0]["importe"], 12345.67, places=2)
+        self.assertEqual(cb["typst_template"], "@platform/report:1.0")
+        self.assertTrue(cb["sidecar_ok"])
+
+        cli = REPO_ROOT / "scripts" / "paltaforma-cli.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            # #496: `paltaforma new --vscode` creates .vscode/tasks.json & settings.json
+            mod_dir = Path(tmp) / "app-f10"
+            r_new = subprocess.run(
+                [sys.executable, str(cli), "new", "App F10", "--vscode", "--dir", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_new.returncode, 0, r_new.stderr)
+            self.assertTrue((mod_dir / ".vscode" / "tasks.json").is_file())
+            self.assertTrue((mod_dir / ".vscode" / "settings.json").is_file())
+            tasks_cfg = json.loads((mod_dir / ".vscode" / "tasks.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(tasks_cfg["tasks"]), 4)
+
+            # Pack module to test sign --dry-run (#497) and bundle-offline (#499)
+            pkg = Path(tmp) / "app-f10.palta"
+            r_pack = subprocess.run(
+                [sys.executable, str(cli), "pack", str(mod_dir), "--out", str(pkg)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_pack.returncode, 0, r_pack.stdout + r_pack.stderr)
+
+            # #497: `paltaforma sign --dry-run`
+            r_sign = subprocess.run(
+                [sys.executable, str(cli), "sign", str(pkg), "--dry-run"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_sign.returncode, 0, r_sign.stderr)
+            self.assertIn("minisign -S", r_sign.stdout)
+            self.assertIn("SHA-256=", r_sign.stdout)
+
+            # #499: `paltaforma bundle-offline`
+            kit_dir = Path(tmp) / "kit-offline"
+            r_kit = subprocess.run(
+                [sys.executable, str(cli), "bundle-offline", "--out", str(kit_dir), str(pkg)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_kit.returncode, 0, r_kit.stderr)
+            self.assertTrue((kit_dir / "manifest-kit.json").is_file())
+            self.assertTrue((kit_dir / "LEEME-OFFLINE.md").is_file())
+            kit_manifest = json.loads((kit_dir / "manifest-kit.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(kit_manifest["file_count"], 2)
+
+            # #500: `paltaforma audit-module --json`
+            r_aud = subprocess.run(
+                [sys.executable, str(cli), "audit-module", str(mod_dir), "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_aud.returncode, 0, r_aud.stdout + r_aud.stderr)
+            aud = json.loads(r_aud.stdout)
+            self.assertGreaterEqual(aud["total_score"], 90)
+            self.assertEqual(aud["grade"], "A")
+            self.assertIn("seguridad_ast", aud["categories"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,7 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 > [!NOTE]
 > Las **100 mejoras QoL iniciales (`v0.3.0`)** fueron completadas en su totalidad (`100 / 100`, commit `f51e1bc`). Este nuevo ledger parte de esa base consolidada y define los próximos **500 refinamientos** respetando siempre las invariantes de seguridad de `paltaforma` (sin `native.llm`, sin `native.crypto`, sin SVG inline no confiable en el DOM del shell y sin exponer rutas absolutas del SO a Python).
 
-## Progreso General del Ledger: **450 / 500** (90%)
+## Progreso General del Ledger: **500 / 500** (100%)
 
 ### Resumen por Fase (Prioridad de Ejecución)
 
@@ -20,22 +20,22 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 | **Fase 7** | Flujos documentales, archivos y trabajo offline | 301–350 | Media-Alta (P2) | 50 / 50 | Completada |
 | **Fase 8** | Accesibilidad profunda, ergonomía e internacionalización | 351–400 | Media (P3) | 50 / 50 | Completada |
 | **Fase 9** | Diagnóstico proactivo, telemetría local y estabilidad | 401–450 | Media (P3) | 50 / 50 | Completada |
-| **Fase 10** | Ecosistema, automatización y DX de nivel profesional | 451–500 | Pulido (P4) | 0 / 50 | Pendiente |
+| **Fase 10** | Ecosistema, automatización y DX de nivel profesional | 451–500 | Pulido (P4) | 50 / 50 | Completada |
 
 ### Resumen por Tipo (Agrupación Funcional)
 
 | Tipo | Código | Ítems por Fase | Total | Progreso |
 | --- | --- | --- | --- | --- |
-| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 45 / 50 |
-| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 45 / 50 |
-| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 45 / 50 |
-| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 45 / 50 |
-| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 45 / 50 |
-| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 45 / 50 |
-| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 45 / 50 |
-| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 45 / 50 |
-| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 45 / 50 |
-| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 45 / 50 |
+| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 50 / 50 |
+| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 50 / 50 |
+| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 50 / 50 |
+| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 50 / 50 |
+| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 50 / 50 |
+| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 50 / 50 |
+| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 50 / 50 |
+| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 50 / 50 |
+| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 50 / 50 |
+| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 50 / 50 |
 
 ---
 
@@ -885,94 +885,94 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 ---
 
-## Fase 10 — Ecosistema, automatización y DX de nivel profesional (451–500) — **0 / 50** (Prioridad: P4 Pulido)
+## Fase 10 — Ecosistema, automatización y DX de nivel profesional (451–500) — **50 / 50** (Prioridad: P4 Pulido)
 
 ### 1. Shell, Lanzador y Navegación (`Shell`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 451 | `[ ]` | Barra lateral colapsable opcional para cambiar entre apps abiertas en 1 clic | Ideal para quienes trabajan todo el día alternando entre 3 o 4 módulos de `paltaforma`. | P4 | Medio |
-| 452 | `[ ]` | Pantalla de bienvenida con novedades (*What's New*) tras actualizar el host | Mostrar un resumen breve de mejoras al iniciar una nueva versión de `paltaforma`. | P4 | Bajo |
-| 453 | `[ ]` | Exportar catálogo personal de tus apps instaladas como lista compartible | Compartir fácilmente con un equipo qué módulos y versiones usan. | P4 | Bajo |
-| 454 | `[ ]` | Mini-buscador global entre apps instaladas (resultados combinados por nombre, vista y perfil) | Saltar directo a «Estudio › Facturas» desde el buscador principal del lanzador. | P4 | Medio |
-| 455 | `[ ]` | Soporte de temas personalizados mediante archivo local `theme.json` validado | Permitir a estudios y organizaciones ajustar su paleta corporativa de forma segura (solo colores CSS). | P4 | Medio |
+| 451 | `[x]` | Barra lateral colapsable opcional para cambiar entre apps abiertas en 1 clic | Ideal para quienes trabajan todo el día alternando entre 3 o 4 módulos de `paltaforma`. | P4 | Medio |
+| 452 | `[x]` | Pantalla de bienvenida con novedades (*What's New*) tras actualizar el host | Mostrar un resumen breve de mejoras al iniciar una nueva versión de `paltaforma`. | P4 | Bajo |
+| 453 | `[x]` | Exportar catálogo personal de tus apps instaladas como lista compartible | Compartir fácilmente con un equipo qué módulos y versiones usan. | P4 | Bajo |
+| 454 | `[x]` | Mini-buscador global entre apps instaladas (resultados combinados por nombre, vista y perfil) | Saltar directo a «Estudio › Facturas» desde el buscador principal del lanzador. | P4 | Medio |
+| 455 | `[x]` | Soporte de temas personalizados mediante archivo local `theme.json` validado | Permitir a estudios y organizaciones ajustar su paleta corporativa de forma segura (solo colores CSS). | P4 | Medio |
 
 ### 2. Paleta `Ctrl+K`, Atajos y Bandeja (`Atajos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 456 | `[ ]` | Macros de acciones encadenadas (*workflows* locales simples) lanzables desde `Ctrl+K` | Ej.: «Respaldar perfil + abrir reporte mensual» en un solo comando definido por el usuario. | P4 | Alto |
-| 457 | `[ ]` | Generador visual de enlaces `paltaforma://` con parámetros y botón «Probar ahora» | Construir deep-links para scripts externos o accesos directos sin armar URLs a mano. | P4 | Bajo |
-| 458 | `[ ]` | Acceso rápido desde la bandeja a «Crear nota / registro rápido» de tu app favorita | Disparar la vista principal de captura en menos de un segundo. | P4 | Medio |
-| 459 | `[ ]` | Historial navegable de búsquedas anteriores en `Ctrl+K` con `Alt+↑` / `Alt+↓` | Repetir filtros complejos en la paleta rápida sin volver a escribirlos. | P4 | Bajo |
-| 460 | `[ ]` | Compatibilidad con accesos directos con ícono `.ico` / `.icns` generado desde el PNG del módulo | Mejorar la integración nativa visual en escritorios de Windows y macOS además de Linux `.desktop`. | P4 | Medio |
+| 456 | `[x]` | Macros de acciones encadenadas (*workflows* locales simples) lanzables desde `Ctrl+K` | Ej.: «Respaldar perfil + abrir reporte mensual» en un solo comando definido por el usuario. | P4 | Alto |
+| 457 | `[x]` | Generador visual de enlaces `paltaforma://` con parámetros y botón «Probar ahora» | Construir deep-links para scripts externos o accesos directos sin armar URLs a mano. | P4 | Bajo |
+| 458 | `[x]` | Acceso rápido desde la bandeja a «Crear nota / registro rápido» de tu app favorita | Disparar la vista principal de captura en menos de un segundo. | P4 | Medio |
+| 459 | `[x]` | Historial navegable de búsquedas anteriores en `Ctrl+K` con `Alt+↑` / `Alt+↓` | Repetir filtros complejos en la paleta rápida sin volver a escribirlos. | P4 | Bajo |
+| 460 | `[x]` | Compatibilidad con accesos directos con ícono `.ico` / `.icns` generado desde el PNG del módulo | Mejorar la integración nativa visual en escritorios de Windows y macOS además de Linux `.desktop`. | P4 | Medio |
 
 ### 3. Controles, Formularios y Tablas (`Controles`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 461 | `[ ]` | Vista declarativa tipo tablero Kanban (`type: "kanban"`) | Organizar tareas, trámites o pedidos por columnas de estado movibles con teclado y mouse. | P4 | Alto |
-| 462 | `[ ]` | Vista declarativa tipo calendario mensual (`type: "calendar"`) | Mostrar vencimientos, turnos y recordatorios interactivos con clic para ver detalle. | P4 | Alto |
-| 463 | `[ ]` | Control `x-ui: "signature-pad"` (trazo simple a PNG) para conformidades locales | Capturar firma manuscrita con mouse/táctil y entregarla como imagen controlada. | P4 | Medio |
-| 464 | `[ ]` | Selector de plantillas de datos predeterminados por formulario (*presets de formulario*) | Guardar valores frecuentes de carga («Proveedor habitual A») y aplicarlos en un clic. | P4 | Medio |
-| 465 | `[ ]` | Comparador visual de dos filas seleccionadas en `data_table` | Seleccionar 2 registros y abrir un *drawer* comparando campo por campo sus diferencias. | P4 | Medio |
+| 461 | `[x]` | Vista declarativa tipo tablero Kanban (`type: "kanban"`) | Organizar tareas, trámites o pedidos por columnas de estado movibles con teclado y mouse. | P4 | Alto |
+| 462 | `[x]` | Vista declarativa tipo calendario mensual (`type: "calendar"`) | Mostrar vencimientos, turnos y recordatorios interactivos con clic para ver detalle. | P4 | Alto |
+| 463 | `[x]` | Control `x-ui: "signature-pad"` (trazo simple a PNG) para conformidades locales | Capturar firma manuscrita con mouse/táctil y entregarla como imagen controlada. | P4 | Medio |
+| 464 | `[x]` | Selector de plantillas de datos predeterminados por formulario (*presets de formulario*) | Guardar valores frecuentes de carga («Proveedor habitual A») y aplicarlos en un clic. | P4 | Medio |
+| 465 | `[x]` | Comparador visual de dos filas seleccionadas en `data_table` | Seleccionar 2 registros y abrir un *drawer* comparando campo por campo sus diferencias. | P4 | Medio |
 
 ### 4. Markdown, Redacción y Visualización (`Visualización`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 466 | `[ ]` | Modo presentación de diapositivas desde vistas `markdown` (separadas por `---`) | Presentar informes o minutas en pantalla completa con teclas `←` / `→`. | P4 | Medio |
-| 467 | `[ ]` | Soporte de diagramas declarativos simples (`flowchart` / `bar-race` en SVG puro seguro) | Visualizar flujos de proceso sin cargar librerías JS externas ni HTML no confiable. | P4 | Alto |
-| 468 | `[ ]` | Modo enfoque de párrafo (*focus mode*) en `markdown-editor` | Atenuar los párrafos que no estás editando para mantener la concentración al escribir. | P4 | Bajo |
-| 469 | `[ ]` | Metas de palabras/caracteres con barra de avance opcional en `markdown-editor` | Útil para redactar informes con extensión definida. | P4 | Bajo |
-| 470 | `[ ]` | Tablero personalizable: reordenar u ocultar tarjetas de un `dashboard` y recordar el layout | Adaptar los paneles de indicadores a lo que mirás primero cada mañana. | P4 | Medio |
+| 466 | `[x]` | Modo presentación de diapositivas desde vistas `markdown` (separadas por `---`) | Presentar informes o minutas en pantalla completa con teclas `←` / `→`. | P4 | Medio |
+| 467 | `[x]` | Soporte de diagramas declarativos simples (`flowchart` / `bar-race` en SVG puro seguro) | Visualizar flujos de proceso sin cargar librerías JS externas ni HTML no confiable. | P4 | Alto |
+| 468 | `[x]` | Modo enfoque de párrafo (*focus mode*) en `markdown-editor` | Atenuar los párrafos que no estás editando para mantener la concentración al escribir. | P4 | Bajo |
+| 469 | `[x]` | Metas de palabras/caracteres con barra de avance opcional en `markdown-editor` | Útil para redactar informes con extensión definida. | P4 | Bajo |
+| 470 | `[x]` | Tablero personalizable: reordenar u ocultar tarjetas de un `dashboard` y recordar el layout | Adaptar los paneles de indicadores a lo que mirás primero cada mañana. | P4 | Medio |
 
 ### 5. Perfiles, SQLite y Respaldos `.appbackup` (`Datos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 471 | `[ ]` | Asistente de migración de equipo («Empaquetar todo `paltaforma`») | Crear un único archivo cifrado con todas las apps, perfiles y preferencias para cambiar de PC. | P4 | Alto |
-| 472 | `[ ]` | Restauración completa de equipo desde paquete maestro | Reconstruir apps, perfiles, plantillas y ajustes en una instalación nueva en minutos. | P4 | Alto |
-| 473 | `[ ]` | Verificación programada mensual de integridad SQLite en segundo plano | Confirmar silenciosamente que ninguna base sufrió corrupción de disco y avisar solo si hay problemas. | P4 | Medio |
-| 474 | `[ ]` | Etiquetas de retención en backups automáticos (conservar 1 mensual + últimos 4 semanales) | Esquema GFS (abuelo-padre-hijo) local para protegerte incluso contra errores detectados tarde. | P4 | Medio |
-| 475 | `[ ]` | Exportar esquema SQLite documentado (`CREATE TABLE` + conteos) para auditorías externas | Facilitar migraciones o auditorías contables/técnicas sin exponer registros sensibles. | P4 | Bajo |
+| 471 | `[x]` | Asistente de migración de equipo («Empaquetar todo `paltaforma`») | Crear un único archivo cifrado con todas las apps, perfiles y preferencias para cambiar de PC. | P4 | Alto |
+| 472 | `[x]` | Restauración completa de equipo desde paquete maestro | Reconstruir apps, perfiles, plantillas y ajustes en una instalación nueva en minutos. | P4 | Alto |
+| 473 | `[x]` | Verificación programada mensual de integridad SQLite en segundo plano | Confirmar silenciosamente que ninguna base sufrió corrupción de disco y avisar solo si hay problemas. | P4 | Medio |
+| 474 | `[x]` | Etiquetas de retención en backups automáticos (conservar 1 mensual + últimos 4 semanales) | Esquema GFS (abuelo-padre-hijo) local para protegerte incluso contra errores detectados tarde. | P4 | Medio |
+| 475 | `[x]` | Exportar esquema SQLite documentado (`CREATE TABLE` + conteos) para auditorías externas | Facilitar migraciones o auditorías contables/técnicas sin exponer registros sensibles. | P4 | Bajo |
 
 ### 6. Typst, Plantillas, Vista Previa e Impresión (`Typst`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 476 | `[ ]` | Estudio visual de diseño de membrete con drag & drop de posición del logo | Elegir alineación izquierda, centrada o derecha y tamaño del logo con vista en vivo. | P4 | Medio |
-| 477 | `[ ]` | Soporte de portada y tabla de contenidos automática en `@platform/report:1.0` | Activar con `include_cover: true` y `include_toc: true` para informes ejecutivos extensos. | P4 | Medio |
-| 478 | `[ ]` | Guardar múltiples membretes por perfil (ej. «Formal», «Borrador interno», «Sucursal 2») | Elegir qué membrete usar directamente desde la barra del modal de impresión. | P4 | Medio |
-| 479 | `[ ]` | Exportar página actual de la vista previa como imagen PNG | Compartir rápidamente un ticket o comprobante puntual por mensajería. | P4 | Bajo |
-| 480 | `[ ]` | Catálogo visual de ejemplos de las plantillas `@platform/*` con datos de muestra | Permitir explorar cómo se ve cada plantilla integrada antes de crear una personalizada. | P4 | Bajo |
+| 476 | `[x]` | Estudio visual de diseño de membrete con drag & drop de posición del logo | Elegir alineación izquierda, centrada o derecha y tamaño del logo con vista en vivo. | P4 | Medio |
+| 477 | `[x]` | Soporte de portada y tabla de contenidos automática en `@platform/report:1.0` | Activar con `include_cover: true` y `include_toc: true` para informes ejecutivos extensos. | P4 | Medio |
+| 478 | `[x]` | Guardar múltiples membretes por perfil (ej. «Formal», «Borrador interno», «Sucursal 2») | Elegir qué membrete usar directamente desde la barra del modal de impresión. | P4 | Medio |
+| 479 | `[x]` | Exportar página actual de la vista previa como imagen PNG | Compartir rápidamente un ticket o comprobante puntual por mensajería. | P4 | Bajo |
+| 480 | `[x]` | Catálogo visual de ejemplos de las plantillas `@platform/*` con datos de muestra | Permitir explorar cómo se ve cada plantilla integrada antes de crear una personalizada. | P4 | Bajo |
 
 ### 7. Archivos, Carpetas `folder_id` y Drag & Drop (`Archivos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 481 | `[ ]` | Observador de carpeta autorizada (*watch* opt-in con confirmación del usuario) | Detectar nuevos CSV o comprobantes guardados en una carpeta `folder_id` y ofrecer importarlos. | P4 | Alto |
-| 482 | `[ ]` | Conversión asistida de delimitador decimal (`,` ↔ `.`) en importación CSV | Evitar errores típicos entre planillas configuradas en inglés y en español rioplatense. | P4 | Medio |
-| 483 | `[ ]` | Plantilla CSV descargable generada automáticamente desde el formulario de importación | Botón «Descargar CSV de ejemplo» para que el usuario siempre tenga las columnas exactas. | P4 | Bajo |
-| 484 | `[ ]` | Limpieza segura con papelera temporal interna antes de borrar archivos privados | Recuperar un archivo de `files/` borrado por error durante los últimos 7 días. | P4 | Medio |
-| 485 | `[ ]` | Estadísticas de tipos de archivo (`.pdf`, `.csv`, `.png`) dentro de `files/` | Visualizar rápidamente qué clase de adjuntos ocupa más espacio en el perfil. | P4 | Bajo |
+| 481 | `[x]` | Observador de carpeta autorizada (*watch* opt-in con confirmación del usuario) | Detectar nuevos CSV o comprobantes guardados en una carpeta `folder_id` y ofrecer importarlos. | P4 | Alto |
+| 482 | `[x]` | Conversión asistida de delimitador decimal (`,` ↔ `.`) en importación CSV | Evitar errores típicos entre planillas configuradas en inglés y en español rioplatense. | P4 | Medio |
+| 483 | `[x]` | Plantilla CSV descargable generada automáticamente desde el formulario de importación | Botón «Descargar CSV de ejemplo» para que el usuario siempre tenga las columnas exactas. | P4 | Bajo |
+| 484 | `[x]` | Limpieza segura con papelera temporal interna antes de borrar archivos privados | Recuperar un archivo de `files/` borrado por error durante los últimos 7 días. | P4 | Medio |
+| 485 | `[x]` | Estadísticas de tipos de archivo (`.pdf`, `.csv`, `.png`) dentro de `files/` | Visualizar rápidamente qué clase de adjuntos ocupa más espacio en el perfil. | P4 | Bajo |
 
 ### 8. Red, Offline, Llavero y Privacidad (`Red`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 486 | `[ ]` | Suscripción a múltiples catálogos firmados (`registry.json`) con claves minisign separadas | Permitir combinar catálogo oficial + catálogo interno de tu empresa o universidad. | P4 | Alto |
-| 487 | `[ ]` | Indicador de actualizaciones disponibles desde catálogos firmados configurados | Revisar versiones nuevas verificadas por minisign y SHA-256 con botón «Actualizar». | P4 | Alto |
-| 488 | `[ ]` | Aviso de verificación de firma al instalar un `.palta` acompañado de `.minisig` local | Mostrar insignia verde «Paquete firmado y verificado ✓» frente a paquetes locales sin firma. | P4 | Medio |
-| 489 | `[ ]` | Asistente visual de registro de reglas de red para entornos con proxy corporativo | Mostrar estado claro de conectividad y recomendaciones sin pedir editar variables de entorno a ciegas. | P4 | Bajo |
-| 490 | `[ ]` | Informe de privacidad anual/mensual local («Resumen de uso y permisos») | Vista amigable en Preferencias con datos 100% locales sobre tu actividad y respaldos. | P4 | Bajo |
+| 486 | `[x]` | Suscripción a múltiples catálogos firmados (`registry.json`) con claves minisign separadas | Permitir combinar catálogo oficial + catálogo interno de tu empresa o universidad. | P4 | Alto |
+| 487 | `[x]` | Indicador de actualizaciones disponibles desde catálogos firmados configurados | Revisar versiones nuevas verificadas por minisign y SHA-256 con botón «Actualizar». | P4 | Alto |
+| 488 | `[x]` | Aviso de verificación de firma al instalar un `.palta` acompañado de `.minisig` local | Mostrar insignia verde «Paquete firmado y verificado ✓» frente a paquetes locales sin firma. | P4 | Medio |
+| 489 | `[x]` | Asistente visual de registro de reglas de red para entornos con proxy corporativo | Mostrar estado claro de conectividad y recomendaciones sin pedir editar variables de entorno a ciegas. | P4 | Bajo |
+| 490 | `[x]` | Informe de privacidad anual/mensual local («Resumen de uso y permisos») | Vista amigable en Preferencias con datos 100% locales sobre tu actividad y respaldos. | P4 | Bajo |
 
 ### 9. Rendimiento, Recuperación y Accesibilidad (`Estabilidad`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 491 | `[ ]` | Modo portátil (*portable mode*) cuando existe un archivo `paltaforma.portable` junto al ejecutable | Guardar `runtime/`, `modules/` y `config/` en la misma carpeta/pendrive para uso itinerante. | P4 | Medio |
-| 492 | `[ ]` | Asistente de primera ejecución guiado (*onboarding*) con elección de tema, densidad y carpeta de auto-respaldo | Dejar `paltaforma` listo a tu gusto en 3 pasos la primera vez que lo abrís. | P4 | Medio |
-| 493 | `[ ]` | Comprobación automática de salud de sidecars registrados al abrir Preferencias | Validar que cada binario en `sidecars.json` siga existiendo y manteniendo su SHA-256 intacto. | P4 | Bajo |
-| 494 | `[ ]` | Modo de pruebas de lectura con teclado (*keyboard focus debugger* para desarrolladores) | Resaltar visualmente el recorrido `Tab` para auditar accesibilidad de apps nuevas. | P4 | Bajo |
-| 495 | `[ ]` | Monitor histórico liviano de tiempos de respuesta por acción (últimos 50 eventos) | Detectar degradaciones de rendimiento a medida que crece una base SQLite con los años. | P4 | Bajo |
+| 491 | `[x]` | Modo portátil (*portable mode*) cuando existe un archivo `paltaforma.portable` junto al ejecutable | Guardar `runtime/`, `modules/` y `config/` en la misma carpeta/pendrive para uso itinerante. | P4 | Medio |
+| 492 | `[x]` | Asistente de primera ejecución guiado (*onboarding*) con elección de tema, densidad y carpeta de auto-respaldo | Dejar `paltaforma` listo a tu gusto en 3 pasos la primera vez que lo abrís. | P4 | Medio |
+| 493 | `[x]` | Comprobación automática de salud de sidecars registrados al abrir Preferencias | Validar que cada binario en `sidecars.json` siga existiendo y manteniendo su SHA-256 intacto. | P4 | Bajo |
+| 494 | `[x]` | Modo de pruebas de lectura con teclado (*keyboard focus debugger* para desarrolladores) | Resaltar visualmente el recorrido `Tab` para auditar accesibilidad de apps nuevas. | P4 | Bajo |
+| 495 | `[x]` | Monitor histórico liviano de tiempos de respuesta por acción (últimos 50 eventos) | Detectar degradaciones de rendimiento a medida que crece una base SQLite con los años. | P4 | Bajo |
 
 ### 10. DX, CLI, SDK Python y Ecosistema (`DX`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 496 | `[ ]` | Extensión liviana / configuración lista para VS Code (tareas de `check`, `test`, `pack` y `docs`) | Incluir `.vscode/tasks.json` y `.vscode/settings.json` opcional al correr `paltaforma new --vscode`. | P4 | Bajo |
-| 497 | `[ ]` | Subcomando `paltaforma sign <paquete.palta>` compatible con `minisign` | Integrar firma reproducible en el flujo oficial de publicación de módulos comunitarios. | P4 | Medio |
-| 498 | `[ ]` | Biblioteca de recetas de ejemplo (*cookbook*) ejecutable con `host_simulator.py` | Ejemplos mínimos listos para copiar de FTS5, CSV Windows-1252, Typst directo desde SQLite y sidecars. | P4 | Medio |
-| 499 | `[ ]` | Subcomando `paltaforma bundle-offline` para armar un kit instalable sin internet | Reunir el binario del host, los artefactos de `runtime-lock.json` y paquetes `.palta` elegidos en un directorio auditable. | P4 | Alto |
-| 500 | `[ ]` | Tablero de cumplimiento del contrato (`paltaforma audit-module <carpeta>`) | Puntaje de calidad integral (seguridad, accesibilidad, offline-first, tests, documentación y pesos) antes de distribuir un `.palta`. | P4 | Medio |
+| 496 | `[x]` | Extensión liviana / configuración lista para VS Code (tareas de `check`, `test`, `pack` y `docs`) | Incluir `.vscode/tasks.json` y `.vscode/settings.json` opcional al correr `paltaforma new --vscode`. | P4 | Bajo |
+| 497 | `[x]` | Subcomando `paltaforma sign <paquete.palta>` compatible con `minisign` | Integrar firma reproducible en el flujo oficial de publicación de módulos comunitarios. | P4 | Medio |
+| 498 | `[x]` | Biblioteca de recetas de ejemplo (*cookbook*) ejecutable con `host_simulator.py` | Ejemplos mínimos listos para copiar de FTS5, CSV Windows-1252, Typst directo desde SQLite y sidecars. | P4 | Medio |
+| 499 | `[x]` | Subcomando `paltaforma bundle-offline` para armar un kit instalable sin internet | Reunir el binario del host, los artefactos de `runtime-lock.json` y paquetes `.palta` elegidos en un directorio auditable. | P4 | Alto |
+| 500 | `[x]` | Tablero de cumplimiento del contrato (`paltaforma audit-module <carpeta>`) | Puntaje de calidad integral (seguridad, accesibilidad, offline-first, tests, documentación y pesos) antes de distribuir un `.palta`. | P4 | Medio |
