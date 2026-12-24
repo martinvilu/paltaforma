@@ -491,6 +491,59 @@ jobs:
         (wf_dir / "paltaforma-ci.yml").write_text(ci_yaml, encoding="utf-8")
         print(f"Workflow CI generado ✓ {wf_dir / 'paltaforma-ci.yml'}")
 
+    # Fase 10 #496: Optional VS Code tasks & settings configuration (`--vscode`)
+    if getattr(args, "vscode", False):
+        vsc_dir = target / ".vscode"
+        vsc_dir.mkdir(parents=True, exist_ok=True)
+        cli_rel = str(REPO_ROOT / "scripts" / "paltaforma-cli.py")
+        schema_rel = str(REPO_ROOT / "sdk" / "module-manifest.schema.json")
+        vsc_settings = {
+            "python.analysis.extraPaths": [rel_sdk, str(sdk_dir)],
+            "evenBetterToml.schema.associations": {
+                ".*module\\.toml$": schema_rel
+            },
+            "files.exclude": {"**/__pycache__": True},
+        }
+        vsc_tasks = {
+            "version": "2.0.0",
+            "tasks": [
+                {
+                    "label": "paltaforma: check (--strict)",
+                    "type": "shell",
+                    "command": "python3",
+                    "args": [cli_rel, "check", "${workspaceFolder}", "--strict"],
+                    "group": "test",
+                },
+                {
+                    "label": "paltaforma: test",
+                    "type": "shell",
+                    "command": "python3",
+                    "args": [cli_rel, "test", "${workspaceFolder}"],
+                    "group": {"kind": "test", "isDefault": True},
+                },
+                {
+                    "label": "paltaforma: pack (.palta)",
+                    "type": "shell",
+                    "command": "python3",
+                    "args": [cli_rel, "pack", "${workspaceFolder}"],
+                    "group": "build",
+                },
+                {
+                    "label": "paltaforma: docs",
+                    "type": "shell",
+                    "command": "python3",
+                    "args": [cli_rel, "docs", "${workspaceFolder}"],
+                },
+            ],
+        }
+        (vsc_dir / "settings.json").write_text(
+            json.dumps(vsc_settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        (vsc_dir / "tasks.json").write_text(
+            json.dumps(vsc_tasks, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        print(f"Configuración VS Code generada ✓ {vsc_dir / 'tasks.json'}")
+
     print(f"Módulo '{name}' (plantilla '{template}') creado en: {target}")
     print(f"Podés validarlo con: python3 scripts/paltaforma-cli.py check {target}")
     print(f"Y empaquetarlo con:  python3 scripts/paltaforma-cli.py pack {target}")
@@ -2196,6 +2249,219 @@ Estructura inicializada con `paltaforma init-workspace`:
     return 0
 
 
+def cmd_sign(args: argparse.Namespace) -> int:
+    """Fase 10 #497: Firma un paquete .palta con minisign (compatible con verificación del host)."""
+    pkg = Path(args.file).resolve()
+    if not pkg.is_file():
+        print(f"ERROR: No se encontró el paquete '{pkg}'.", file=sys.stderr)
+        return 1
+    sig_out = Path(f"{pkg}.minisig")
+    digest = hashlib.sha256(pkg.read_bytes()).hexdigest()
+    cmd = ["minisign", "-S", "-m", str(pkg), "-x", str(sig_out)]
+    if getattr(args, "key", None):
+        cmd.extend(["-s", str(Path(args.key).resolve())])
+    comment = getattr(args, "comment", None) or f"paltaforma pkg={pkg.name} sha256={digest[:16]}"
+    cmd.extend(["-t", comment])
+    if getattr(args, "dry_run", False):
+        print(f"Dry-run minisign ✓ SHA-256={digest}")
+        print(f"Comando: {' '.join(cmd)}")
+        return 0
+    if not shutil.which("minisign"):
+        print(
+            "ERROR: No se encontró el binario 'minisign' en PATH. Instalalo (ej. apt/brew/scoop install minisign) y ejecutá:\n"
+            + "  "
+            + " ".join(cmd),
+            file=sys.stderr,
+        )
+        return 2
+    res = subprocess.run(cmd)
+    if res.returncode != 0:
+        return res.returncode
+    print(f"Paquete firmado ✓ {sig_out} (SHA-256: {digest})")
+    return 0
+
+
+def cmd_bundle_offline(args: argparse.Namespace) -> int:
+    """Fase 10 #499: Arma un kit instalable sin internet (runtime-lock, paquetes .palta y manifest SHA-256)."""
+    out_dir = Path(args.out).resolve()
+    (out_dir / "packages").mkdir(parents=True, exist_ok=True)
+    (out_dir / "runtime").mkdir(parents=True, exist_ok=True)
+
+    entries: list[dict[str, object]] = []
+
+    def _copy_and_hash(src: Path, rel_dest: str) -> None:
+        dest = out_dir / rel_dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        raw = dest.read_bytes()
+        entries.append(
+            {
+                "path": rel_dest.replace("\\", "/"),
+                "size_bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        )
+
+    lock_path = REPO_ROOT / "src-tauri" / "runtime-lock.json"
+    if lock_path.is_file():
+        _copy_and_hash(lock_path, "runtime/runtime-lock.json")
+
+    if getattr(args, "host_bin", None):
+        hb = Path(args.host_bin).resolve()
+        if not hb.is_file():
+            print(f"ERROR: No se encontró el binario del host '{hb}'.", file=sys.stderr)
+            return 1
+        _copy_and_hash(hb, f"host/{hb.name}")
+
+    for pkg_arg in getattr(args, "packages", []) or []:
+        p = Path(pkg_arg).resolve()
+        if not p.is_file():
+            print(f"ERROR: Paquete no encontrado '{p}'.", file=sys.stderr)
+            return 1
+        _copy_and_hash(p, f"packages/{p.name}")
+        sig = Path(f"{p}.minisig")
+        if sig.is_file():
+            _copy_and_hash(sig, f"packages/{sig.name}")
+
+    readme = (
+        "# Kit de instalación sin internet (paltaforma)\n\n"
+        "1. Copiá esta carpeta a un pendrive o equipo sin conexión.\n"
+        "2. Verificá los hashes SHA-256 declarados en `manifest-kit.json`.\n"
+        "3. Para modo portátil USB, creá un archivo vacío `paltaforma.portable` junto al ejecutable.\n"
+        "4. Instalá los paquetes de `packages/*.palta` arrastrándolos al lanzador de `paltaforma`.\n"
+    )
+    (out_dir / "LEEME-OFFLINE.md").write_text(readme, encoding="utf-8")
+
+    manifest = {
+        "schema_version": 1,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "file_count": len(entries),
+        "files": entries,
+    }
+    (out_dir / "manifest-kit.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    print(f"Kit offline generado ✓ {out_dir} ({len(entries)} archivo(s) con SHA-256)")
+    return 0
+
+
+def audit_module_contract(mod_dir: Path) -> dict[str, object]:
+    """Fase 10 #500: Calcula el puntaje de calidad integral (0–100) del contrato de un módulo."""
+    errors, warnings, manifest = validate_module_dir(mod_dir)
+    sec_warns = inspect_python_security_warnings(mod_dir)
+
+    categories: dict[str, dict[str, object]] = {}
+
+    # 1. Manifiesto y contrato base (25 pts)
+    manifest_score = 25 if not errors and manifest is not None else max(0, 25 - len(errors) * 10)
+    categories["contrato_manifiesto"] = {
+        "score": manifest_score,
+        "max": 25,
+        "notes": errors if errors else ["module.toml válido y conforme al esquema."],
+    }
+
+    # 2. Seguridad AST y aislamiento (25 pts)
+    sec_score = max(0, 25 - len(sec_warns) * 8)
+    categories["seguridad_ast"] = {
+        "score": sec_score,
+        "max": 25,
+        "notes": sec_warns if sec_warns else ["Sin imports/llamadas inseguras ni SQL concatenado."],
+    }
+
+    # 3. Accesibilidad y vistas declarativas (15 pts)
+    a11y_warns = [w for w in warnings if "accesibilidad" in w.lower() or "title" in w.lower()]
+    a11y_score = max(0, 15 - len(a11y_warns) * 5)
+    categories["accesibilidad"] = {
+        "score": a11y_score,
+        "max": 15,
+        "notes": a11y_warns if a11y_warns else ["Vistas con títulos y etiquetas declarativas claras."],
+    }
+
+    # 4. Filosofía offline-first (10 pts)
+    perms = (manifest or {}).get("permissions") or {}
+    net_cfg = perms.get("net") if isinstance(perms, dict) else None
+    offline_notes: list[str] = []
+    if not net_cfg:
+        offline_score = 10
+        offline_notes.append("100% local / sin dependencias de red.")
+    else:
+        hosts = net_cfg.get("allowed_hosts") if isinstance(net_cfg, dict) else []
+        offline_score = 8 if hosts else 6
+        offline_notes.append(f"Usa red acotada ({len(hosts or [])} dominio/s); verificá soporte offline.")
+    categories["offline_first"] = {
+        "score": offline_score,
+        "max": 10,
+        "notes": offline_notes,
+    }
+
+    # 5. Pruebas automatizadas presentes (15 pts)
+    test_files = list(mod_dir.glob("test_*.py")) + list((mod_dir / "tests").glob("test_*.py"))
+    test_score = 15 if test_files else 0
+    categories["tests"] = {
+        "score": test_score,
+        "max": 15,
+        "notes": [f"{len(test_files)} archivo(s) de test detectado(s)."]
+        if test_files
+        else ["Faltan archivos test_*.py con host_simulator.py."],
+    }
+
+    # 6. Documentación, ícono y peso liviano (10 pts)
+    doc_pts = 0
+    doc_notes: list[str] = []
+    mod_meta = (manifest or {}).get("module") or {}
+    if isinstance(mod_meta, dict) and str(mod_meta.get("summary", "")).strip():
+        doc_pts += 4
+    else:
+        doc_notes.append("Falta summary descriptivo en module.toml.")
+    icon_rel = mod_meta.get("icon") if isinstance(mod_meta, dict) else None
+    if icon_rel and (mod_dir / str(icon_rel)).is_file():
+        doc_pts += 3
+    else:
+        doc_notes.append("Sin ícono PNG configurado.")
+    total_bytes = sum(
+        f.stat().st_size
+        for f in mod_dir.rglob("*")
+        if f.is_file() and not any(p in IGNORED_DIR_NAMES for p in f.parts)
+    )
+    if total_bytes <= 2 * 1024 * 1024:
+        doc_pts += 3
+    else:
+        doc_notes.append(f"Peso elevado ({total_bytes / (1024*1024):.1f} MB).")
+    if not doc_notes:
+        doc_notes.append(f"Metadatos completos, ícono presente y peso liviano ({total_bytes} bytes).")
+    categories["documentacion_y_peso"] = {
+        "score": doc_pts,
+        "max": 10,
+        "notes": doc_notes,
+    }
+
+    total_score = sum(int(c["score"]) for c in categories.values())
+    grade = "A" if total_score >= 90 else ("B" if total_score >= 75 else ("C" if total_score >= 60 else "D"))
+    return {
+        "module_dir": str(mod_dir),
+        "module_id": mod_meta.get("id") if isinstance(mod_meta, dict) else None,
+        "total_score": total_score,
+        "max_score": 100,
+        "grade": grade,
+        "categories": categories,
+    }
+
+
+def cmd_audit_module(args: argparse.Namespace) -> int:
+    """Fase 10 #500: Tablero de cumplimiento del contrato de una Paltapp."""
+    mod_dir = Path(args.dir).resolve()
+    report = audit_module_contract(mod_dir)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0 if int(report["total_score"]) >= 60 else 1
+    print(f"Auditoría de contrato paltaforma · {report.get('module_id') or mod_dir.name}")
+    print(f"Puntaje total: {report['total_score']}/100 (Calificación: {report['grade']})")
+    print("-" * 64)
+    for cname, cdata in report["categories"].items():  # type: ignore[union-attr]
+        print(f"  {cname:22s} {cdata['score']:2d}/{cdata['max']:2d}  — {cdata['notes'][0]}")
+    return 0 if int(report["total_score"]) >= 60 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="paltaforma-cli", description="Herramientas CLI para módulos de paltaforma.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2219,6 +2485,11 @@ def main(argv: list[str] | None = None) -> int:
         "--multi-file",
         action="store_true",
         help="Crear estructura multi-archivo con carpeta src/*.py.",
+    )
+    p_new.add_argument(
+        "--vscode",
+        action="store_true",
+        help="Generar .vscode/tasks.json y .vscode/settings.json listos para VS Code.",
     )
     p_new.set_defaults(func=cmd_new)
 
@@ -2321,6 +2592,24 @@ def main(argv: list[str] | None = None) -> int:
     p_ex = sub.add_parser("example-manifest", help="Exportar un module.toml de referencia comentado.")
     p_ex.add_argument("--out", help="Ruta del archivo de salida (si se omite imprime por stdout).")
     p_ex.set_defaults(func=cmd_example_manifest)
+
+    p_sign = sub.add_parser("sign", help="Firmar un paquete .palta con minisign (Fase 10 #497).")
+    p_sign.add_argument("file", help="Ruta del archivo .palta a firmar.")
+    p_sign.add_argument("--key", help="Ruta a la clave secreta minisign (opcional).")
+    p_sign.add_argument("--comment", help="Comentario confiable incluido en la firma.")
+    p_sign.add_argument("--dry-run", action="store_true", help="Mostrar comando y SHA-256 sin ejecutar minisign.")
+    p_sign.set_defaults(func=cmd_sign)
+
+    p_bo = sub.add_parser("bundle-offline", help="Armar un kit instalable sin internet (Fase 10 #499).")
+    p_bo.add_argument("--out", required=True, help="Carpeta destino del kit offline.")
+    p_bo.add_argument("--host-bin", help="Ruta opcional al ejecutable del host paltaforma.")
+    p_bo.add_argument("packages", nargs="*", help="Paquetes .palta a incluir en el kit.")
+    p_bo.set_defaults(func=cmd_bundle_offline)
+
+    p_aud = sub.add_parser("audit-module", help="Tablero de cumplimiento de contrato (0–100) (Fase 10 #500).")
+    p_aud.add_argument("dir", help="Carpeta del módulo a auditar.")
+    p_aud.add_argument("--json", action="store_true", help="Emitir reporte estructurado en JSON.")
+    p_aud.set_defaults(func=cmd_audit_module)
 
     args = parser.parse_args(argv)
     return int(args.func(args))
