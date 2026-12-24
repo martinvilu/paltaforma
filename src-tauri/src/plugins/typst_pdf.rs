@@ -332,6 +332,7 @@ pub fn get_builtin_template_source(template_id: &str) -> HostResult<String> {
         "@platform/labels:1.0" => TEMPLATE_LABELS_1_0,
         "@platform/certificate:1.0" => TEMPLATE_CERTIFICATE_1_0,
         "@platform/calendar:1.0" => TEMPLATE_CALENDAR_1_0,
+        "@platform/catalog:1.0" => TEMPLATE_CATALOG_1_0,
         _ => {
             return Err(HostError::not_found(format!(
                 "Plantilla integrada desconocida: '{template_id}'."
@@ -685,7 +686,14 @@ pub fn import_typst_package_from_zip(
 const PAGE_PREAMBLE: &str = r##"
 #let data = json("/_ctx/data.json")
 #let meta = json("/_ctx/meta.json")
-#set document(title: meta.title, date: datetime.today())
+#let doc_author = meta.at("author", default: "")
+#let doc_keywords = meta.at("keywords", default: ())
+#set document(
+  title: meta.title,
+  author: if doc_author != "" { doc_author } else { () },
+  keywords: doc_keywords,
+  date: datetime.today(),
+)
 #let branding = meta.at("branding", default: (:))
 #let show_brand = branding.at("include_branding", default: false)
 #let brand_org = branding.at("organization", default: "")
@@ -694,13 +702,86 @@ const PAGE_PREAMBLE: &str = r##"
 #let brand_logo = branding.at("logo_file", default: none)
 #let brand_signature = branding.at("signature_file", default: none)
 #let brand_font_key = branding.at("font_family", default: "sans")
+#let brand_font_size = float(branding.at("font_size_pt", default: 10.0)) * 1pt
+#let brand_line_spacing = float(branding.at("line_spacing", default: 0.65)) * 1em
+#let brand_heading_scale = float(branding.at("heading_scale", default: 1.2))
 #let brand_accent_hex = branding.at("accent_color", default: "#2d6a4f")
 #let brand_accent = rgb(brand_accent_hex)
+#let header_left = branding.at("header_left", default: "")
+#let header_center = branding.at("header_center", default: "")
+#let header_right = branding.at("header_right", default: "")
+#let footer_left = branding.at("footer_left", default: "")
+#let footer_center = branding.at("footer_center", default: "")
+#let footer_right = branding.at("footer_right", default: "")
+#let header_divider = branding.at("header_divider", default: true)
+#let footer_divider = branding.at("footer_divider", default: true)
+#let has_custom_header = header_left != "" or header_center != "" or header_right != ""
+#let has_custom_footer = footer_left != "" or footer_center != "" or footer_right != ""
 #let wm_text = meta.at("watermark", default: none)
 #let wm_opacity = meta.at("watermark_opacity", default: 0.15)
 #let show_page_numbers = meta.at("show_page_numbers", default: true)
 #let qr_rows = meta.at("qr_rows", default: none)
 #let qr_caption = meta.at("qr_caption", default: none)
+
+#let render_hf_cell(raw_tpl) = context {
+  let today_str = datetime.today().display("[day]/[month]/[year]")
+  let cur_pg = str(counter(page).get().first())
+  let tot_pg = str(counter(page).final().first())
+  let s = raw_tpl
+    .replace("{org}", brand_org)
+    .replace("{title}", meta.title)
+    .replace("{date}", today_str)
+    .replace("{profile}", meta.at("profile", default: "default"))
+    .replace("{page}", cur_pg)
+    .replace("{pages}", tot_pg)
+  [#s]
+}
+
+#let render_page_header() = {
+  if has_custom_header {
+    context [
+      #set text(size: calc.max(7.5pt, brand_font_size * 0.8), fill: luma(90))
+      #grid(
+        columns: (1fr, 1fr, 1fr),
+        align: (left, center, right),
+        render_hf_cell(header_left),
+        render_hf_cell(header_center),
+        render_hf_cell(header_right),
+      )
+      #if header_divider [
+        #v(1.5mm)
+        #line(length: 100%, stroke: 0.45pt + luma(195))
+      ]
+    ]
+  } else {
+    none
+  }
+}
+
+#let render_page_footer() = {
+  if has_custom_footer {
+    context [
+      #set text(size: calc.max(7.5pt, brand_font_size * 0.8), fill: luma(100))
+      #if footer_divider [
+        #line(length: 100%, stroke: 0.45pt + luma(195))
+        #v(1.5mm)
+      ]
+      #grid(
+        columns: (1fr, 1fr, 1fr),
+        align: (left, center, right),
+        render_hf_cell(footer_left),
+        render_hf_cell(footer_center),
+        render_hf_cell(footer_right),
+      )
+    ]
+  } else {
+    context [
+      #set text(size: calc.max(7.5pt, brand_font_size * 0.8), fill: luma(110))
+      #if show_brand and brand_footer != "" [#brand_footer] else [#meta.title]
+      #if show_page_numbers [#h(1fr) Página #counter(page).display("1 de 1", both: true)]
+    ]
+  }
+}
 
 #let render_signature_block() = {
   if show_brand and brand_signature != none {
@@ -722,8 +803,11 @@ const PAGE_PREAMBLE: &str = r##"
 #set text(
   font: if brand_font_key == "serif" { ("Linux Libertine", "New Computer Modern", "DejaVu Serif") }
         else if brand_font_key == "mono" { ("DejaVu Sans Mono", "Liberation Mono") }
-        else { ("New Computer Modern Sans", "DejaVu Sans", "Linux Libertine") }
+        else { ("New Computer Modern Sans", "DejaVu Sans", "Linux Libertine") },
+  size: brand_font_size,
 )
+#set par(leading: brand_line_spacing)
+#show heading: set text(size: brand_font_size * brand_heading_scale, weight: "bold")
 
 #let render_qr_block() = {
   if qr_rows != none and qr_rows.len() > 0 {
@@ -762,6 +846,8 @@ const PAGE_PREAMBLE: &str = r##"
 #let base_paper = if paper_cfg == "a4-landscape" { "a4" } else if paper_cfg == "us-letter-landscape" { "us-letter" } else if paper_cfg == "legal" { "us-legal" } else { paper_cfg }
 
 #set page(
+  header: render_page_header(),
+  footer: render_page_footer(),
   background: if wm_text != none and wm_text != "" {
     let wm_gray = calc.clamp(int(255 - wm_opacity * 190), 80, 245)
     place(center + horizon, rotate(-35deg, text(size: 52pt, weight: "bold", fill: luma(wm_gray))[#wm_text]))
@@ -782,13 +868,9 @@ const TEMPLATE_TABLE_1_0: &str = r#"
   height: if is_ticket_80 or is_ticket_58 { auto } else { auto },
   flipped: is_landscape,
   margin: if is_ticket_80 { (x: 4mm, y: 6mm) } else if is_ticket_58 { (x: 3mm, y: 5mm) } else { (x: margin_x, y: margin_y) },
-  footer: context [
-    #set text(size: 8pt, fill: luma(110))
-    #if show_brand and brand_footer != "" [#brand_footer] else [#meta.title]
-    #if show_page_numbers [#h(1fr) Página #counter(page).display("1 de 1", both: true)]
-  ],
+  header: render_page_header(),
+  footer: render_page_footer(),
 )
-#set text(size: 9.5pt)
 
 #if show_brand and (brand_org != "" or brand_logo != none) [
   #grid(
@@ -840,13 +922,9 @@ const TEMPLATE_REPORT_1_0: &str = r#"
   paper: if is_ticket_80 or is_ticket_58 { "a4" } else { base_paper },
   flipped: is_landscape,
   margin: (x: margin_x, y: margin_y),
-  footer: context [
-    #set text(size: 8pt, fill: luma(110))
-    #if show_brand and brand_footer != "" [#brand_footer] else [#meta.title]
-    #if show_page_numbers [#h(1fr) Página #counter(page).display("1 de 1", both: true)]
-  ],
+  header: render_page_header(),
+  footer: render_page_footer(),
 )
-#set text(size: 10pt)
 
 #if show_brand and (brand_org != "" or brand_logo != none) [
   #grid(
@@ -992,14 +1070,10 @@ const TEMPLATE_LETTER_1_0: &str = r#"
   paper: if is_ticket_80 or is_ticket_58 { "a4" } else { base_paper },
   flipped: is_landscape,
   margin: (x: 24mm, y: 24mm),
-  footer: context [
-    #set text(size: 8pt, fill: luma(110))
-    #if show_brand and brand_footer != "" [#brand_footer] else [#meta.title]
-    #if show_page_numbers [#h(1fr) Página #counter(page).display("1 de 1", both: true)]
-  ],
+  header: render_page_header(),
+  footer: render_page_footer(),
 )
-#set text(size: 10.5pt)
-#set par(leading: 0.7em, justify: true)
+#set par(justify: true)
 
 #if show_brand and (brand_org != "" or brand_logo != none) [
   #grid(
@@ -1288,6 +1362,55 @@ const TEMPLATE_CALENDAR_1_0: &str = r#"
 ]
 "#;
 
+/// Fase 7 #329: Built-in visual product/price catalog grid grouped by category
+const TEMPLATE_CATALOG_1_0: &str = r#"
+#set page(
+  paper: if is_ticket_80 or is_ticket_58 { "a4" } else { base_paper },
+  flipped: is_landscape,
+  margin: (x: margin_x, y: margin_y),
+  header: render_page_header(),
+  footer: render_page_footer(),
+)
+
+#let title_str = data.at("title", default: meta.title)
+#text(size: brand_font_size * brand_heading_scale * 1.25, weight: "bold", fill: brand_accent)[#title_str]
+#if data.at("subtitle", default: none) != none [
+  \ #text(size: brand_font_size * 0.95, fill: luma(95))[#fmt_cell(data.subtitle)]
+]
+#v(4mm)
+
+#let cols = calc.max(1, calc.min(4, int(data.at("columns", default: 3))))
+#let items = data.at("items", default: ())
+#if items.len() > 0 {
+  grid(
+    columns: range(cols).map(_ => 1fr),
+    gutter: 4mm,
+    ..items.map(it => rect(
+      width: 100%,
+      inset: 8pt,
+      radius: 4pt,
+      stroke: 0.6pt + luma(200),
+      [
+        #if it.at("category", default: none) != none [
+          #text(size: 7.5pt, weight: "bold", fill: brand_accent)[#fmt_cell(it.category)] \
+        ]
+        #text(weight: "bold")[#fmt_cell(it.at("name", default: it.at("title", default: "Producto")))]
+        #if it.at("sku", default: none) != none [\ #text(size: 7.5pt, fill: luma(110))[Código: #fmt_cell(it.sku)]]
+        #if it.at("description", default: none) != none [\ #text(size: 8.5pt, fill: luma(80))[#fmt_cell(it.description)]]
+        #v(2mm)
+        #align(right)[
+          #text(size: brand_font_size * 1.15, weight: "bold", fill: brand_accent)[#fmt_cell(it.at("price", default: "-"))]
+        ]
+      ]
+    ))
+  )
+} else {
+  [Sin artículos en el catálogo.]
+}
+#render_signature_block()
+#render_qr_block()
+"#;
+
 struct EmbeddedFonts {
     book: LazyHash<FontBook>,
     fonts: Vec<Font>,
@@ -1537,6 +1660,38 @@ pub struct ExportPdfOptions {
     pub margins: String,
     #[serde(default)]
     pub page_selection: Option<String>,
+    // Direct typography & simplified header/footer overrides (no Typst edits needed, overridable in .typ)
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
+    pub font_size_pt: Option<f32>,
+    #[serde(default)]
+    pub line_spacing: Option<f32>,
+    #[serde(default)]
+    pub heading_scale: Option<f32>,
+    #[serde(default)]
+    pub header_left: Option<String>,
+    #[serde(default)]
+    pub header_center: Option<String>,
+    #[serde(default)]
+    pub header_right: Option<String>,
+    #[serde(default)]
+    pub footer_left: Option<String>,
+    #[serde(default)]
+    pub footer_center: Option<String>,
+    #[serde(default)]
+    pub footer_right: Option<String>,
+    #[serde(default)]
+    pub header_divider: Option<bool>,
+    #[serde(default)]
+    pub footer_divider: Option<bool>,
+    // Fase 7 #328: Full PDF/A-2b document metadata
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
 }
 
 fn default_margins() -> String {
@@ -1574,6 +1729,21 @@ impl Default for ExportPdfOptions {
             show_page_numbers: None,
             margins: default_margins(),
             page_selection: None,
+            font_family: None,
+            font_size_pt: None,
+            line_spacing: None,
+            heading_scale: None,
+            header_left: None,
+            header_center: None,
+            header_right: None,
+            footer_left: None,
+            footer_center: None,
+            footer_right: None,
+            header_divider: None,
+            footer_divider: None,
+            author: None,
+            subject: None,
+            keywords: Vec::new(),
         }
     }
 }
@@ -1672,6 +1842,7 @@ fn compile_document(
         "@platform/labels:1.0" => (TEMPLATE_LABELS_1_0.to_string(), true),
         "@platform/certificate:1.0" => (TEMPLATE_CERTIFICATE_1_0.to_string(), true),
         "@platform/calendar:1.0" => (TEMPLATE_CALENDAR_1_0.to_string(), true),
+        "@platform/catalog:1.0" => (TEMPLATE_CATALOG_1_0.to_string(), true),
         other
             if allow_custom_templates
                 && other.starts_with("templates/")
@@ -1686,7 +1857,10 @@ fn compile_document(
             let src = fs::read_to_string(&path).map_err(|_| {
                 HostError::not_found(format!("La plantilla personalizada '{other}' no existe."))
             })?;
-            (src, false)
+            // Inject PAGE_PREAMBLE before custom templates that don't already re-declare `#let data = json(`,
+            // so custom templates inherit typography & header/footer AND can freely override them via `#set text` / `#set page`.
+            let self_contained = src.contains("#let data = json(");
+            (src, !self_contained)
         }
         _ => {
             return Err(HostError::permission_denied(format!(
@@ -1749,10 +1923,53 @@ fn compile_document(
         "narrow" | "wide" => options.margins.as_str(),
         _ => "normal",
     };
-    let font_family = match pp.font_family.as_str() {
-        "serif" | "mono" => pp.font_family.as_str(),
+    let font_family_raw = options
+        .font_family
+        .as_deref()
+        .unwrap_or(pp.font_family.as_str());
+    let font_family = match font_family_raw {
+        "serif" | "mono" => font_family_raw,
         _ => "sans",
     };
+    let font_size_pt = options
+        .font_size_pt
+        .unwrap_or(pp.font_size_pt)
+        .clamp(7.5, 16.0);
+    let line_spacing = options
+        .line_spacing
+        .unwrap_or(pp.line_spacing)
+        .clamp(0.45, 1.5);
+    let heading_scale = options
+        .heading_scale
+        .unwrap_or(pp.heading_scale)
+        .clamp(1.0, 1.8);
+    let header_left = options
+        .header_left
+        .clone()
+        .unwrap_or_else(|| pp.header_left.clone());
+    let header_center = options
+        .header_center
+        .clone()
+        .unwrap_or_else(|| pp.header_center.clone());
+    let header_right = options
+        .header_right
+        .clone()
+        .unwrap_or_else(|| pp.header_right.clone());
+    let footer_left = options
+        .footer_left
+        .clone()
+        .unwrap_or_else(|| pp.footer_left.clone());
+    let footer_center = options
+        .footer_center
+        .clone()
+        .unwrap_or_else(|| pp.footer_center.clone());
+    let footer_right = options
+        .footer_right
+        .clone()
+        .unwrap_or_else(|| pp.footer_right.clone());
+    let header_divider = options.header_divider.unwrap_or(pp.header_divider);
+    let footer_divider = options.footer_divider.unwrap_or(pp.footer_divider);
+
     let accent_color = pp
         .accent_color
         .as_deref()
@@ -1772,8 +1989,37 @@ fn compile_document(
         .filter(|s| !s.is_empty())
         .or(qr_text);
 
+    let doc_author = options
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let o = pp.organization.trim();
+            (!o.is_empty()).then_some(o)
+        })
+        .unwrap_or("");
+    let mut doc_keywords: Vec<String> = options
+        .keywords
+        .iter()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if let Some(subj) = options
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !doc_keywords.iter().any(|k| k == subj) {
+            doc_keywords.push(subj.to_string());
+        }
+    }
+
     let meta_bytes = serde_json::to_vec(&json!({
         "title": options.title,
+        "author": doc_author,
+        "keywords": doc_keywords,
         "paper": options.paper,
         "margins": margins,
         "locale": options.locale,
@@ -1791,7 +2037,18 @@ fn compile_document(
             "logo_file": logo_file,
             "signature_file": signature_file,
             "font_family": font_family,
+            "font_size_pt": font_size_pt,
+            "line_spacing": line_spacing,
+            "heading_scale": heading_scale,
             "accent_color": accent_color,
+            "header_left": header_left,
+            "header_center": header_center,
+            "header_right": header_right,
+            "footer_left": footer_left,
+            "footer_center": footer_center,
+            "footer_right": footer_right,
+            "header_divider": header_divider,
+            "footer_divider": footer_divider,
         }
     }))
     .map_err(|_| HostError::backend("No se pudo serializar meta JSON."))?;
@@ -2222,6 +2479,11 @@ fn render_svg_preview_pages(
         Err(_) => (None, false),
     };
 
+    // Fase 7 #327: Expose page dimensions in mm for thermal ticket 58mm/80mm roll-length ruler
+    let first_frame = document.pages.first().map(|p| p.frame.size());
+    let page_width_mm = first_frame.map(|sz| (sz.x.to_mm() * 10.0).round() / 10.0);
+    let page_height_mm = first_frame.map(|sz| (sz.y.to_mm() * 10.0).round() / 10.0);
+
     Ok(json!({
         "page_count": total,
         "rendered_range": [start_1, end_1],
@@ -2229,6 +2491,81 @@ fn render_svg_preview_pages(
         "estimated_pdf_bytes": estimated_pdf_bytes,
         "pdf_standard": std_str,
         "standard_compliant": standard_compliant,
+        "page_width_mm": page_width_mm,
+        "page_height_mm": page_height_mm,
+    }))
+}
+
+/// Fase 7 #326: Imports a SHA-256 verified community templates pack `.zip` (containing `manifest.json` + `.typ` files).
+pub fn import_community_templates_pack(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    zip_path: &Path,
+) -> HostResult<Value> {
+    let raw = fs::read(zip_path)
+        .map_err(|_| HostError::not_found("No se encontró el paquete de plantillas .zip."))?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(raw))
+        .map_err(|_| HostError::invalid_params("El archivo no es un ZIP válido."))?;
+
+    let mut manifest_raw = String::new();
+    {
+        let mut mf = archive.by_name("manifest.json").map_err(|_| {
+            HostError::invalid_params(
+                "El paquete comunitario debe incluir manifest.json con hashes SHA-256.",
+            )
+        })?;
+        std::io::Read::read_to_string(&mut mf, &mut manifest_raw)
+            .map_err(|_| HostError::invalid_params("manifest.json ilegible."))?;
+    }
+    let manifest_val: Value = serde_json::from_str(&manifest_raw)
+        .map_err(|_| HostError::invalid_params("manifest.json inválido."))?;
+    let entries = manifest_val
+        .get("templates")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| HostError::invalid_params("manifest.json sin lista 'templates'."))?;
+
+    let mut installed = Vec::new();
+    for entry in entries {
+        let id = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| HostError::invalid_params("Entrada de plantilla sin 'id'."))?;
+        let file_name = entry
+            .get("file")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| HostError::invalid_params("Entrada de plantilla sin 'file'."))?;
+        let expected_sha = entry
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| HostError::invalid_params("Entrada de plantilla sin 'sha256'."))?;
+        if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+            return Err(HostError::permission_denied(
+                "Nombre de archivo inválido en paquete.",
+            ));
+        }
+        let mut f = archive.by_name(file_name).map_err(|_| {
+            HostError::not_found(format!("Falta '{file_name}' dentro del paquete .zip."))
+        })?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut bytes)
+            .map_err(|_| HostError::backend("Error descomprimiendo plantilla."))?;
+        let actual_sha = hex::encode(Sha256::digest(&bytes));
+        if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
+            return Err(HostError::permission_denied(format!(
+                "SHA-256 inválido para la plantilla '{file_name}' (paquete alterado)."
+            )));
+        }
+        let src = String::from_utf8(bytes)
+            .map_err(|_| HostError::invalid_params("La plantilla .typ no es UTF-8 válido."))?;
+        let info = save_profile_template(paths, module_id, profile_id, id, &src)?;
+        installed.push(info.id);
+    }
+
+    Ok(json!({
+        "imported": true,
+        "count": installed.len(),
+        "templates": installed,
     }))
 }
 
@@ -2266,6 +2603,7 @@ pub fn compile_batch_document(
         "@platform/labels:1.0" => TEMPLATE_LABELS_1_0.to_string(),
         "@platform/certificate:1.0" => TEMPLATE_CERTIFICATE_1_0.to_string(),
         "@platform/calendar:1.0" => TEMPLATE_CALENDAR_1_0.to_string(),
+        "@platform/catalog:1.0" => TEMPLATE_CATALOG_1_0.to_string(),
         other
             if allow_custom_templates
                 && other.starts_with("templates/")
@@ -3272,5 +3610,98 @@ mod tests {
         )
         .unwrap();
         assert!(batch_doc.pages.len() >= 2);
+
+        // User request + Fase 7 #328/#329:
+        // 1) Direct typography & simplified header/footer without editing Typst template
+        let custom_style_opts = ExportPdfOptions {
+            title: "Balance Trimestral".into(),
+            font_family: Some("serif".into()),
+            font_size_pt: Some(11.5),
+            line_spacing: Some(0.85),
+            heading_scale: Some(1.35),
+            header_left: Some("{org}".into()),
+            header_center: Some("{title}".into()),
+            header_right: Some("Fecha: {date}".into()),
+            footer_left: Some("Perfil {profile}".into()),
+            footer_center: Some("Confidencial".into()),
+            footer_right: Some("Pág. {page} de {pages}".into()),
+            header_divider: Some(true),
+            footer_divider: Some(true),
+            author: Some("Estudio Pérez".into()),
+            subject: Some("Contabilidad".into()),
+            keywords: vec!["balance".into(), "pdfa".into()],
+            ..Default::default()
+        };
+        let styled_doc = compile_document(
+            "@platform/report:1.0",
+            &json!({"title": "Balance Trimestral", "sections": [{"heading": "Resumen", "body": "Cuerpo con tipografía serif 11.5pt y encabezado/pie en 3 columnas."}]}),
+            &custom_style_opts,
+            "estudio",
+            Some(&branding),
+            None,
+            None,
+            None,
+            vec![],
+            true,
+            MAX_TYPST_JSON_BYTES,
+        )
+        .unwrap();
+        assert_eq!(styled_doc.pages.len(), 1);
+        let pdfa_bytes = export_pdf_bytes(&styled_doc, "a-2b").unwrap();
+        assert!(pdfa_bytes.starts_with(b"%PDF-"));
+
+        // 2) Same typography & header/footer can be overridden directly inside a custom `.typ` template
+        save_profile_template(
+            &paths,
+            "org.test.app",
+            "default",
+            "override_test",
+            r#"
+#set text(font: "DejaVu Sans Mono", size: 9pt)
+#set page(header: align(center)[Encabezado propio del .typ], footer: align(right)[Pie propio])
+= #data.at("title", default: "Override")
+Texto con tipografía y encabezado sobrescritos por la plantilla Typst.
+"#,
+        )
+        .unwrap();
+        let override_doc = compile_document(
+            "templates/override_test.typ",
+            &json!({"title": "Sobrescrito"}),
+            &custom_style_opts,
+            "default",
+            Some(&branding),
+            None,
+            Some(paths.profile_templates_dir("org.test.app", "default")),
+            None,
+            vec![],
+            true,
+            MAX_TYPST_JSON_BYTES,
+        )
+        .unwrap();
+        assert_eq!(override_doc.pages.len(), 1);
+
+        // Fase 7 #329: Built-in `@platform/catalog:1.0` product grid template
+        let cat_doc = compile_document(
+            "@platform/catalog:1.0",
+            &json!({
+                "title": "Lista de Precios",
+                "columns": 2,
+                "items": [
+                    {"category": "Librería", "name": "Cuaderno A4", "sku": "CUA-01", "price": "$ 4.500"},
+                    {"category": "Librería", "name": "Resma 500h", "sku": "RES-500", "price": "$ 9.200"}
+                ]
+            }),
+            &ExportPdfOptions::default(),
+            "default",
+            Some(&branding),
+            None,
+            None,
+            None,
+            vec![],
+            true,
+            MAX_TYPST_JSON_BYTES,
+        )
+        .unwrap();
+        assert_eq!(cat_doc.pages.len(), 1);
     }
 }

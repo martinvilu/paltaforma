@@ -274,6 +274,17 @@ pub struct GlobalSettings {
     pub line_height_scale: String,
     #[serde(default = "default_font_family")]
     pub font_family: String,
+    // Fase 7 QoL (#304, #336, #340)
+    #[serde(default = "default_accent_theme")]
+    pub accent_theme: String,
+    #[serde(default)]
+    pub trusted_mirrors: Vec<String>,
+    #[serde(default)]
+    pub airgapped_registry_readonly: bool,
+}
+
+fn default_accent_theme() -> String {
+    "palta".to_string()
 }
 
 fn default_launcher_sort() -> String {
@@ -369,6 +380,9 @@ impl Default for GlobalSettings {
             app_net_timeout_secs: BTreeMap::new(),
             line_height_scale: default_line_height_scale(),
             font_family: default_font_family(),
+            accent_theme: default_accent_theme(),
+            trusted_mirrors: Vec::new(),
+            airgapped_registry_readonly: false,
         }
     }
 }
@@ -404,6 +418,12 @@ impl GlobalSettings {
         }
         if !matches!(self.font_family.as_str(), "sans" | "mono" | "readable") {
             self.font_family = "sans".to_string();
+        }
+        if !matches!(
+            self.accent_theme.as_str(),
+            "palta" | "azul" | "grafito" | "terracota"
+        ) {
+            self.accent_theme = "palta".to_string();
         }
         self.font_scale = self.font_scale.clamp(90, 125);
         self.recent_sessions.truncate(5);
@@ -535,6 +555,12 @@ pub struct PrintProfile {
     pub presets: Vec<PrintPreset>,
     #[serde(default = "default_font_family")]
     pub font_family: String,
+    #[serde(default = "default_print_font_size_pt")]
+    pub font_size_pt: f32,
+    #[serde(default = "default_print_line_spacing")]
+    pub line_spacing: f32,
+    #[serde(default = "default_print_heading_scale")]
+    pub heading_scale: f32,
     #[serde(default)]
     pub accent_color: Option<String>,
     #[serde(default = "default_watermark_opacity")]
@@ -543,6 +569,34 @@ pub struct PrintProfile {
     pub show_page_numbers: bool,
     #[serde(default)]
     pub signature_slot: Option<String>,
+    #[serde(default)]
+    pub header_left: String,
+    #[serde(default)]
+    pub header_center: String,
+    #[serde(default)]
+    pub header_right: String,
+    #[serde(default)]
+    pub footer_left: String,
+    #[serde(default)]
+    pub footer_center: String,
+    #[serde(default)]
+    pub footer_right: String,
+    #[serde(default = "default_true")]
+    pub header_divider: bool,
+    #[serde(default = "default_true")]
+    pub footer_divider: bool,
+}
+
+fn default_print_font_size_pt() -> f32 {
+    10.0
+}
+
+fn default_print_line_spacing() -> f32 {
+    0.65
+}
+
+fn default_print_heading_scale() -> f32 {
+    1.2
 }
 
 fn default_watermark_opacity() -> f32 {
@@ -575,10 +629,21 @@ impl Default for PrintProfile {
             last_preset: None,
             presets: Vec::new(),
             font_family: default_font_family(),
+            font_size_pt: default_print_font_size_pt(),
+            line_spacing: default_print_line_spacing(),
+            heading_scale: default_print_heading_scale(),
             accent_color: None,
             watermark_opacity: default_watermark_opacity(),
             show_page_numbers: true,
             signature_slot: None,
+            header_left: String::new(),
+            header_center: String::new(),
+            header_right: String::new(),
+            footer_left: String::new(),
+            footer_center: String::new(),
+            footer_right: String::new(),
+            header_divider: true,
+            footer_divider: true,
         }
     }
 }
