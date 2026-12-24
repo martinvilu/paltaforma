@@ -115,6 +115,61 @@ export function renderSafeMarkdown(doc: Document, source: string): DocumentFragm
         i += 1;
       }
       const codeText = codeLines.join("\n");
+      const langLow = lang.toLowerCase();
+
+      // Fase 8 #370: Render fenced ```csv blocks as formatted safe HTML tables inside Markdown
+      if (langLow === "csv" && codeLines.length >= 2) {
+        const sep = codeLines[0].includes("\t")
+          ? "\t"
+          : codeLines[0].includes(";")
+            ? ";"
+            : ",";
+        const splitCsv = (ln: string) => ln.split(sep).map((c) => c.trim());
+        const headers = splitCsv(codeLines[0]);
+        const bodyRows = codeLines.slice(1).filter((l) => l.trim().length > 0).map(splitCsv);
+        const wrap = doc.createElement("div");
+        wrap.className = "table-region md-csv-block";
+        const tbl = doc.createElement("table");
+        tbl.className = "data-table md-table";
+        const thead = doc.createElement("thead");
+        const htr = doc.createElement("tr");
+        for (const h of headers) {
+          const th = doc.createElement("th");
+          th.scope = "col";
+          th.textContent = h;
+          htr.appendChild(th);
+        }
+        thead.appendChild(htr);
+        const tbody = doc.createElement("tbody");
+        for (const row of bodyRows) {
+          const tr = doc.createElement("tr");
+          headers.forEach((_, idx) => {
+            const td = doc.createElement("td");
+            td.textContent = row[idx] ?? "";
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        }
+        tbl.append(thead, tbody);
+        wrap.appendChild(tbl);
+        frag.appendChild(wrap);
+        continue;
+      }
+
+      // Fase 8 #370: Dedicated safe rendering for simple math formulas and textual diagrams
+      if (langLow === "math" || langLow === "diagram") {
+        const fig = doc.createElement("figure");
+        fig.className = `md-rich-block md-rich-${langLow}`;
+        const cap = doc.createElement("figcaption");
+        cap.className = "muted";
+        cap.textContent = langLow === "math" ? "Fórmula matemática" : "Diagrama textual";
+        const pre = doc.createElement("pre");
+        pre.textContent = codeText;
+        fig.append(cap, pre);
+        frag.appendChild(fig);
+        continue;
+      }
+
       const box = doc.createElement("div");
       box.className = "md-code-block";
 
@@ -542,6 +597,64 @@ export function countWords(text: string): number {
   return trimmed.split(/\s+/).length;
 }
 
+export function countParagraphs(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\r?\n\s*\r?\n/).filter((p) => p.trim().length > 0).length;
+}
+
+/**
+ * Fase 8 #369: Safely converts pasted rich HTML into clean, safe Markdown using DOMParser
+ * (never injecting untrusted HTML into the live DOM).
+ */
+export function htmlToCleanMarkdown(rawHtml: string): string {
+  if (!rawHtml || !rawHtml.trim()) return "";
+  try {
+    const parser = new DOMParser();
+    const parsed = parser.parseFromString(rawHtml, "text/html");
+    const walk = (node: Node): string => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        return node.textContent ?? "";
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return "";
+      const el = node as HTMLElement;
+      const tag = el.tagName.toLowerCase();
+      if (tag === "script" || tag === "style" || tag === "noscript") return "";
+      const inner = Array.from(el.childNodes).map(walk).join("");
+      if (tag === "h1") return `\n# ${inner.trim()}\n\n`;
+      if (tag === "h2") return `\n## ${inner.trim()}\n\n`;
+      if (tag === "h3" || tag === "h4") return `\n### ${inner.trim()}\n\n`;
+      if (tag === "strong" || tag === "b") return inner.trim() ? `**${inner.trim()}**` : "";
+      if (tag === "em" || tag === "i") return inner.trim() ? `*${inner.trim()}*` : "";
+      if (tag === "code") return inner.trim() ? `\`${inner.trim()}\`` : "";
+      if (tag === "br") return "\n";
+      if (tag === "li") return `- ${inner.trim()}\n`;
+      if (tag === "blockquote") {
+        return `\n${inner
+          .trim()
+          .split("\n")
+          .map((l) => `> ${l}`)
+          .join("\n")}\n\n`;
+      }
+      if (tag === "a") {
+        const safeHref = sanitizeLinkHref(el.getAttribute("href") ?? "");
+        const txt = inner.trim() || safeHref || "";
+        return safeHref ? `[${txt}](${safeHref})` : txt;
+      }
+      if (tag === "p" || tag === "div" || tag === "ul" || tag === "ol") {
+        return `${inner.trim()}\n\n`;
+      }
+      return inner;
+    };
+    return walk(parsed.body)
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  } catch {
+    return rawHtml.replace(/<[^>]+>/g, "").trim();
+  }
+}
+
 export interface TextControlHandle {
   element: HTMLElement;
   getValue: () => string;
@@ -867,9 +980,23 @@ export function createMarkdownEditorControl(
   const updateStats = () => {
     const words = countWords(textarea.value);
     const chars = textarea.value.length;
+    const paras = countParagraphs(textarea.value);
     const mins = Math.max(1, Math.ceil(words / 200));
-    stats.textContent = `${words} palabra(s) · ${chars} caracteres · ~${mins} min de lectura`;
+    // Fase 8 #368: Include paragraph count + live selection word/char stats when text is selected
+    const selStart = textarea.selectionStart ?? 0;
+    const selEnd = textarea.selectionEnd ?? 0;
+    const selPart =
+      selEnd > selStart
+        ? (() => {
+            const frag = textarea.value.slice(selStart, selEnd);
+            return ` · Selección: ${countWords(frag)} pal., ${frag.length} car.`;
+          })()
+        : "";
+    stats.textContent = `${words} palabra(s) · ${chars} caracteres · ${paras} párrafo(s) · ~${mins} min de lectura${selPart}`;
   };
+  textarea.addEventListener("select", updateStats);
+  textarea.addEventListener("keyup", updateStats);
+  textarea.addEventListener("mouseup", updateStats);
 
   const onContentChanged = () => {
     updateStats();
@@ -1240,6 +1367,32 @@ export function createMarkdownEditorControl(
   btnMdFind.addEventListener("click", findReplace.toggle);
   toolbar.appendChild(btnMdFind);
 
+  // Fase 8 #369: "Limpiar formato" button converts residual HTML / rich formatting into clean Markdown
+  const btnCleanFormat = doc.createElement("button");
+  btnCleanFormat.type = "button";
+  btnCleanFormat.className = "btn btn-sm";
+  btnCleanFormat.textContent = "Limpiar formato";
+  btnCleanFormat.title = "Limpiar HTML o formato pegado y normalizar Markdown";
+  btnCleanFormat.addEventListener("click", () => {
+    const start = textarea.selectionStart ?? 0;
+    const end = textarea.selectionEnd ?? 0;
+    const targetText = end > start ? textarea.value.slice(start, end) : textarea.value;
+    const cleaned = /<[a-z][\s\S]*>/i.test(targetText)
+      ? htmlToCleanMarkdown(targetText)
+      : targetText
+          .replace(/\r\n/g, "\n")
+          .replace(/[ \t]+\n/g, "\n")
+          .replace(/\n{3,}/g, "\n\n")
+          .trim();
+    if (end > start) {
+      replaceRangeWithUndo(start, end, cleaned, start, start + cleaned.length);
+    } else {
+      replaceRangeWithUndo(0, textarea.value.length, cleaned, 0, cleaned.length);
+    }
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  toolbar.appendChild(btnCleanFormat);
+
   const spacer = doc.createElement("span");
   spacer.className = "toolbar-spacer";
   toolbar.appendChild(spacer);
@@ -1460,23 +1613,34 @@ export function createMarkdownEditorControl(
     }
   });
 
-  // Fase 1 #17: Pasting an HTTPS URL onto selected text turns it into [selection](url)
+  // Fase 1 #17 + Fase 8 #369: URL paste wrapping OR automatic rich HTML -> clean Markdown conversion
   textarea.addEventListener("paste", (e: ClipboardEvent) => {
     const start = textarea.selectionStart ?? 0;
     const end = textarea.selectionEnd ?? 0;
-    if (start >= end) return;
-    const pasted = e.clipboardData?.getData("text/plain")?.trim() ?? "";
-    if (!/^https?:\/\/\S+$/i.test(pasted)) return;
-    const safeUrl = sanitizeLinkHref(pasted);
-    if (!safeUrl) return;
-    e.preventDefault();
-    const selected = textarea.value.slice(start, end);
-    const before = textarea.value.slice(0, start);
-    const after = textarea.value.slice(end);
-    const replacement = `[${selected}](${safeUrl})`;
-    textarea.value = `${before}${replacement}${after}`;
-    textarea.setSelectionRange(start + replacement.length, start + replacement.length);
-    onContentChanged();
+    const pastedPlain = e.clipboardData?.getData("text/plain")?.trim() ?? "";
+    if (start < end && /^https?:\/\/\S+$/i.test(pastedPlain)) {
+      const safeUrl = sanitizeLinkHref(pastedPlain);
+      if (safeUrl) {
+        e.preventDefault();
+        const selected = textarea.value.slice(start, end);
+        const before = textarea.value.slice(0, start);
+        const after = textarea.value.slice(end);
+        const replacement = `[${selected}](${safeUrl})`;
+        textarea.value = `${before}${replacement}${after}`;
+        textarea.setSelectionRange(start + replacement.length, start + replacement.length);
+        onContentChanged();
+        return;
+      }
+    }
+    const pastedHtml = e.clipboardData?.getData("text/html") ?? "";
+    if (pastedHtml && /<(h[1-4]|strong|b|em|i|ul|ol|li|a|blockquote|code)\b/i.test(pastedHtml)) {
+      const cleaned = htmlToCleanMarkdown(pastedHtml);
+      if (cleaned) {
+        e.preventDefault();
+        replaceRangeWithUndo(start, end, cleaned, start + cleaned.length, start + cleaned.length);
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    }
   });
 
   // Fase 7 #305: Draggable split divider with persisted left/right proportion in localStorage

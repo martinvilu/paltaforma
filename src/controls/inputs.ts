@@ -13,6 +13,7 @@ import {
   createCodeEditorControl,
   createMarkdownEditorControl,
   createTextareaControl,
+  renderSafeMarkdown,
 } from "./text-editor";
 
 export interface PickedFilePayload {
@@ -386,8 +387,15 @@ export function renderDeclarativeForm(
   draftNotice.className = "draft-banner muted";
   draftNotice.textContent = "Borrador restaurado automáticamente de esta sesión.";
   draftNotice.hidden = !restoredDraft;
-  form.appendChild(draftNotice);
-  form.appendChild(fieldsRoot);
+
+  // Fase 8 #361: Clickable error summary at top of form when validation fails
+  const errorSummary = doc.createElement("div");
+  errorSummary.className = "form-error-summary";
+  errorSummary.setAttribute("role", "alert");
+  errorSummary.tabIndex = -1;
+  errorSummary.hidden = true;
+
+  form.append(errorSummary, draftNotice, fieldsRoot);
 
   const persistDraft = () => {
     if (!draftKey) return;
@@ -531,10 +539,47 @@ export function renderDeclarativeForm(
     const field = doc.createElement("div");
     field.className = prop["x-col-span"] === 2 ? "form-field span-2" : "form-field";
 
+    const labelRow = doc.createElement("div");
+    labelRow.className = "form-label-row";
     const label = doc.createElement("label");
     label.htmlFor = inputId;
     label.textContent = required.has(key) ? `${title} *` : title;
-    field.appendChild(label);
+    labelRow.appendChild(label);
+
+    // Fase 8 #362: Expandable contextual Markdown help popover (`x-help-markdown` / `x-help`)
+    const helpMd =
+      typeof prop["x-help-markdown"] === "string"
+        ? prop["x-help-markdown"]
+        : typeof prop["x-help"] === "string"
+          ? prop["x-help"]
+          : "";
+    let helpPanel: HTMLElement | null = null;
+    if (helpMd.trim()) {
+      const helpId = `${inputId}_help_md`;
+      const helpBtn = doc.createElement("button");
+      helpBtn.type = "button";
+      helpBtn.className = "field-help-btn";
+      helpBtn.textContent = "?";
+      helpBtn.title = `Ayuda sobre ${title}`;
+      helpBtn.setAttribute("aria-label", `Ayuda sobre ${title}`);
+      helpBtn.setAttribute("aria-expanded", "false");
+      helpBtn.setAttribute("aria-controls", helpId);
+
+      helpPanel = doc.createElement("div");
+      helpPanel.id = helpId;
+      helpPanel.className = "field-help-popover";
+      helpPanel.hidden = true;
+      helpPanel.appendChild(renderSafeMarkdown(doc, helpMd));
+
+      helpBtn.addEventListener("click", () => {
+        const nextOpen = helpPanel!.hidden;
+        helpPanel!.hidden = !nextOpen;
+        helpBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+      });
+      labelRow.appendChild(helpBtn);
+    }
+    field.appendChild(labelRow);
+    if (helpPanel) field.appendChild(helpPanel);
 
     if (prop.description) {
       const desc = doc.createElement("span");
@@ -565,6 +610,14 @@ export function renderDeclarativeForm(
       btnPick.id = inputId;
       btnPick.className = "btn";
       btnPick.textContent = isMultiple ? "Elegir archivos..." : "Elegir archivo...";
+      // Fase 8 #385: Explicit keyboard alternative label alongside drop zone (WCAG 2.2 2.5.7)
+      btnPick.setAttribute(
+        "aria-label",
+        isMultiple
+          ? `Elegir archivos desde teclado (${title})`
+          : `Elegir archivo desde teclado (${title})`
+      );
+      btnPick.title = "Elegir archivo desde teclado o arrastrar y soltar";
 
       const btnClear = doc.createElement("button");
       btnClear.type = "button";
@@ -1580,6 +1633,76 @@ export function renderDeclarativeForm(
       valueResetters.set(key, () => {
         input.value = schemaDefault;
       });
+    } else if (xui === "segmented" && Array.isArray(prop.enum) && prop.enum.length >= 2) {
+      // Fase 8 #365: Segmented mutually-exclusive button control for 2–4 short options
+      const choices: string[] = prop.enum.map(String);
+      const schemaDefault =
+        prop.default !== undefined && choices.includes(String(prop.default))
+          ? String(prop.default)
+          : choices[0];
+      let currentSeg =
+        initialOverride !== undefined && choices.includes(String(initialOverride))
+          ? String(initialOverride)
+          : schemaDefault;
+
+      const segWrap = doc.createElement("div");
+      segWrap.id = inputId;
+      segWrap.className = "segmented-control";
+      segWrap.setAttribute("role", "radiogroup");
+      segWrap.setAttribute("aria-label", title);
+      const segButtons: HTMLButtonElement[] = [];
+
+      const renderSeg = () => {
+        segButtons.forEach((b, idx) => {
+          const active = choices[idx] === currentSeg;
+          b.classList.toggle("is-active", active);
+          b.setAttribute("aria-checked", active ? "true" : "false");
+          b.tabIndex = active ? 0 : -1;
+        });
+      };
+
+      const selectSeg = (idx: number, focus = false) => {
+        currentSeg = choices[idx];
+        renderSeg();
+        if (focus) segButtons[idx]?.focus();
+        onFieldInteraction(key);
+      };
+
+      choices.forEach((choice, idx) => {
+        const b = doc.createElement("button");
+        b.type = "button";
+        b.className = "segmented-btn";
+        b.setAttribute("role", "radio");
+        b.textContent = choice;
+        b.addEventListener("click", () => selectSeg(idx));
+        b.addEventListener("keydown", (e: KeyboardEvent) => {
+          if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+            e.preventDefault();
+            selectSeg((idx + 1) % choices.length, true);
+          } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+            e.preventDefault();
+            selectSeg((idx - 1 + choices.length) % choices.length, true);
+          }
+        });
+        segButtons.push(b);
+        segWrap.appendChild(b);
+      });
+
+      renderSeg();
+      field.appendChild(segWrap);
+      fieldInputEls.set(key, segButtons[0] ?? segWrap);
+      valueReaders.set(key, () => currentSeg);
+      valueSetters.set(key, (v) => {
+        const s = String(v ?? "");
+        if (choices.includes(s)) {
+          currentSeg = s;
+          renderSeg();
+        }
+      });
+      valueResetters.set(key, () => {
+        currentSeg = schemaDefault;
+        renderSeg();
+      });
     } else if (xui === "rating") {
       // Fase 7 #312: Accessible keyboard-navigable 1-5 star rating control
       const maxStars = Math.max(
@@ -2086,6 +2209,8 @@ export function renderDeclarativeForm(
       resetFn();
       setFieldError(k, null);
     }
+    errorSummary.hidden = true;
+    errorSummary.replaceChildren();
     if (draftKey) clearFormDraft(draftKey);
     draftNotice.hidden = true;
     formOpts?.onDirtyChange?.(false);
@@ -2178,9 +2303,40 @@ export function renderDeclarativeForm(
     }
 
     if (firstInvalidKey) {
+      // Fase 8 #361: Populate clickable error summary at the top of the form
+      const invalidEntries: Array<{ key: string; label: string; msg: string }> = [];
+      for (const [k, prop] of Object.entries(properties)) {
+        const msg = fieldErrorEls.get(k)?.textContent?.trim();
+        if (msg) {
+          invalidEntries.push({ key: k, label: String(prop.title ?? k), msg });
+        }
+      }
+      errorSummary.replaceChildren();
+      if (invalidEntries.length > 0) {
+        const hdr = doc.createElement("strong");
+        hdr.textContent = `Revisá ${invalidEntries.length} campo(s) antes de enviar:`;
+        const ul = doc.createElement("ul");
+        ul.className = "form-error-summary-list";
+        for (const item of invalidEntries) {
+          const li = doc.createElement("li");
+          const linkBtn = doc.createElement("button");
+          linkBtn.type = "button";
+          linkBtn.className = "form-error-summary-link";
+          linkBtn.textContent = `${item.label}: ${item.msg}`;
+          linkBtn.addEventListener("click", () => {
+            fieldInputEls.get(item.key)?.focus();
+          });
+          li.appendChild(linkBtn);
+          ul.appendChild(li);
+        }
+        errorSummary.append(hdr, ul);
+        errorSummary.hidden = false;
+      }
       fieldInputEls.get(firstInvalidKey)?.focus();
       return;
     }
+    errorSummary.hidden = true;
+    errorSummary.replaceChildren();
 
     // Fase 2 #65: Save submitted record (excluding ephemeral file handles) for 1-click duplication
     const reusableSnap: Record<string, unknown> = {};

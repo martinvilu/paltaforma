@@ -20,6 +20,8 @@ export {
   renderSearchableMarkdown,
   sanitizeLinkHref,
   countWords,
+  countParagraphs,
+  htmlToCleanMarkdown,
   createTextareaControl,
   createMarkdownEditorControl,
   createCodeEditorControl,

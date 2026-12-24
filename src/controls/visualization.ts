@@ -202,6 +202,8 @@ export interface ChartSpec {
   current_label?: string;
   previous_label?: string;
   show_values?: boolean;
+  /** Fase 8 #366: Optional SVG hatch patterns for colorblind / grayscale differentiation */
+  hatch_patterns?: boolean;
   data?: ChartDatum[];
   labels?: string[];
   values?: number[];
@@ -282,7 +284,48 @@ export function renderChart(
     Array.isArray(spec.labels) &&
     spec.labels.length > 0;
 
-  // Fase 4 #194: Hidden accessible data table for screen readers alongside SVG charts
+  // Fase 8 #366: Hatch pattern defs helper for colorblind / B&W differentiation
+  const hatchPrefix = `hatch_${Math.random().toString(36).slice(2, 7)}`;
+  let hatchEnabled = Boolean(
+    spec.hatch_patterns || doc.documentElement?.getAttribute("data-contrast") === "high"
+  );
+  const attachHatchDefs = (svg: SVGSVGElement) => {
+    const defs = svgEl(doc, "defs");
+    const makePat = (suffix: string, bg: string, draw: (pat: SVGPatternElement) => void) => {
+      const p = svgEl(doc, "pattern", {
+        id: `${hatchPrefix}_${suffix}`,
+        width: 8,
+        height: 8,
+        patternUnits: "userSpaceOnUse",
+      });
+      p.appendChild(svgEl(doc, "rect", { width: 8, height: 8, fill: bg }));
+      draw(p);
+      defs.appendChild(p);
+    };
+    CHART_PALETTE.slice(0, 4).forEach((col, i) => {
+      makePat(String(i), col, (p) => {
+        if (i === 0) {
+          p.appendChild(svgEl(doc, "path", { d: "M0,8 L8,0", stroke: "#ffffff", "stroke-width": 1.6, opacity: "0.55" }));
+        } else if (i === 1) {
+          p.appendChild(svgEl(doc, "path", { d: "M0,0 L8,8 M0,8 L8,0", stroke: "#ffffff", "stroke-width": 1.2, opacity: "0.55" }));
+        } else if (i === 2) {
+          p.appendChild(svgEl(doc, "rect", { x: 2.5, y: 2.5, width: 3, height: 3, rx: 1.5, fill: "#ffffff", opacity: "0.65" }));
+        } else {
+          p.appendChild(svgEl(doc, "path", { d: "M0,4 L8,4", stroke: "#ffffff", "stroke-width": 1.6, opacity: "0.55" }));
+        }
+      });
+    });
+    svg.insertBefore(defs, svg.firstChild);
+  };
+  const seriesFill = (idx: number, customColor?: string): string => {
+    if (hatchEnabled && !customColor) {
+      return `url(#${hatchPrefix}_${idx % 4})`;
+    }
+    return customColor ?? CHART_PALETTE[idx % CHART_PALETTE.length];
+  };
+
+  // Fase 4 #194 & Fase 8 #367: Accessible data table alongside SVG charts + interactive "Ver como tabla" toggle
+  let chartTableToggleAdded = false;
   const appendSrChartTable = (headers: string[], tableRows: Array<Array<string | number>>) => {
     const srTbl = doc.createElement("table");
     srTbl.className = "sr-only chart-sr-table";
@@ -310,6 +353,29 @@ export function renderChart(
     }
     srTbl.append(thd, tbd);
     card.appendChild(srTbl);
+
+    if (!chartTableToggleAdded) {
+      chartTableToggleAdded = true;
+      let showingTable = false;
+      const btnToggleTbl = doc.createElement("button");
+      btnToggleTbl.type = "button";
+      btnToggleTbl.className = "btn btn-sm btn-ghost chart-view-table-btn";
+      btnToggleTbl.textContent = "Ver como tabla";
+      btnToggleTbl.setAttribute("aria-pressed", "false");
+      btnToggleTbl.addEventListener("click", () => {
+        showingTable = !showingTable;
+        btnToggleTbl.setAttribute("aria-pressed", showingTable ? "true" : "false");
+        btnToggleTbl.textContent = showingTable ? "Ver como gráfico" : "Ver como tabla";
+        srTbl.classList.toggle("sr-only", !showingTable);
+        srTbl.classList.toggle("data-table", showingTable);
+        srTbl.classList.toggle("chart-data-table", showingTable);
+        for (const child of Array.from(card.children) as HTMLElement[]) {
+          if (child === headBar || child === srTbl || child === tooltip) continue;
+          child.hidden = showingTable;
+        }
+      });
+      headBar.appendChild(btnToggleTbl);
+    }
   };
 
   // Fase 4 #169: Scatter chart (X vs Y correlation)
@@ -948,6 +1014,7 @@ export function renderChart(
 
   const drawCartesian = () => {
     svg.replaceChildren();
+    attachHatchDefs(svg);
     legendUl.replaceChildren();
 
     const slicedData =
@@ -1131,7 +1198,7 @@ export function renderChart(
           width: barW,
           height: Math.max(1, barH),
           rx: 3,
-          fill: d.color ?? CHART_PALETTE[idx % CHART_PALETTE.length],
+          fill: seriesFill(idx, d.color),
           class: "chart-bar",
         });
         rect.addEventListener("mouseenter", () => showTip(tipText));
@@ -1205,7 +1272,24 @@ export function renderChart(
         btn.addEventListener("click", () => {
           if (hiddenBars.has(idx)) hiddenBars.delete(idx);
           else hiddenBars.add(idx);
-          drawCartesian();
+          // Fase 8 #366: Optional hatch-pattern toggle button for colorblind / B&W printing clarity
+  if (spec.chart_type === "bar") {
+    const btnHatch = doc.createElement("button");
+    btnHatch.type = "button";
+    btnHatch.className = "btn btn-sm btn-ghost chart-hatch-btn";
+    btnHatch.textContent = hatchEnabled ? "Trama ✓" : "Trama";
+    btnHatch.title = "Activar patrones de trama en barras (accesibilidad daltonismo / B&N)";
+    btnHatch.setAttribute("aria-pressed", hatchEnabled ? "true" : "false");
+    btnHatch.addEventListener("click", () => {
+      hatchEnabled = !hatchEnabled;
+      btnHatch.setAttribute("aria-pressed", hatchEnabled ? "true" : "false");
+      btnHatch.textContent = hatchEnabled ? "Trama ✓" : "Trama";
+      drawCartesian();
+    });
+    headBar.appendChild(btnHatch);
+  }
+
+  drawCartesian();
         });
         li.appendChild(btn);
         legendUl.appendChild(li);
@@ -1231,11 +1315,45 @@ export function renderChart(
         for (const sib of Array.from(zoomBar.querySelectorAll("button"))) {
           sib.setAttribute("aria-pressed", sib === b ? "true" : "false");
         }
-        drawCartesian();
+        // Fase 8 #366: Optional hatch-pattern toggle button for colorblind / B&W printing clarity
+  if (spec.chart_type === "bar") {
+    const btnHatch = doc.createElement("button");
+    btnHatch.type = "button";
+    btnHatch.className = "btn btn-sm btn-ghost chart-hatch-btn";
+    btnHatch.textContent = hatchEnabled ? "Trama ✓" : "Trama";
+    btnHatch.title = "Activar patrones de trama en barras (accesibilidad daltonismo / B&N)";
+    btnHatch.setAttribute("aria-pressed", hatchEnabled ? "true" : "false");
+    btnHatch.addEventListener("click", () => {
+      hatchEnabled = !hatchEnabled;
+      btnHatch.setAttribute("aria-pressed", hatchEnabled ? "true" : "false");
+      btnHatch.textContent = hatchEnabled ? "Trama ✓" : "Trama";
+      drawCartesian();
+    });
+    headBar.appendChild(btnHatch);
+  }
+
+  drawCartesian();
       });
       zoomBar.appendChild(b);
     }
     headBar.appendChild(zoomBar);
+  }
+
+  // Fase 8 #366: Optional hatch-pattern toggle button for colorblind / B&W printing clarity
+  if (spec.chart_type === "bar") {
+    const btnHatch = doc.createElement("button");
+    btnHatch.type = "button";
+    btnHatch.className = "btn btn-sm btn-ghost chart-hatch-btn";
+    btnHatch.textContent = hatchEnabled ? "Trama ✓" : "Trama";
+    btnHatch.title = "Activar patrones de trama en barras (accesibilidad daltonismo / B&N)";
+    btnHatch.setAttribute("aria-pressed", hatchEnabled ? "true" : "false");
+    btnHatch.addEventListener("click", () => {
+      hatchEnabled = !hatchEnabled;
+      btnHatch.setAttribute("aria-pressed", hatchEnabled ? "true" : "false");
+      btnHatch.textContent = hatchEnabled ? "Trama ✓" : "Trama";
+      drawCartesian();
+    });
+    headBar.appendChild(btnHatch);
   }
 
   drawCartesian();
@@ -1805,6 +1923,44 @@ export function renderSortableTable(
     tbody.appendChild(frag);
   };
 
+  // Fase 8 #364: Safely highlight matching search substring inside table cells using `<mark>`
+  const applySearchHighlight = (tr: HTMLTableRowElement, row: unknown[]) => {
+    for (let i = 0; i < colDefs.length; i++) {
+      const col = colDefs[i];
+      if (col.masked || col.badge_map || opts?.badgeMap) continue;
+      const td = tr.cells[i + colOffset];
+      if (!td || td.querySelector("input.cell-inline-editor, button, .cell-badge")) continue;
+      const text = formatCellValue(row[i], col);
+      if (!globalSearchText) {
+        if (td.querySelector("mark.table-search-mark")) {
+          td.textContent = text;
+        }
+        continue;
+      }
+      const lower = text.toLowerCase();
+      const idx = lower.indexOf(globalSearchText);
+      if (idx === -1) {
+        if (td.querySelector("mark.table-search-mark")) {
+          td.textContent = text;
+        }
+        continue;
+      }
+      td.replaceChildren();
+      let cursor = 0;
+      let pos = idx;
+      while (pos !== -1) {
+        if (pos > cursor) td.appendChild(doc.createTextNode(text.slice(cursor, pos)));
+        const mark = doc.createElement("mark");
+        mark.className = "table-search-mark";
+        mark.textContent = text.slice(pos, pos + globalSearchText.length);
+        td.appendChild(mark);
+        cursor = pos + globalSearchText.length;
+        pos = lower.indexOf(globalSearchText, cursor);
+      }
+      if (cursor < text.length) td.appendChild(doc.createTextNode(text.slice(cursor)));
+    }
+  };
+
   const applyAllFilters = () => {
     const matchedIndices: number[] = [];
     for (const rec of rowRecords) {
@@ -1832,7 +1988,10 @@ export function renderSortableTable(
             ? pagedVisibleSet.has(rec.rowIdx)
             : !isVirtualized || renderedCount < virtualLimit;
         rec.tr.hidden = !withinWindow;
-        if (withinWindow) renderedCount += 1;
+        if (withinWindow) {
+          renderedCount += 1;
+          applySearchHighlight(rec.tr, rec.row);
+        }
       } else {
         rec.tr.hidden = true;
       }
@@ -2445,6 +2604,8 @@ export function renderSortableTable(
     for (let i = 0; i < colDefs.length; i++) {
       const col = colDefs[i];
       const td = doc.createElement("td");
+      // Fase 8 #363: Mobile / narrow-window (<640px) responsive card label
+      td.dataset.label = col.label;
       const raw = row[i];
       const formatted = formatCellValue(raw, col);
 
@@ -2657,10 +2818,11 @@ export function renderSortableTable(
       if (e.target !== tr) return;
       const visibleTrs = Array.from(tbody.rows).filter((r) => !r.hidden);
       const pos = visibleTrs.indexOf(tr);
-      if (e.key === "ArrowDown" && pos >= 0 && pos + 1 < visibleTrs.length) {
+      const vimOn = doc.documentElement?.dataset.vimNav === "true";
+      if ((e.key === "ArrowDown" || (vimOn && e.key === "j")) && pos >= 0 && pos + 1 < visibleTrs.length) {
         e.preventDefault();
         focusTableRow(visibleTrs[pos + 1]);
-      } else if (e.key === "ArrowUp" && pos > 0) {
+      } else if ((e.key === "ArrowUp" || (vimOn && e.key === "k")) && pos > 0) {
         e.preventDefault();
         focusTableRow(visibleTrs[pos - 1]);
       } else if (e.key === "Enter") {
