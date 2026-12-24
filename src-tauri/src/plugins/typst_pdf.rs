@@ -46,6 +46,12 @@ impl TypstPackagesLock {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
+
+    pub fn save(&self, packages_dir: &Path) -> HostResult<()> {
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|_| HostError::backend("No se pudo serializar packages-lock.json."))?;
+        write_file_atomic(&packages_dir.join("packages-lock.json"), &bytes)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -321,6 +327,88 @@ pub fn list_verified_typst_packages_detailed(paths: &AppPaths) -> Vec<VerifiedTy
     out
 }
 
+/// Fase 9 #428: Re-verifies SHA-256 hashes of all installed `@preview/*` packages in one call.
+pub fn reverify_all_typst_packages(paths: &AppPaths) -> Value {
+    let items = list_verified_typst_packages_detailed(paths);
+    let total = items.len();
+    let ok_count = items.iter().filter(|i| i.verified).count();
+    let failed_count = total.saturating_sub(ok_count);
+    json!({
+        "total": total,
+        "verified": ok_count,
+        "failed": failed_count,
+        "packages": items,
+    })
+}
+
+/// Fase 9 #429: Finds and deletes `@preview/*` packages not referenced by any installed app or profile template.
+pub fn prune_unused_typst_packages(paths: &AppPaths) -> HostResult<Value> {
+    let mut referenced: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let store =
+        crate::config::PermissionsStore::load(&paths.permissions_path()).unwrap_or_default();
+    let collect_refs = |src: &str, out: &mut std::collections::HashSet<String>| {
+        for token in src.split("@preview/").skip(1) {
+            let raw = token.get(..token.len().min(96)).unwrap_or("");
+            if let Some(q_end) = raw.find(['"', '\'', ' ', '\n', '\r', ')']) {
+                let cand = format!("@preview/{}", &raw[..q_end]);
+                if crate::manifest::validate_preview_package_spec(&cand).is_ok() {
+                    out.insert(cand);
+                }
+            }
+        }
+    };
+    for (mod_id, rec) in &store.modules {
+        for pid in rec.profiles.keys() {
+            let tdir = paths.profile_templates_dir(mod_id, pid);
+            if let Ok(entries) = fs::read_dir(&tdir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("typ") {
+                        if let Ok(src) = fs::read_to_string(&p) {
+                            collect_refs(&src, &mut referenced);
+                        }
+                    }
+                }
+            }
+        }
+        let mdir = paths.module_version_dir(mod_id, &rec.version);
+        if let Ok(entries) = fs::read_dir(&mdir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("typ") {
+                    if let Ok(src) = fs::read_to_string(&p) {
+                        collect_refs(&src, &mut referenced);
+                    }
+                }
+            }
+        }
+    }
+
+    let pkgs_dir = paths.typst_packages_dir();
+    let mut lock = TypstPackagesLock::load(&pkgs_dir);
+    let mut removed: Vec<String> = Vec::new();
+    let specs: Vec<String> = lock.packages.keys().cloned().collect();
+    for spec in specs {
+        if referenced.contains(&spec) {
+            continue;
+        }
+        if let Ok((name, ver)) = crate::manifest::validate_preview_package_spec(&spec) {
+            let pkg_root = pkgs_dir.join("preview").join(&name).join(&ver);
+            let _ = fs::remove_dir_all(&pkg_root);
+        }
+        lock.packages.remove(&spec);
+        removed.push(spec);
+    }
+    if !removed.is_empty() {
+        lock.save(&pkgs_dir)?;
+    }
+    Ok(json!({
+        "removed_count": removed.len(),
+        "removed": removed,
+        "kept_count": lock.packages.len(),
+    }))
+}
+
 /// Returns the editable Typst source of any built-in `@platform/*:1.0` template so users can clone it (QoL #55).
 pub fn get_builtin_template_source(template_id: &str) -> HostResult<String> {
     let body = match template_id {
@@ -505,7 +593,9 @@ pub fn preview_template_draft(
         None,
         true,
     );
+    let t0 = std::time::Instant::now();
     let warned = typst::compile::<PagedDocument>(&world);
+    let compile_ms = t0.elapsed().as_millis() as u64;
     let document = warned.output.map_err(|errs| {
         let mut line_col: Option<(usize, usize)> = None;
         let diag = errs
@@ -536,7 +626,11 @@ pub fn preview_template_draft(
         }
         err
     })?;
-    render_svg_preview_pages(&document, Some([1, 3]), None)
+    let mut out = render_svg_preview_pages(&document, Some([1, 3]), None)?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("compile_ms".to_string(), json!(compile_ms));
+    }
+    Ok(out)
 }
 
 /// Compiles a template into a temporary PDF file for direct native OS printing (QoL #56).
@@ -816,6 +910,35 @@ const PAGE_PREAMBLE: &str = r##"
     it
   } else {
     it
+  }
+}
+
+#let render_barcode_block() = {
+  let bc = meta.at("barcode_bars", default: none)
+  let bc_label = meta.at("barcode_label", default: "")
+  if bc != none and bc.len() > 0 {
+    let w = 0.9pt
+    let h = 11mm
+    v(3mm)
+    align(center)[
+      #box(inset: 4pt, stroke: 0.4pt + luma(210), radius: 2pt)[
+        #stack(
+          dir: ttb,
+          spacing: 1.5mm,
+          stack(
+            dir: ltr,
+            spacing: 0pt,
+            ..bc.map(bit => rect(
+              width: w,
+              height: h,
+              fill: if bit == 1 { black } else { white },
+              stroke: none,
+            ))
+          ),
+          if bc_label != "" [#text(font: ("DejaVu Sans Mono", "Liberation Mono"), size: 7.5pt)[#bc_label]]
+        )
+      ]
+    ]
   }
 }
 
@@ -2119,6 +2242,19 @@ pub(crate) fn compile_document(
         }
     }
 
+    // Fase 9 #430: Optional 1D barcode encoding (Code 128B or EAN-13)
+    let (barcode_bars, barcode_label) =
+        if let Some(ean) = data.get("barcode_ean13").and_then(|v| v.as_str()) {
+            (encode_barcode_1d_bars(ean, "ean13"), ean.trim().to_string())
+        } else if let Some(c128) = data.get("barcode").and_then(|v| v.as_str()) {
+            (
+                encode_barcode_1d_bars(c128, "code128"),
+                c128.trim().to_string(),
+            )
+        } else {
+            (None, String::new())
+        };
+
     let meta_bytes = serde_json::to_vec(&json!({
         "title": options.title,
         "author": doc_author,
@@ -2132,6 +2268,8 @@ pub(crate) fn compile_document(
         "show_page_numbers": show_page_numbers,
         "qr_rows": qr_rows,
         "qr_caption": qr_caption,
+        "barcode_bars": barcode_bars,
+        "barcode_label": barcode_label,
         "branding": {
             "include_branding": include_branding,
             "organization": pp.organization,
@@ -2191,6 +2329,123 @@ pub(crate) fn compile_document(
 fn is_valid_hex_color(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Fase 9 #430: Encodes a 1D barcode (Code 128B or EAN-13) into a binary bar vector (`0` = white, `1` = black)
+/// for crisp vector rendering inside Typst templates (`#render_barcode_block()`).
+pub fn encode_barcode_1d_bars(code: &str, kind: &str) -> Option<Vec<u8>> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if kind.eq_ignore_ascii_case("ean13") {
+        return encode_ean13_bars(trimmed);
+    }
+    encode_code128b_bars(trimmed)
+}
+
+pub fn encode_ean13_bars(raw: &str) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = raw
+        .bytes()
+        .filter(|b| b.is_ascii_digit())
+        .map(|b| b - b'0')
+        .collect();
+    if digits.len() != 12 && digits.len() != 13 {
+        return None;
+    }
+    let mut full = digits[..12].to_vec();
+    let sum: u32 = full
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| (d as u32) * if i % 2 == 0 { 1 } else { 3 })
+        .sum();
+    let check = ((10 - (sum % 10)) % 10) as u8;
+    if digits.len() == 13 && digits[12] != check {
+        return None;
+    }
+    full.push(check);
+
+    const L_CODES: [&str; 10] = [
+        "0001101", "0011001", "0010011", "0111101", "0100011", "0110001", "0101111", "0111011",
+        "0110111", "0001011",
+    ];
+    const G_CODES: [&str; 10] = [
+        "0100111", "0110011", "0011011", "0100001", "0011101", "0111001", "0000101", "0010001",
+        "0001001", "0010111",
+    ];
+    const R_CODES: [&str; 10] = [
+        "1110010", "1100110", "1101100", "1000010", "1011100", "1001110", "1010000", "1000100",
+        "1001000", "1110100",
+    ];
+    const PARITY: [&str; 10] = [
+        "LLLLLL", "LLGLGG", "LLGGLG", "LLGGGL", "LGLLGG", "LGGLLG", "LGGGLL", "LGLGLG", "LGLGGL",
+        "LGGLGL",
+    ];
+
+    let mut bits = String::with_capacity(95);
+    bits.push_str("101");
+    let parity = PARITY[full[0] as usize].as_bytes();
+    for i in 0..6 {
+        let d = full[i + 1] as usize;
+        bits.push_str(if parity[i] == b'L' {
+            L_CODES[d]
+        } else {
+            G_CODES[d]
+        });
+    }
+    bits.push_str("01010");
+    for &d in &full[7..13] {
+        bits.push_str(R_CODES[d as usize]);
+    }
+    bits.push_str("101");
+    Some(
+        bits.bytes()
+            .map(|b| if b == b'1' { 1 } else { 0 })
+            .collect(),
+    )
+}
+
+pub fn encode_code128b_bars(text: &str) -> Option<Vec<u8>> {
+    if !text.bytes().all(|b| (32..=126).contains(&b)) {
+        return None;
+    }
+    const PATTERNS: [&str; 107] = [
+        "212222", "222122", "222221", "121223", "121322", "131222", "122213", "122312", "132212",
+        "221213", "221312", "231212", "112232", "122132", "122231", "113222", "123122", "123221",
+        "223211", "221132", "221231", "213212", "223112", "312131", "311222", "321122", "321221",
+        "312212", "322112", "322211", "212123", "212321", "232121", "111323", "131123", "131321",
+        "112313", "132113", "132311", "211313", "231113", "231311", "112133", "112331", "132131",
+        "113123", "113321", "133121", "313121", "211331", "231131", "213113", "213311", "213131",
+        "311123", "311321", "331121", "312113", "312311", "332111", "314111", "221411", "431111",
+        "111224", "111422", "121124", "121421", "141122", "141221", "112214", "112412", "122114",
+        "122411", "142112", "142211", "241211", "221114", "413111", "241112", "134111", "111242",
+        "121142", "121241", "114212", "124112", "124211", "411212", "421112", "421211", "212141",
+        "214121", "412121", "111143", "111341", "131141", "114113", "114311", "411113", "411311",
+        "113141", "114131", "311141", "411131", "211412", "211214", "211232", "2331112",
+    ];
+    let mut codes: Vec<usize> = Vec::with_capacity(text.len() + 3);
+    codes.push(104); // Start Code B
+    let mut checksum: usize = 104;
+    for (idx, b) in text.bytes().enumerate() {
+        let val = (b - 32) as usize;
+        codes.push(val);
+        checksum += val * (idx + 1);
+    }
+    codes.push(checksum % 103);
+    codes.push(106); // Stop
+
+    let mut out = Vec::new();
+    for code in codes {
+        let pat = PATTERNS[code];
+        for (i, ch) in pat.bytes().enumerate() {
+            let run = (ch - b'0') as usize;
+            let bit = if i % 2 == 0 { 1u8 } else { 0u8 };
+            for _ in 0..run {
+                out.push(bit);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Fase 4 #176: Pure-Rust deterministic Byte-mode QR code encoder (ISO/IEC 18004, Versions 1..=4, EC Level L).
@@ -3899,5 +4154,37 @@ Texto con tipografía y encabezado sobrescritos por la plantilla Typst.
         assert_eq!(official_doc.pages.len(), 1);
         let ua1 = audit_pdf_ua1_readiness(&official_doc, "ua-1", true);
         assert_eq!(ua1["ready"], true);
+
+        // Fase 9 #428, #429, #430: Code 128B & EAN-13 + re-verify & prune unused @preview packages
+        let c128 = encode_barcode_1d_bars("PALTA-2026", "code128").unwrap();
+        assert!(c128.len() > 80);
+        let ean = encode_barcode_1d_bars("779123456789", "ean13").unwrap();
+        assert_eq!(ean.len(), 95);
+        assert!(encode_barcode_1d_bars("123", "ean13").is_none());
+
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+        let pkg_dir = paths
+            .typst_packages_dir()
+            .join("preview")
+            .join("unused-pkg")
+            .join("0.1.0");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        let fbytes = b"#let hello = \"ok\"";
+        fs::write(pkg_dir.join("lib.typ"), fbytes).unwrap();
+        let mut lock = TypstPackagesLock::default();
+        let mut fmap = std::collections::BTreeMap::new();
+        fmap.insert("lib.typ".to_string(), hex::encode(Sha256::digest(fbytes)));
+        lock.packages.insert(
+            "@preview/unused-pkg:0.1.0".to_string(),
+            TypstPackageLockEntry { files: fmap },
+        );
+        lock.save(&paths.typst_packages_dir()).unwrap();
+        let rev = reverify_all_typst_packages(&paths);
+        assert_eq!(rev["total"], 1);
+        assert_eq!(rev["verified"], 1);
+        let pruned = prune_unused_typst_packages(&paths).unwrap();
+        assert_eq!(pruned["removed_count"], 1);
     }
 }

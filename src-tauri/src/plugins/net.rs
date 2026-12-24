@@ -53,7 +53,7 @@ const FORBIDDEN_REQUEST_HEADERS: &[&str] = &[
 
 const SENSITIVE_CROSS_ORIGIN_HEADERS: &[&str] = &["authorization", "proxy-authorization", "cookie"];
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetAuditEntry {
     pub timestamp: String,
     pub module_id: String,
@@ -180,6 +180,98 @@ impl TokenBucket {
             Err(retry_secs)
         }
     }
+
+    fn remaining_tokens(&self) -> u32 {
+        let elapsed = Instant::now()
+            .duration_since(self.last_refill)
+            .as_secs_f64();
+        let cur = (self.tokens + elapsed * RATE_LIMIT_REFILL_PER_SEC).min(RATE_LIMIT_BURST);
+        cur.floor().max(0.0) as u32
+    }
+}
+
+/// Fase 9 #437: Rate-limit quota remaining per host for Settings display.
+#[derive(Debug, Clone, Serialize)]
+pub struct RateLimitHostStatus {
+    pub host: String,
+    pub remaining: u32,
+    pub limit_per_min: u32,
+}
+
+/// Fase 9 #438: Generates a sanitized curl command (never includes auth headers, redacts sensitive query params).
+pub fn build_sanitized_curl(method: &str, url: &str) -> String {
+    let m = method.trim().to_ascii_uppercase();
+    let safe_url = redact_sensitive_url_params(url).replace('\'', "'\\''");
+    if m.is_empty() || m == "GET" {
+        format!("curl -i '{safe_url}'")
+    } else {
+        format!("curl -i -X {m} '{safe_url}'")
+    }
+}
+
+/// Fase 9 #436: Appends a network audit entry to `logs/net_audit_7d.jsonl`, rotating entries older than 7 days.
+pub fn append_persistent_net_audit(paths: &AppPaths, entry: &NetAuditEntry) {
+    let p = paths.logs_dir().join("net_audit_7d.jsonl");
+    let _ = std::fs::create_dir_all(paths.logs_dir());
+    if let Ok(line) = serde_json::to_string(entry) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+/// Fase 9 #436: Reads persisted network audit entries from the last 7 days (pruning older records on read).
+pub fn read_persistent_net_audit(paths: &AppPaths, module_id: Option<&str>) -> Vec<NetAuditEntry> {
+    let p = paths.logs_dir().join("net_audit_7d.jsonl");
+    let Ok(raw) = std::fs::read_to_string(&p) else {
+        return Vec::new();
+    };
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(7);
+    let mut kept: Vec<NetAuditEntry> = Vec::new();
+    let mut needs_prune = false;
+    for line in raw.lines() {
+        let Ok(entry) = serde_json::from_str::<NetAuditEntry>(line) else {
+            needs_prune = true;
+            continue;
+        };
+        let fresh = chrono::DateTime::parse_from_rfc3339(&entry.timestamp)
+            .map(|dt| dt.with_timezone(&chrono::Utc) >= cutoff)
+            .unwrap_or(false);
+        if fresh {
+            kept.push(entry);
+        } else {
+            needs_prune = true;
+        }
+    }
+    if kept.len() > 2000 {
+        let excess = kept.len() - 2000;
+        kept.drain(..excess);
+        needs_prune = true;
+    }
+    if needs_prune {
+        let out = kept
+            .iter()
+            .filter_map(|e| serde_json::to_string(e).ok())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = std::fs::write(
+            &p,
+            if out.is_empty() {
+                out
+            } else {
+                format!("{out}\n")
+            },
+        );
+    }
+    kept.into_iter()
+        .rev()
+        .filter(|e| module_id.is_none_or(|m| e.module_id == m))
+        .collect()
 }
 
 /// Fase 6 #286: Metadata-only entry for cooperative offline retryable requests.
@@ -278,12 +370,42 @@ impl NetLimiter {
         }
     }
 
+    /// Fase 9 #437: Returns current remaining token-bucket quota per host for `(module_id, profile_id)`.
+    pub fn rate_limit_statuses(
+        &self,
+        module_id: &str,
+        profile_id: &str,
+    ) -> Vec<RateLimitHostStatus> {
+        let map = self.rate_buckets.lock().unwrap();
+        let mut out: Vec<RateLimitHostStatus> = map
+            .iter()
+            .filter(|((m, p, _), _)| m == module_id && p == profile_id)
+            .map(|((_, _, host), bucket)| RateLimitHostStatus {
+                host: host.clone(),
+                remaining: bucket.remaining_tokens(),
+                limit_per_min: RATE_LIMIT_BURST as u32,
+            })
+            .collect();
+        out.sort_by(|a, b| a.host.cmp(&b.host));
+        out
+    }
+
     pub fn record_audit(&self, entry: NetAuditEntry) {
         let mut log = self.audit_log.lock().unwrap();
         if log.len() >= MAX_AUDIT_ENTRIES {
             log.pop_front();
         }
         log.push_back(entry);
+    }
+
+    /// Fase 9 #436: Records in memory and optionally appends to 7-day rolling file when enabled in settings.
+    pub fn record_audit_maybe_persist(&self, paths: &AppPaths, entry: NetAuditEntry) {
+        let persist = crate::config::GlobalSettings::load_or_default(&paths.settings_path())
+            .persist_net_audit_7d;
+        if persist {
+            append_persistent_net_audit(paths, &entry);
+        }
+        self.record_audit(entry);
     }
 
     pub fn recent_audit(&self, module_id: Option<&str>) -> Vec<NetAuditEntry> {
@@ -2476,5 +2598,43 @@ mod tests {
             .any(|m| m.host == "unused.ejemplo.org" && !m.contacted));
         assert_eq!(lim.clear_offline_queue(Some("org.a")), 1);
         assert!(lim.list_offline_queue(Some("org.a")).is_empty());
+
+        // Fase 9 #436, #437, #438: Persistent 7d audit, rate limit status & sanitized curl
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+        lim.check_rate_limit("org.a", "default", "api.ejemplo.org")
+            .unwrap();
+        let rl = lim.rate_limit_statuses("org.a", "default");
+        assert_eq!(rl.len(), 1);
+        assert_eq!(rl[0].host, "api.ejemplo.org");
+        assert!(rl[0].remaining < rl[0].limit_per_min);
+
+        let entry = NetAuditEntry {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            module_id: "org.a".into(),
+            profile_id: "default".into(),
+            method: "GET".into(),
+            host: "api.ejemplo.org".into(),
+            status: Some(200),
+            from_cache: false,
+            cache_age_secs: None,
+            cache_max_age_secs: None,
+            cache_stale: None,
+            bytes: 64,
+            error_code: None,
+            redirect_count: 0,
+            final_host: None,
+            injected_auth_header: None,
+            sanitized_headers: vec![],
+        };
+        append_persistent_net_audit(&paths, &entry);
+        let persisted = read_persistent_net_audit(&paths, Some("org.a"));
+        assert_eq!(persisted.len(), 1);
+
+        let curl =
+            build_sanitized_curl("POST", "https://api.ejemplo.org/v1?api_key=secreto123&ok=1");
+        assert!(curl.contains("-X POST"));
+        assert!(!curl.contains("secreto123"));
     }
 }

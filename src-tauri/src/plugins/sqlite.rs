@@ -1505,6 +1505,209 @@ pub fn run_adhoc_readonly_sql(
     })
 }
 
+/// Fase 9 #422: WAL file health report per SQLite database in a profile.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WalHealthEntry {
+    pub db_name: String,
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub needs_checkpoint: bool,
+    pub reason: String,
+}
+
+/// Fase 9 #422: Checks `-wal` file sizes for every DB in a profile and flags unusual growth.
+pub fn check_profile_wal_health(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> HostResult<Vec<WalHealthEntry>> {
+    let db_dir = paths.profile_db_dir(module_id, profile_id);
+    if !db_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    const WAL_WARN_BYTES: u64 = 8 * 1024 * 1024;
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&db_dir)
+        .map_err(|_| HostError::backend("No se pudo listar el directorio de bases SQLite."))?
+        .flatten()
+    {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("db") {
+            continue;
+        }
+        let db_name = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("db")
+            .to_string();
+        let db_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        let wal_path = PathBuf::from(format!("{}-wal", p.display()));
+        let wal_bytes = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        let high_ratio = db_bytes > 0 && wal_bytes > db_bytes / 2 && wal_bytes > 512 * 1024;
+        let needs_checkpoint = wal_bytes >= WAL_WARN_BYTES || high_ratio;
+        let reason = if wal_bytes >= WAL_WARN_BYTES {
+            format!("El archivo -wal supera 8 MB ({} KB).", wal_bytes / 1024)
+        } else if high_ratio {
+            format!(
+                "El archivo -wal ({} KB) supera el 50% de la base ({} KB).",
+                wal_bytes / 1024,
+                db_bytes / 1024
+            )
+        } else {
+            "Tamaño normal".to_string()
+        };
+        out.push(WalHealthEntry {
+            db_name,
+            db_bytes,
+            wal_bytes,
+            needs_checkpoint,
+            reason,
+        });
+    }
+    out.sort_by(|a, b| a.db_name.cmp(&b.db_name));
+    Ok(out)
+}
+
+/// Fase 9 #422: Executes a safe `PRAGMA wal_checkpoint(TRUNCATE)` on all SQLite DBs in a profile.
+pub fn checkpoint_profile_wal_truncate(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> HostResult<Value> {
+    let db_dir = paths.profile_db_dir(module_id, profile_id);
+    if !db_dir.is_dir() {
+        return Ok(json!({ "checked": 0, "results": [] }));
+    }
+    let mut results = Vec::new();
+    for entry in fs::read_dir(&db_dir)
+        .map_err(|_| HostError::backend("No se pudo abrir directorio de bases."))?
+        .flatten()
+    {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("db") {
+            continue;
+        }
+        let db_name = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("db")
+            .to_string();
+        let conn = Connection::open_with_flags(
+            &p,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| map_sqlite_error(e, false, false))?;
+        let (busy, log, checkpointed): (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap_or((0, 0, 0));
+        results.push(json!({
+            "db": db_name,
+            "busy": busy,
+            "log_frames": log,
+            "checkpointed_frames": checkpointed,
+        }));
+    }
+    Ok(json!({
+        "checked": results.len(),
+        "results": results,
+    }))
+}
+
+/// Fase 9 #423: Read-only `EXPLAIN QUERY PLAN` analyzer with index suggestions for developer mode.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExplainPlanResult {
+    pub steps: Vec<String>,
+    pub has_full_table_scan: bool,
+    pub suggestions: Vec<String>,
+}
+
+pub fn explain_query_plan_readonly(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    db_alias: &str,
+    sql: &str,
+) -> HostResult<ExplainPlanResult> {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return Err(HostError::invalid_params(
+            "Ingresá una consulta SELECT para analizar.",
+        ));
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if !(upper.starts_with("SELECT") || upper.starts_with("WITH")) {
+        return Err(HostError::invalid_params(
+            "EXPLAIN QUERY PLAN solo admite consultas SELECT o WITH en modo solo lectura.",
+        ));
+    }
+    if db_alias.contains('/') || db_alias.contains('\\') || db_alias.contains("..") {
+        return Err(HostError::invalid_params("Nombre de base inválido."));
+    }
+    let db_path = paths
+        .profile_db_dir(module_id, profile_id)
+        .join(format!("{db_alias}.db"));
+    if !db_path.is_file() {
+        return Err(HostError::not_found(format!(
+            "No existe la base '{db_alias}' en este perfil."
+        )));
+    }
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| map_sqlite_error(e, false, false))?;
+    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+    install_authorizer(&conn);
+
+    let explain_sql = format!("EXPLAIN QUERY PLAN {trimmed}");
+    let mut stmt = conn
+        .prepare(&explain_sql)
+        .map_err(|e| map_sqlite_error(e, false, false))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| map_sqlite_error(e, false, false))?;
+
+    let mut steps = Vec::new();
+    let mut suggestions = Vec::new();
+    let mut has_full_table_scan = false;
+
+    while let Some(r) = rows.next().map_err(|e| map_sqlite_error(e, false, false))? {
+        let detail: String = r.get(3).unwrap_or_default();
+        if detail.starts_with("SCAN ")
+            && !detail.contains("USING INDEX")
+            && !detail.contains("USING COVERING INDEX")
+        {
+            has_full_table_scan = true;
+            let tbl = detail
+                .strip_prefix("SCAN ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or("tabla");
+            suggestions.push(format!(
+                "Escaneo completo detectado sobre '{tbl}'. Considerá crear un índice sobre las columnas usadas en WHERE / ORDER BY (ej.: CREATE INDEX idx_{tbl}_... ON {tbl}(...))."
+            ));
+        }
+        if detail.contains("USE TEMP B-TREE FOR ORDER BY") {
+            suggestions.push(
+                "Ordenamiento en B-Tree temporal detectado: un índice alineado con ORDER BY puede acelerar esta consulta."
+                    .to_string(),
+            );
+        }
+        steps.push(detail);
+    }
+    if suggestions.is_empty() {
+        suggestions
+            .push("Plan eficiente: no se detectaron escaneos completos sin índice.".to_string());
+    }
+
+    Ok(ExplainPlanResult {
+        steps,
+        has_full_table_scan,
+        suggestions,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1929,5 +2132,21 @@ mod tests {
         let fk_res = check_profile_foreign_keys(&paths, "org.test.app", "default").unwrap();
         assert!(!fk_res.is_empty());
         assert_eq!(fk_res[0]["ok"], true);
+
+        // Fase 9 #422 & #423: WAL health, checkpoint TRUNCATE and EXPLAIN QUERY PLAN analyzer
+        let wal_entries = check_profile_wal_health(&paths, "org.test.app", "default").unwrap();
+        assert_eq!(wal_entries.len(), 1);
+        let ck = checkpoint_profile_wal_truncate(&paths, "org.test.app", "default").unwrap();
+        assert_eq!(ck["checked"], 1);
+        let plan = explain_query_plan_readonly(
+            &paths,
+            "org.test.app",
+            "default",
+            "principal",
+            "SELECT * FROM notas",
+        )
+        .unwrap();
+        assert!(plan.has_full_table_scan);
+        assert!(!plan.suggestions.is_empty());
     }
 }

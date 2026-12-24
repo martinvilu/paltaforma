@@ -804,9 +804,14 @@ pub fn detect_csv_date_format(rows: &[Vec<String>]) -> Option<&'static str> {
     }
 }
 
-/// Parses up to 5 preview rows from CSV text, stripping UTF-8 BOM, normalizing CRLF/CR (#133),
-/// and auto-detecting `,`, `;`, or `\t` delimiter (QoL #66).
-pub fn parse_csv_preview(text: &str) -> (char, Vec<String>, Vec<Vec<String>>) {
+/// Parses up to `max_rows` preview rows from CSV/TSV text, stripping UTF-8 BOM, normalizing CRLF/CR (#133),
+/// and auto-detecting `,`, `;`, or `\t` delimiter (QoL #66 + Fase 9 #434, #435).
+pub fn parse_csv_preview_with_limit(
+    text: &str,
+    max_rows: usize,
+    prefer_tsv: bool,
+) -> (char, Vec<String>, Vec<Vec<String>>) {
+    let limit = max_rows.clamp(1, 50);
     let normalized = text
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
@@ -815,7 +820,9 @@ pub fn parse_csv_preview(text: &str) -> (char, Vec<String>, Vec<Vec<String>>) {
     let comma = first_line.matches(',').count();
     let semi = first_line.matches(';').count();
     let tab = first_line.matches('\t').count();
-    let delimiter = if semi > comma && semi >= tab {
+    let delimiter = if prefer_tsv && tab > 0 {
+        '\t'
+    } else if semi > comma && semi >= tab {
         ';'
     } else if tab > comma && tab > semi {
         '\t'
@@ -859,10 +866,14 @@ pub fn parse_csv_preview(text: &str) -> (char, Vec<String>, Vec<Vec<String>>) {
         .map(|l| split_csv_line(l, delimiter))
         .unwrap_or_default();
     let rows: Vec<Vec<String>> = lines
-        .take(5)
+        .take(limit)
         .map(|l| split_csv_line(l, delimiter))
         .collect();
     (delimiter, headers, rows)
+}
+
+pub fn parse_csv_preview(text: &str) -> (char, Vec<String>, Vec<Vec<String>>) {
+    parse_csv_preview_with_limit(text, 5, false)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1064,6 +1075,54 @@ pub fn inspect_private_pdf_for_profile(
 }
 
 /// Lists private files stored in `profiles/<id>/files/` for "Mis datos" UI (QoL #63).
+/// Fase 9 #433: Report of empty (0-byte) or signature-broken private files in `profiles/<id>/files/`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BrokenPrivateFile {
+    pub key: String,
+    pub size_bytes: u64,
+    pub reason: String,
+}
+
+pub fn scan_broken_private_files_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> Vec<BrokenPrivateFile> {
+    let files = list_private_files_for_profile(paths, module_id, profile_id);
+    let base = paths.profile_files_dir(module_id, profile_id);
+    let mut broken = Vec::new();
+    for info in files {
+        let full = base.join(&info.key);
+        if info.size_bytes == 0 {
+            broken.push(BrokenPrivateFile {
+                key: info.key,
+                size_bytes: 0,
+                reason: "Archivo vacío (0 bytes), posiblemente por una importación interrumpida."
+                    .to_string(),
+            });
+            continue;
+        }
+        let ext = full
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            ".png" | ".jpg" | ".jpeg" | ".pdf" | ".zip" | ".xlsx"
+        ) {
+            if let Err(err) = validate_file_signature(&full, &ext) {
+                broken.push(BrokenPrivateFile {
+                    key: info.key,
+                    size_bytes: info.size_bytes,
+                    reason: err.message,
+                });
+            }
+        }
+    }
+    broken
+}
+
 pub fn list_private_files_for_profile(
     paths: &AppPaths,
     module_id: &str,
@@ -2410,25 +2469,36 @@ pub async fn dispatch(
             }))
         }
         "preview_csv" => {
-            let p: HandleOnlyParams = serde_json::from_value(params).map_err(|_| {
+            #[derive(Deserialize)]
+            struct PreviewCsvParams {
+                file_handle: String,
+                #[serde(default)]
+                max_rows: Option<usize>,
+            }
+            let p: PreviewCsvParams = serde_json::from_value(params).map_err(|_| {
                 HostError::invalid_params("Parámetros inválidos para files.preview_csv.")
             })?;
             let entry = store.get_and_renew(&module_id, &profile_id, &p.file_handle)?;
             let mut f = open_nofollow(&entry.path)
-                .map_err(|_| HostError::backend("No se pudo abrir el archivo CSV."))?;
-            let mut buf = vec![0u8; 16 * 1024];
+                .map_err(|_| HostError::backend("No se pudo abrir el archivo CSV/TSV."))?;
+            let max_rows = p.max_rows.unwrap_or(5).clamp(1, 50);
+            let buf_cap = if max_rows > 10 { 64 * 1024 } else { 16 * 1024 };
+            let mut buf = vec![0u8; buf_cap];
             let n = f
                 .read(&mut buf)
-                .map_err(|_| HostError::backend("No se pudo leer vista previa CSV."))?;
+                .map_err(|_| HostError::backend("No se pudo leer vista previa CSV/TSV."))?;
             buf.truncate(n);
             let (text, detected_encoding) = decode_text_bytes_auto(&buf);
-            let (delimiter, headers, rows) = parse_csv_preview(&text);
+            let prefer_tsv = entry.extension.eq_ignore_ascii_case(".tsv");
+            let (delimiter, headers, rows) =
+                parse_csv_preview_with_limit(&text, max_rows, prefer_tsv);
             let detected_date_format = detect_csv_date_format(&rows);
             Ok(json!({
                 "display_name": entry.display_name,
                 "delimiter": delimiter.to_string(),
                 "detected_encoding": detected_encoding,
                 "detected_date_format": detected_date_format,
+                "max_rows": max_rows,
                 "headers": headers,
                 "rows": rows,
             }))
