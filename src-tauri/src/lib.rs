@@ -14,8 +14,8 @@ pub mod registry;
 use crate::backup::{
     attach_live_row_counts, check_latest_auto_backup_health, create_appbackup_for_profile,
     create_appbackup_with_options, delete_auto_backup_passphrase, diff_appbackups,
-    export_all_module_profiles_backups, get_auto_backup_passphrase, inspect_appbackup,
-    merge_profile_sqlite_tables, rekey_appbackup, restore_appbackup_for_profile,
+    export_all_module_profiles_backups, export_audit_readonly_bundle, get_auto_backup_passphrase,
+    inspect_appbackup, merge_profile_sqlite_tables, rekey_appbackup, restore_appbackup_for_profile,
     restore_appbackup_selective, rotate_auto_backups, set_auto_backup_passphrase,
     write_sha256_sidecar, BackupDiffReport, BackupInspection, BackupMetadata, RestoreSelection,
 };
@@ -69,9 +69,9 @@ use crate::plugins::sidecar::{
     ping_registered_sidecar, sha256_file_hex, SidecarRegistry, SidecarRegistryEntry,
 };
 use crate::plugins::sqlite::{
-    inspect_profile_table_stats, list_db_backups, optimize_profile_databases,
-    quick_check_profile_dbs, restore_db_backup, run_adhoc_readonly_sql, AdhocReadOnlySqlResult,
-    DbBackupEntry, SqliteTableStat,
+    check_profile_foreign_keys, inspect_profile_table_stats, list_db_backups,
+    optimize_profile_databases, quick_check_profile_dbs, restore_db_backup, run_adhoc_readonly_sql,
+    AdhocReadOnlySqlResult, DbBackupEntry, SqliteTableStat,
 };
 use crate::plugins::typst_pdf::{
     compile_platform_pdf, compile_to_temp_pdf, delete_profile_template,
@@ -3487,6 +3487,137 @@ async fn export_diagnostic_zip_dialog(
     Ok(Some(res))
 }
 
+// ── Fase 8 QoL commands (#373, #375, #390) ──
+
+#[tauri::command]
+async fn check_profile_foreign_keys_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Vec<Value>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let paths = state.broker.paths.clone();
+    tokio::task::spawn_blocking(move || check_profile_foreign_keys(&paths, &module_id, &pid))
+        .await
+        .map_err(|_| HostError::backend("Error al verificar claves foráneas SQLite."))?
+}
+
+#[tauri::command]
+async fn export_audit_bundle_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Option<Value>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Elegí carpeta destino para la entrega de auditoría (Solo lectura)")
+        .pick_folder(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let dest_dir =
+        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Carpeta inválida."))?;
+    let paths = state.broker.paths.clone();
+    let dest_c = dest_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        export_audit_readonly_bundle(&paths, &module_id, &pid, &dest_c)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al generar entrega de auditoría."))??;
+    state.broker.ui_sink.emit_file_exported(
+        "host",
+        "Entrega Solo lectura / Auditoría exportada",
+        &dest_dir,
+    );
+    Ok(Some(res))
+}
+
+#[tauri::command]
+async fn export_privacy_statement_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+) -> Result<bool, HostError> {
+    let stamp = chrono::Utc::now().format("%Y-%m-%d");
+    let suggested = format!("paltaforma-declaracion-privacidad-{stamp}.md");
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Exportar declaración de privacidad de apps instaladas (.md)")
+        .set_file_name(&suggested)
+        .add_filter("Markdown", &["md"])
+        .save_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(false);
+    };
+    let dest = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de destino inválida."))?;
+    let store = PermissionsStore::load(&state.broker.paths.permissions_path())?;
+    let mut md = format!(
+        "# Declaración de Privacidad y Permisos — paltaforma\n\n\
+         - **Generado:** {}\n\
+         - **Versión del host:** `{HOST_VERSION}`\n\
+         - **Aplicaciones instaladas:** {}\n\n",
+        chrono::Utc::now().to_rfc3339(),
+        store.modules.len()
+    );
+    for (id, rec) in &store.modules {
+        md.push_str(&format!("## {} (`{}` v{})\n\n", rec.name, id, rec.version));
+        md.push_str(&format!(
+            "- **Perfiles aislados:** {}\n",
+            rec.profiles.len()
+        ));
+        if let Some(net) = &rec.granted_scopes.net {
+            md.push_str(&format!(
+                "- **Red HTTPS permitida:** {}\n",
+                if net.allowed_hosts.is_empty() {
+                    "ningún dominio fijo".to_string()
+                } else {
+                    net.allowed_hosts.join(", ")
+                }
+            ));
+            if !net.allowed_local_hosts.is_empty() {
+                md.push_str(&format!(
+                    "- **Red local (LAN):** {}\n",
+                    net.allowed_local_hosts.join(", ")
+                ));
+            }
+        } else {
+            md.push_str("- **Red:** 100% local (sin acceso a internet)\n");
+        }
+        if !rec.granted_scopes.sqlite.is_empty() {
+            let dbs: Vec<String> = rec.granted_scopes.sqlite.keys().cloned().collect();
+            md.push_str(&format!("- **Bases SQLite:** {}\n", dbs.join(", ")));
+        }
+        if rec.granted_scopes.files.is_some() {
+            md.push_str("- **Archivos:** solo archivos elegidos explícitamente por el usuario\n");
+        }
+        if rec.granted_scopes.folders.is_some() {
+            md.push_str("- **Carpetas persistentes:** restringido a carpetas autorizadas\n");
+        }
+        if let Some(sc) = &rec.granted_scopes.sidecar {
+            md.push_str(&format!(
+                "- **Sidecars verificados por SHA-256:** {}\n",
+                sc.allowed_sidecars.join(", ")
+            ));
+        }
+        md.push('\n');
+    }
+    crate::plugins::write_file_atomic(&dest, md.as_bytes())?;
+    state.broker.ui_sink.emit_file_exported(
+        "host",
+        "Declaración de privacidad exportada (.md)",
+        &dest,
+    );
+    Ok(true)
+}
+
 fn focus_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -4129,6 +4260,9 @@ pub fn run() {
             open_private_pdf_cmd,
             get_net_cache_summary_cmd,
             export_diagnostic_zip_dialog,
+            check_profile_foreign_keys_cmd,
+            export_audit_bundle_dialog,
+            export_privacy_statement_dialog,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar paltaforma");

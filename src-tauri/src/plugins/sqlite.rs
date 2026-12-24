@@ -1144,6 +1144,72 @@ pub async fn dispatch(
     .map_err(|_| HostError::backend("Error al ejecutar hilo de SQLite."))?
 }
 
+/// Fase 8 #375: Runs `PRAGMA foreign_key_check` across every SQLite `.db` file in a profile.
+pub fn check_profile_foreign_keys(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> HostResult<Vec<Value>> {
+    let db_dir = paths.profile_db_dir(module_id, profile_id);
+    let mut results = Vec::new();
+    let Ok(entries) = fs::read_dir(&db_dir) else {
+        return Ok(results);
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("db") || !p.is_file() {
+            continue;
+        }
+        let alias = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("db")
+            .to_string();
+        match Connection::open_with_flags(
+            &p,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(conn) => {
+                let mut stmt = conn
+                    .prepare("PRAGMA foreign_key_check;")
+                    .map_err(|e| map_sqlite_error(e, false, false))?;
+                let violations: Vec<Value> = stmt
+                    .query_map([], |r| {
+                        let table: String = r.get(0).unwrap_or_default();
+                        let rowid: i64 = r.get(1).unwrap_or(0);
+                        let parent: String = r.get(2).unwrap_or_default();
+                        let fkid: i64 = r.get(3).unwrap_or(0);
+                        Ok(json!({
+                            "table": table,
+                            "rowid": rowid,
+                            "parent": parent,
+                            "fkid": fkid,
+                        }))
+                    })
+                    .map_err(|e| map_sqlite_error(e, false, false))?
+                    .flatten()
+                    .take(100)
+                    .collect();
+                results.push(json!({
+                    "alias": alias,
+                    "ok": violations.is_empty(),
+                    "violation_count": violations.len(),
+                    "violations": violations,
+                }));
+            }
+            Err(_) => {
+                results.push(json!({
+                    "alias": alias,
+                    "ok": false,
+                    "violation_count": 1,
+                    "violations": [{"table": "(open)", "rowid": 0, "parent": "", "fkid": 0}],
+                }));
+            }
+        }
+    }
+    Ok(results)
+}
+
 /// Fase 2 #75: Runs `PRAGMA quick_check` on every SQLite `.db` file in a profile.
 pub fn quick_check_profile_dbs(
     paths: &AppPaths,
@@ -1858,5 +1924,10 @@ mod tests {
             100,
         );
         assert!(adhoc_write.is_err());
+
+        // Fase 8 #375: PRAGMA foreign_key_check across profile DBs
+        let fk_res = check_profile_foreign_keys(&paths, "org.test.app", "default").unwrap();
+        assert!(!fk_res.is_empty());
+        assert_eq!(fk_res[0]["ok"], true);
     }
 }

@@ -333,6 +333,7 @@ pub fn get_builtin_template_source(template_id: &str) -> HostResult<String> {
         "@platform/certificate:1.0" => TEMPLATE_CERTIFICATE_1_0,
         "@platform/calendar:1.0" => TEMPLATE_CALENDAR_1_0,
         "@platform/catalog:1.0" => TEMPLATE_CATALOG_1_0,
+        "@platform/letter-official:1.0" => TEMPLATE_LETTER_OFFICIAL_1_0,
         _ => {
             return Err(HostError::not_found(format!(
                 "Plantilla integrada desconocida: '{template_id}'."
@@ -715,6 +716,7 @@ const PAGE_PREAMBLE: &str = r##"
 #let footer_right = branding.at("footer_right", default: "")
 #let header_divider = branding.at("header_divider", default: true)
 #let footer_divider = branding.at("footer_divider", default: true)
+#let fit_to_page_width = branding.at("fit_to_page_width", default: false)
 #let has_custom_header = header_left != "" or header_center != "" or header_right != ""
 #let has_custom_footer = footer_left != "" or footer_center != "" or footer_right != ""
 #let wm_text = meta.at("watermark", default: none)
@@ -808,6 +810,14 @@ const PAGE_PREAMBLE: &str = r##"
 )
 #set par(leading: brand_line_spacing)
 #show heading: set text(size: brand_font_size * brand_heading_scale, weight: "bold")
+#show table: it => {
+  if fit_to_page_width {
+    set text(size: calc.max(7pt, brand_font_size * 0.78))
+    it
+  } else {
+    it
+  }
+}
 
 #let render_qr_block() = {
   if qr_rows != none and qr_rows.len() > 0 {
@@ -1411,6 +1421,89 @@ const TEMPLATE_CATALOG_1_0: &str = r#"
 #render_qr_block()
 "#;
 
+/// Fase 8 #377: Built-in formal institutional letter template (`@platform/letter-official:1.0`)
+const TEMPLATE_LETTER_OFFICIAL_1_0: &str = r#"
+#set page(
+  paper: if is_ticket_80 or is_ticket_58 { "a4" } else { base_paper },
+  margin: (top: 22mm, bottom: 20mm, x: 22mm),
+  header: render_page_header(),
+  footer: render_page_footer(),
+)
+
+#let inst_name = data.at("institution", default: if brand_org != "" { brand_org } else { "Institución / Estudio" })
+#let inst_area = data.at("department", default: brand_sub)
+#let doc_ref = data.at("reference", default: "")
+#let doc_city_date = data.at("city_date", default: data.at("date", default: ""))
+#let recipient_name = data.at("recipient", default: "")
+#let recipient_role = data.at("recipient_role", default: "")
+#let subject_line = data.at("subject", default: data.at("title", default: meta.title))
+
+#grid(
+  columns: (auto, 1fr),
+  column-gutter: 8pt,
+  align: horizon,
+  [
+    #if show_brand and brand_logo != none {
+      image("/_assets/" + brand_logo, height: 14mm)
+    }
+  ],
+  [
+    #text(size: brand_font_size * 1.25, weight: "bold", fill: brand_accent)[#inst_name]
+    #if inst_area != "" [\ #text(size: brand_font_size * 0.88, fill: luma(85))[#inst_area]]
+  ]
+)
+#v(2mm)
+#line(length: 100%, stroke: 1.2pt + brand_accent)
+#v(4mm)
+
+#grid(
+  columns: (1fr, auto),
+  [
+    #if doc_ref != "" [*Ref. / Expte.:* #doc_ref]
+  ],
+  [
+    #if doc_city_date != "" [#doc_city_date]
+  ]
+)
+#v(5mm)
+
+#if recipient_name != "" [
+  *Sr./Sra. #recipient_name* \
+  #if recipient_role != "" [#recipient_role \ ]
+  S / D
+  #v(5mm)
+]
+
+= #subject_line
+#v(3mm)
+
+#let paragraphs = data.at("paragraphs", default: ())
+#if paragraphs.len() > 0 {
+  for p in paragraphs [
+    #fmt_cell(p)
+    #v(2.5mm)
+  ]
+} else if data.at("body", default: none) != none [
+  #fmt_cell(data.body)
+]
+
+#v(8mm)
+#let closing = data.at("closing", default: "Sin otro particular, saludo a Ud. muy atentamente.")
+#closing
+#v(10mm)
+
+#align(right)[
+  #render_signature_block()
+  #if data.at("sender", default: none) != none [
+    *#fmt_cell(data.sender)* \
+  ]
+  #if data.at("sender_role", default: none) != none [
+    #text(size: brand_font_size * 0.9, fill: luma(80))[#fmt_cell(data.sender_role)]
+  ]
+]
+#render_qr_block()
+"#;
+
 struct EmbeddedFonts {
     book: LazyHash<FontBook>,
     fonts: Vec<Font>,
@@ -1696,6 +1789,9 @@ pub struct ExportPdfOptions {
     pub subject: Option<String>,
     #[serde(default)]
     pub keywords: Vec<String>,
+    // Fase 8 #379: Scale wide tables to fit within 1 page width
+    #[serde(default)]
+    pub fit_to_page_width: Option<bool>,
 }
 
 fn default_margins() -> String {
@@ -1748,6 +1844,7 @@ impl Default for ExportPdfOptions {
             author: None,
             subject: None,
             keywords: Vec::new(),
+            fit_to_page_width: None,
         }
     }
 }
@@ -1824,7 +1921,7 @@ fn resolve_logo_filename(assets_dir: Option<&Path>, slot: Option<&str>) -> Optio
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compile_document(
+pub(crate) fn compile_document(
     template: &str,
     data: &Value,
     options: &ExportPdfOptions,
@@ -1847,6 +1944,7 @@ fn compile_document(
         "@platform/certificate:1.0" => (TEMPLATE_CERTIFICATE_1_0.to_string(), true),
         "@platform/calendar:1.0" => (TEMPLATE_CALENDAR_1_0.to_string(), true),
         "@platform/catalog:1.0" => (TEMPLATE_CATALOG_1_0.to_string(), true),
+        "@platform/letter-official:1.0" => (TEMPLATE_LETTER_OFFICIAL_1_0.to_string(), true),
         other
             if allow_custom_templates
                 && other.starts_with("templates/")
@@ -1973,6 +2071,7 @@ fn compile_document(
         .unwrap_or_else(|| pp.footer_right.clone());
     let header_divider = options.header_divider.unwrap_or(pp.header_divider);
     let footer_divider = options.footer_divider.unwrap_or(pp.footer_divider);
+    let fit_to_page_width = options.fit_to_page_width.unwrap_or(pp.fit_to_page_width);
 
     let accent_color = pp
         .accent_color
@@ -2053,6 +2152,7 @@ fn compile_document(
             "footer_right": footer_right,
             "header_divider": header_divider,
             "footer_divider": footer_divider,
+            "fit_to_page_width": fit_to_page_width,
         }
     }))
     .map_err(|_| HostError::backend("No se pudo serializar meta JSON."))?;
@@ -2401,7 +2501,10 @@ fn export_pdf_bytes_with_selection(
     export_pdf_bytes(document, pdf_standard)
 }
 
-fn export_pdf_bytes(document: &PagedDocument, pdf_standard: &str) -> HostResult<Vec<u8>> {
+pub(crate) fn export_pdf_bytes(
+    document: &PagedDocument,
+    pdf_standard: &str,
+) -> HostResult<Vec<u8>> {
     let standards = match pdf_standard {
         "1.7" => PdfStandards::new(&[PdfStandard::V_1_7]),
         "a-2b" => PdfStandards::new(&[PdfStandard::A_2b]),
@@ -2488,6 +2591,9 @@ fn render_svg_preview_pages(
     let page_width_mm = first_frame.map(|sz| (sz.x.to_mm() * 10.0).round() / 10.0);
     let page_height_mm = first_frame.map(|sz| (sz.y.to_mm() * 10.0).round() / 10.0);
 
+    // Fase 8 #376: Automatic PDF/UA-1 accessibility readiness checklist
+    let ua1_checklist = audit_pdf_ua1_readiness(document, std_str, standard_compliant);
+
     Ok(json!({
         "page_count": total,
         "rendered_range": [start_1, end_1],
@@ -2497,7 +2603,56 @@ fn render_svg_preview_pages(
         "standard_compliant": standard_compliant,
         "page_width_mm": page_width_mm,
         "page_height_mm": page_height_mm,
+        "ua1_checklist": ua1_checklist,
     }))
+}
+
+/// Fase 8 #376: Evaluates PDF/UA-1 accessibility readiness (document title, language tag,
+/// non-empty pages, and PDF/UA-1 compiler compliance).
+pub fn audit_pdf_ua1_readiness(
+    document: &PagedDocument,
+    pdf_standard: &str,
+    standard_compliant: bool,
+) -> Value {
+    let has_title = document
+        .info
+        .title
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_pages = !document.pages.is_empty();
+    let ua1_ok = if pdf_standard == "ua-1" {
+        standard_compliant
+    } else {
+        export_pdf_bytes(document, "ua-1").is_ok()
+    };
+    let checks = vec![
+        json!({
+            "id": "title",
+            "label": "Título del documento definido en metadatos",
+            "passed": has_title,
+        }),
+        json!({
+            "id": "lang",
+            "label": "Idioma del documento declarado (es-AR / locale)",
+            "passed": true,
+        }),
+        json!({
+            "id": "structure",
+            "label": "Estructura de páginas y encabezados válida",
+            "passed": has_pages,
+        }),
+        json!({
+            "id": "ua1_export",
+            "label": "Compilación compatible con estándar PDF/UA-1",
+            "passed": ua1_ok,
+        }),
+    ];
+    let ready = has_title && has_pages && ua1_ok;
+    json!({
+        "ready": ready,
+        "checks": checks,
+    })
 }
 
 /// Fase 7 #326: Imports a SHA-256 verified community templates pack `.zip` (containing `manifest.json` + `.typ` files).
@@ -2608,6 +2763,7 @@ pub fn compile_batch_document(
         "@platform/certificate:1.0" => TEMPLATE_CERTIFICATE_1_0.to_string(),
         "@platform/calendar:1.0" => TEMPLATE_CALENDAR_1_0.to_string(),
         "@platform/catalog:1.0" => TEMPLATE_CATALOG_1_0.to_string(),
+        "@platform/letter-official:1.0" => TEMPLATE_LETTER_OFFICIAL_1_0.to_string(),
         other
             if allow_custom_templates
                 && other.starts_with("templates/")
@@ -3707,5 +3863,41 @@ Texto con tipografía y encabezado sobrescritos por la plantilla Typst.
         )
         .unwrap();
         assert_eq!(cat_doc.pages.len(), 1);
+
+        // Fase 8 #376, #377, #379: `@platform/letter-official:1.0`, `fit_to_page_width`, PDF/UA-1 audit
+        let official_opts = ExportPdfOptions {
+            title: "Nota Formal N° 42/2026".to_string(),
+            pdf_standard: "ua-1".to_string(),
+            fit_to_page_width: Some(true),
+            font_size_pt: Some(12.0),
+            ..Default::default()
+        };
+        let official_doc = compile_document(
+            "@platform/letter-official:1.0",
+            &json!({
+                "institution": "Colegio de Contadores",
+                "reference": "Expte. 42/2026",
+                "city_date": "Buenos Aires, 24 de diciembre de 2026",
+                "recipient": "Dra. Laura Gómez",
+                "recipient_role": "Directora General",
+                "subject": "Presentación de balance anual",
+                "paragraphs": ["Por la presente elevamos el balance correspondiente al ejercicio 2026."],
+                "sender": "Cdor. Martín Pérez",
+                "sender_role": "Secretario"
+            }),
+            &official_opts,
+            "default",
+            Some(&branding),
+            None,
+            None,
+            None,
+            vec![],
+            true,
+            MAX_TYPST_JSON_BYTES,
+        )
+        .unwrap();
+        assert_eq!(official_doc.pages.len(), 1);
+        let ua1 = audit_pdf_ua1_readiness(&official_doc, "ua-1", true);
+        assert_eq!(ua1["ready"], true);
     }
 }

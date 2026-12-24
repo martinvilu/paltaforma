@@ -281,6 +281,47 @@ pub struct GlobalSettings {
     pub trusted_mirrors: Vec<String>,
     #[serde(default)]
     pub airgapped_registry_readonly: bool,
+    // Fase 8 QoL (#351, #352, #354, #358, #387, #389, #392, #394)
+    #[serde(default = "default_number_format_locale")]
+    pub number_format_locale: String,
+    #[serde(default = "default_currency_code")]
+    pub currency_code: String,
+    #[serde(default = "default_week_starts_on")]
+    pub week_starts_on: u8,
+    #[serde(default)]
+    pub vim_navigation: bool,
+    #[serde(default)]
+    pub strict_privacy_confirm: bool,
+    #[serde(default = "default_toast_duration_mode")]
+    pub toast_duration_mode: String,
+    #[serde(default)]
+    pub muted_toast_categories: Vec<String>,
+    #[serde(default)]
+    pub credential_notes: BTreeMap<String, CredentialNote>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CredentialNote {
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+fn default_number_format_locale() -> String {
+    "es-AR".to_string()
+}
+
+fn default_currency_code() -> String {
+    "ARS".to_string()
+}
+
+fn default_week_starts_on() -> u8 {
+    1 // Lunes (0 = Domingo, 1 = Lunes)
+}
+
+fn default_toast_duration_mode() -> String {
+    "4s".to_string()
 }
 
 fn default_accent_theme() -> String {
@@ -383,6 +424,14 @@ impl Default for GlobalSettings {
             accent_theme: default_accent_theme(),
             trusted_mirrors: Vec::new(),
             airgapped_registry_readonly: false,
+            number_format_locale: default_number_format_locale(),
+            currency_code: default_currency_code(),
+            week_starts_on: default_week_starts_on(),
+            vim_navigation: false,
+            strict_privacy_confirm: false,
+            toast_duration_mode: default_toast_duration_mode(),
+            muted_toast_categories: Vec::new(),
+            credential_notes: BTreeMap::new(),
         }
     }
 }
@@ -398,8 +447,26 @@ impl GlobalSettings {
     }
 
     pub fn sanitize(&mut self) {
-        if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
+        // Fase 8 #354: Allow "sepia" warm reading theme
+        if !matches!(self.theme.as_str(), "system" | "light" | "dark" | "sepia") {
             self.theme = "system".to_string();
+        }
+        // Fase 8 #351: Allow supported shell UI locales
+        if !matches!(self.locale.as_str(), "es-AR" | "es-ES" | "en" | "pt-BR") {
+            self.locale = "es-AR".to_string();
+        }
+        if !matches!(
+            self.number_format_locale.as_str(),
+            "es-AR" | "en-US" | "es-ES" | "pt-BR"
+        ) {
+            self.number_format_locale = "es-AR".to_string();
+        }
+        if !matches!(self.currency_code.as_str(), "ARS" | "USD" | "EUR" | "BRL") {
+            self.currency_code = "ARS".to_string();
+        }
+        self.week_starts_on = if self.week_starts_on == 0 { 0 } else { 1 };
+        if !matches!(self.toast_duration_mode.as_str(), "4s" | "8s" | "manual") {
+            self.toast_duration_mode = "4s".to_string();
         }
         if !matches!(self.density.as_str(), "comfortable" | "compact") {
             self.density = "comfortable".to_string();
@@ -585,6 +652,9 @@ pub struct PrintProfile {
     pub header_divider: bool,
     #[serde(default = "default_true")]
     pub footer_divider: bool,
+    // Fase 8 #379: Scale wide tables to fit within 1 page width
+    #[serde(default)]
+    pub fit_to_page_width: bool,
 }
 
 fn default_print_font_size_pt() -> f32 {
@@ -644,6 +714,7 @@ impl Default for PrintProfile {
             footer_right: String::new(),
             header_divider: true,
             footer_divider: true,
+            fit_to_page_width: false,
         }
     }
 }

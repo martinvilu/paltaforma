@@ -439,6 +439,51 @@ fn open_nofollow(path: &Path) -> std::io::Result<File> {
     opts.open(path)
 }
 
+/// Fase 8 #381: Identifies the apparent content format from leading magic bytes so rejection
+/// messages clearly explain mismatches (e.g. `.png` whose bytes are actually JPEG or HTML).
+pub fn sniff_magic_description(slice: &[u8]) -> &'static str {
+    if slice.is_empty() {
+        return "archivo vacío";
+    }
+    if slice.starts_with(b"%PDF-") {
+        return "PDF";
+    }
+    if slice.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "PNG";
+    }
+    if slice.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "JPEG";
+    }
+    if slice.starts_with(b"GIF87a") || slice.starts_with(b"GIF89a") {
+        return "GIF";
+    }
+    if slice.len() >= 12 && &slice[..4] == b"RIFF" && &slice[8..12] == b"WEBP" {
+        return "WebP";
+    }
+    if slice.starts_with(b"PK\x03\x04") || slice.starts_with(b"PK\x05\x06") {
+        return "ZIP / Office (OOXML)";
+    }
+    if slice.starts_with(b"SQLite format 3\0") {
+        return "base SQLite";
+    }
+    if let Ok(text) = std::str::from_utf8(slice) {
+        let low = text.trim_start().to_ascii_lowercase();
+        if low.starts_with("<!doctype html") || low.starts_with("<html") {
+            return "HTML";
+        }
+        if low.starts_with("<svg") || (low.starts_with("<?xml") && low.contains("<svg")) {
+            return "SVG";
+        }
+        if low.starts_with('{') || low.starts_with('[') {
+            return "JSON";
+        }
+        if !slice.contains(&0) {
+            return "texto plano";
+        }
+    }
+    "datos binarios desconocidos"
+}
+
 pub fn validate_file_signature(path: &Path, ext: &str) -> HostResult<()> {
     let mut f = open_nofollow(path).map_err(|_| {
         HostError::new(
@@ -456,36 +501,48 @@ pub fn validate_file_signature(path: &Path, ext: &str) -> HostResult<()> {
     match ext {
         ".pdf" => {
             if !slice.starts_with(b"%PDF-") {
+                let detected = sniff_magic_description(slice);
                 return Err(HostError::new(
                     E_FILE_TYPE_NOT_ALLOWED,
-                    "El archivo no tiene firma PDF válida (%PDF-).",
+                    format!(
+                        "El archivo tiene extensión '{ext}' pero su contenido parece {detected} (falta firma %PDF-)."
+                    ),
                     false,
                 ));
             }
         }
         ".png" => {
             if !slice.starts_with(b"\x89PNG\r\n\x1a\n") {
+                let detected = sniff_magic_description(slice);
                 return Err(HostError::new(
                     E_FILE_TYPE_NOT_ALLOWED,
-                    "El archivo no tiene firma PNG válida.",
+                    format!(
+                        "El archivo tiene extensión '{ext}' pero su contenido parece {detected} (no tiene firma PNG válida)."
+                    ),
                     false,
                 ));
             }
         }
         ".jpg" | ".jpeg" => {
             if !slice.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                let detected = sniff_magic_description(slice);
                 return Err(HostError::new(
                     E_FILE_TYPE_NOT_ALLOWED,
-                    "El archivo no tiene firma JPEG válida.",
+                    format!(
+                        "El archivo tiene extensión '{ext}' pero su contenido parece {detected} (no tiene firma JPEG válida)."
+                    ),
                     false,
                 ));
             }
         }
         ".zip" | ".xlsx" => {
             if !slice.starts_with(b"PK\x03\x04") && !slice.starts_with(b"PK\x05\x06") {
+                let detected = sniff_magic_description(slice);
                 return Err(HostError::new(
                     E_FILE_TYPE_NOT_ALLOWED,
-                    "El archivo no tiene firma ZIP válida.",
+                    format!(
+                        "El archivo tiene extensión '{ext}' pero su contenido parece {detected} (no tiene firma ZIP válida)."
+                    ),
                     false,
                 ));
             }
@@ -3248,5 +3305,23 @@ mod tests {
             inspect_private_pdf_for_profile(&paths, "org.test.app", "default", "comp.pdf").unwrap();
         assert_eq!(pdf_meta["valid_pdf"], true);
         assert_eq!(pdf_meta["estimated_pages"], 2);
+
+        // Fase 8 #381: Descriptive magic-bytes mismatch error messages
+        let fake_png = dir.path().join("falso.png");
+        fs::write(&fake_png, b"\xFF\xD8\xFF\xE0fakejpeg").unwrap();
+        let err = validate_file_signature(&fake_png, ".png").unwrap_err();
+        assert!(
+            err.message.contains("JPEG"),
+            "unexpected msg: {}",
+            err.message
+        );
+        let fake_pdf = dir.path().join("falso.pdf");
+        fs::write(&fake_pdf, b"<!DOCTYPE html><html></html>").unwrap();
+        let err_html = validate_file_signature(&fake_pdf, ".pdf").unwrap_err();
+        assert!(
+            err_html.message.contains("HTML"),
+            "unexpected msg: {}",
+            err_html.message
+        );
     }
 }

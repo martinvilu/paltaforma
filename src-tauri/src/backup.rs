@@ -1522,6 +1522,192 @@ pub fn merge_profile_sqlite_tables(
     }))
 }
 
+fn csv_escape_cell(raw: &str) -> String {
+    if raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r') {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Fase 8 #373: Exports a read-only / audit bundle folder containing clean SQLite DB copies,
+/// per-table UTF-8 CSV exports, a Typst-generated executive PDF summary, and a SHA-256 manifest.
+pub fn export_audit_readonly_bundle(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    dest_dir: &Path,
+) -> HostResult<serde_json::Value> {
+    use rusqlite::types::ValueRef;
+    use rusqlite::{Connection, OpenFlags};
+
+    fs::create_dir_all(dest_dir)
+        .map_err(|_| HostError::backend("No se pudo crear la carpeta destino de auditoría."))?;
+    let db_out = dest_dir.join("db");
+    let csv_out = dest_dir.join("csv");
+    fs::create_dir_all(&db_out)
+        .map_err(|_| HostError::backend("No se pudo crear subcarpeta db/."))?;
+    fs::create_dir_all(&csv_out)
+        .map_err(|_| HostError::backend("No se pudo crear subcarpeta csv/."))?;
+
+    let mut sha256_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut table_rows_summary: Vec<serde_json::Value> = Vec::new();
+    let mut csv_files_count = 0usize;
+    let mut db_files_count = 0usize;
+
+    let db_dir = paths.profile_db_dir(module_id, profile_id);
+    if let Ok(entries) = fs::read_dir(&db_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("db") || !p.is_file() {
+                continue;
+            }
+            let alias = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("db")
+                .to_string();
+            let db_copy_path = db_out.join(format!("{alias}.db"));
+            let raw_db = fs::read(&p)
+                .map_err(|_| HostError::backend("No se pudo leer base SQLite para auditoría."))?;
+            crate::plugins::write_file_atomic(&db_copy_path, &raw_db)?;
+            sha256_map.insert(format!("db/{alias}.db"), sha256_hex(&raw_db));
+            db_files_count += 1;
+
+            let Ok(conn) = Connection::open_with_flags(
+                &p,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) else {
+                continue;
+            };
+            let tables: Vec<String> = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+                .ok()
+                .and_then(|mut st| {
+                    st.query_map([], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
+
+            for tbl in tables {
+                if !tbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    continue;
+                }
+                let Ok(mut st) = conn.prepare(&format!("SELECT * FROM \"{tbl}\"")) else {
+                    continue;
+                };
+                let cols: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
+                let mut csv_lines = Vec::new();
+                csv_lines.push(
+                    cols.iter()
+                        .map(|c| csv_escape_cell(c))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+                let mut row_count = 0usize;
+                if let Ok(mut rows) = st.query([]) {
+                    while let Ok(Some(row)) = rows.next() {
+                        row_count += 1;
+                        let mut cells = Vec::with_capacity(cols.len());
+                        for idx in 0..cols.len() {
+                            let s = match row.get_ref_unwrap(idx) {
+                                ValueRef::Null => String::new(),
+                                ValueRef::Integer(i) => i.to_string(),
+                                ValueRef::Real(f) => f.to_string(),
+                                ValueRef::Text(b) => String::from_utf8_lossy(b).to_string(),
+                                ValueRef::Blob(b) => format!("<blob {} B>", b.len()),
+                            };
+                            cells.push(csv_escape_cell(&s));
+                        }
+                        csv_lines.push(cells.join(","));
+                    }
+                }
+                let csv_bytes = format!("{}\n", csv_lines.join("\n")).into_bytes();
+                let csv_name = format!("{alias}__{tbl}.csv");
+                crate::plugins::write_file_atomic(&csv_out.join(&csv_name), &csv_bytes)?;
+                sha256_map.insert(format!("csv/{csv_name}"), sha256_hex(&csv_bytes));
+                csv_files_count += 1;
+                table_rows_summary.push(serde_json::json!([
+                    alias,
+                    tbl,
+                    row_count,
+                    format!("csv/{csv_name}")
+                ]));
+            }
+        }
+    }
+
+    let now_iso = chrono::Utc::now().to_rfc3339();
+    let pdf_data = serde_json::json!({
+        "title": format!("Resumen de Auditoría — {module_id}"),
+        "subtitle": format!("Perfil: {profile_id} · Generado: {now_iso}"),
+        "columns": ["Base SQLite", "Tabla", "Registros", "Archivo CSV"],
+        "rows": table_rows_summary,
+    });
+    let pdf_opts = crate::plugins::typst_pdf::ExportPdfOptions {
+        title: format!("Auditoría {module_id} ({profile_id})"),
+        paper: "a4".to_string(),
+        pdf_standard: "a-2b".to_string(),
+        ..Default::default()
+    };
+    let mut pdf_generated = false;
+    if let Ok(doc) = crate::plugins::typst_pdf::compile_document(
+        "@platform/table:1.0",
+        &pdf_data,
+        &pdf_opts,
+        profile_id,
+        None,
+        None,
+        None,
+        None,
+        vec![],
+        false,
+        crate::plugins::typst_pdf::MAX_TYPST_JSON_BYTES,
+    ) {
+        if let Ok(pdf_bytes) = crate::plugins::typst_pdf::export_pdf_bytes(&doc, "a-2b") {
+            let pdf_path = dest_dir.join("RESUMEN-AUDITORIA.pdf");
+            crate::plugins::write_file_atomic(&pdf_path, &pdf_bytes)?;
+            sha256_map.insert("RESUMEN-AUDITORIA.pdf".into(), sha256_hex(&pdf_bytes));
+            pdf_generated = true;
+        }
+    }
+
+    let readme = format!(
+        "# Entrega de Auditoría (Solo Lectura)\n\n\
+         - **Aplicación:** `{module_id}`\n\
+         - **Perfil:** `{profile_id}`\n\
+         - **Generado:** `{now_iso}`\n\
+         - **Bases SQLite copiadas:** {db_files_count}\n\
+         - **Tablas exportadas a CSV:** {csv_files_count}\n\
+         - **Resumen PDF/A-2b:** {}\n\n\
+         Verificá la integridad de cada archivo contra `manifest-auditoria.json`.\n",
+        if pdf_generated {
+            "`RESUMEN-AUDITORIA.pdf`"
+        } else {
+            "No disponible"
+        }
+    );
+    crate::plugins::write_file_atomic(&dest_dir.join("LEEME-AUDITORIA.md"), readme.as_bytes())?;
+    sha256_map.insert("LEEME-AUDITORIA.md".into(), sha256_hex(readme.as_bytes()));
+
+    let manifest = serde_json::json!({
+        "format": "paltaforma-audit-bundle-v1",
+        "module_id": module_id,
+        "profile_id": profile_id,
+        "created_at": now_iso,
+        "db_files": db_files_count,
+        "csv_files": csv_files_count,
+        "pdf_generated": pdf_generated,
+        "sha256": sha256_map,
+    });
+    let man_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|_| HostError::backend("No se pudo serializar manifest-auditoria.json."))?;
+    crate::plugins::write_file_atomic(&dest_dir.join("manifest-auditoria.json"), &man_bytes)?;
+
+    Ok(manifest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,5 +2049,17 @@ mod tests {
         .unwrap();
         assert_eq!(merge_res["merged"], true);
         assert_eq!(merge_res["total_inserted"], 2);
+
+        // Fase 8 #373: Export read-only audit bundle (DB + CSVs + PDF + manifest)
+        let audit_dir = dir.path().join("auditoria_2026");
+        let audit_res =
+            export_audit_readonly_bundle(&paths, mod_id, DEFAULT_PROFILE_ID, &audit_dir).unwrap();
+        assert_eq!(audit_res["db_files"], 1);
+        assert_eq!(audit_res["csv_files"], 1);
+        assert_eq!(audit_res["pdf_generated"], true);
+        assert!(audit_dir.join("db/principal.db").is_file());
+        assert!(audit_dir.join("csv/principal__mov.csv").is_file());
+        assert!(audit_dir.join("RESUMEN-AUDITORIA.pdf").is_file());
+        assert!(audit_dir.join("manifest-auditoria.json").is_file());
     }
 }
