@@ -546,6 +546,66 @@ export function createMarkdownEditorControl(
     syncPreview();
   };
 
+  // Fase 5 #216: In-session recent draft history snapshots (up to 10) to recover lost paragraphs
+  interface DraftRevision {
+    at: string;
+    value: string;
+    words: number;
+  }
+  const sessionDrafts: DraftRevision[] = [];
+  let draftListEl: HTMLElement | null = null;
+  let draftCountBadge: HTMLElement | null = null;
+
+  const renderDraftHistoryMenu = () => {
+    if (!draftListEl) return;
+    draftListEl.replaceChildren();
+    if (draftCountBadge) {
+      draftCountBadge.textContent = sessionDrafts.length > 0 ? ` (${sessionDrafts.length})` : "";
+    }
+    if (sessionDrafts.length === 0) {
+      const empty = doc.createElement("span");
+      empty.className = "muted";
+      empty.textContent = "Todavía no hay borradores previos en esta sesión.";
+      draftListEl.appendChild(empty);
+      return;
+    }
+    for (let i = sessionDrafts.length - 1; i >= 0; i -= 1) {
+      const rev = sessionDrafts[i];
+      const itemBtn = doc.createElement("button");
+      itemBtn.type = "button";
+      itemBtn.className = "btn btn-sm btn-ghost md-draft-item";
+      const snippet = rev.value.replace(/\s+/g, " ").trim().slice(0, 38) || "(vacío)";
+      itemBtn.textContent = `${rev.at} · ${rev.words} pal. · ${snippet}`;
+      itemBtn.addEventListener("click", () => {
+        pushUndoSnapshot();
+        textarea.value = rev.value;
+        onContentChanged();
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      draftListEl.appendChild(itemBtn);
+    }
+  };
+
+  const recordSessionDraft = (force = false) => {
+    const cur = textarea.value;
+    const last = sessionDrafts[sessionDrafts.length - 1];
+    if (last && last.value === cur) return;
+    // Save when significant delta (>= 20 chars changed) or forced
+    if (!force && last && Math.abs(cur.length - last.value.length) < 20) return;
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    const ss = String(now.getSeconds()).padStart(2, "0");
+    sessionDrafts.push({
+      at: `${hh}:${mm}:${ss}`,
+      value: cur,
+      words: countWords(cur),
+    });
+    if (sessionDrafts.length > 10) sessionDrafts.shift();
+    renderDraftHistoryMenu();
+  };
+  recordSessionDraft(true);
+
   // Fase 4 #166: Undo/redo history stack preserving clean Ctrl+Z / Ctrl+Y across toolbar actions
   interface EditorSnapshot {
     value: string;
@@ -683,6 +743,24 @@ export function createMarkdownEditorControl(
   );
   tablePickerWrap.append(tableSum, tablePop);
   toolbar.appendChild(tablePickerWrap);
+
+  // Fase 5 #216: In-session draft revisions dropdown
+  const draftsWrap = doc.createElement("details");
+  draftsWrap.className = "md-drafts-picker";
+  const draftsSum = doc.createElement("summary");
+  draftsSum.className = "btn btn-sm";
+  draftsSum.title = "Recuperar borradores recientes de esta sesión";
+  draftsSum.append(doc.createTextNode("Borradores"));
+  draftCountBadge = doc.createElement("span");
+  draftsSum.appendChild(draftCountBadge);
+  draftListEl = doc.createElement("div");
+  draftListEl.className = "md-drafts-popover stack";
+  draftsWrap.append(draftsSum, draftListEl);
+  renderDraftHistoryMenu();
+  toolbar.appendChild(draftsWrap);
+
+  textarea.addEventListener("input", () => recordSessionDraft(false));
+  textarea.addEventListener("blur", () => recordSessionDraft(true));
 
   const spacer = doc.createElement("span");
   spacer.className = "toolbar-spacer";

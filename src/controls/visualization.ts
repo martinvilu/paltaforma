@@ -32,6 +32,7 @@ export interface KpiCardItem {
   delta?: string;
   trend?: "up" | "down" | "flat";
   tone?: "neutral" | "positive" | "negative" | "warning";
+  sparkline?: number[];
 }
 
 export function renderKpiCards(doc: Document, items: KpiCardItem[]): HTMLElement {
@@ -82,6 +83,42 @@ export function renderKpiCards(doc: Document, items: KpiCardItem[]): HTMLElement
       delta.className = `kpi-delta trend-${inferredTrend}`;
       delta.textContent = item.delta ? `${arrow} ${item.delta}` : arrow;
       card.appendChild(delta);
+    }
+    // Fase 5 #218: Compact inline SVG sparkline inside KPI card
+    if (Array.isArray(item.sparkline) && item.sparkline.length >= 2) {
+      const nums = item.sparkline.map(Number).filter(Number.isFinite);
+      if (nums.length >= 2) {
+        const w = 112;
+        const h = 28;
+        const pad = 3;
+        const min = Math.min(...nums);
+        const max = Math.max(...nums);
+        const span = max - min || 1;
+        const pts = nums
+          .map((v, idx) => {
+            const x = pad + ((w - pad * 2) * idx) / (nums.length - 1);
+            const y = h - pad - ((v - min) / span) * (h - pad * 2);
+            return `${x.toFixed(1)},${y.toFixed(1)}`;
+          })
+          .join(" ");
+        const spark = svgEl(doc, "svg", {
+          viewBox: `0 0 ${w} ${h}`,
+          class: "kpi-sparkline",
+          role: "img",
+          "aria-label": `Evolución de ${item.label} (${nums.length} puntos)`,
+        });
+        spark.appendChild(
+          svgEl(doc, "polyline", {
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": 1.8,
+            "stroke-linecap": "round",
+            "stroke-linejoin": "round",
+            points: pts,
+          })
+        );
+        card.appendChild(spark);
+      }
     }
     grid.appendChild(card);
   }
@@ -139,6 +176,12 @@ export interface ScatterPoint {
   color?: string;
 }
 
+export interface ChartAnnotation {
+  index?: number;
+  label?: string;
+  text: string;
+}
+
 export interface ChartSpec {
   chart_type:
     | "bar"
@@ -163,6 +206,7 @@ export interface ChartSpec {
   line_label?: string;
   points?: ScatterPoint[];
   series?: StackedSeries[];
+  annotations?: ChartAnnotation[];
 }
 
 export interface ChartRenderOptions {
@@ -991,6 +1035,40 @@ export function renderChart(
         xLbl.textContent = p.d.label;
         svg.appendChild(xLbl);
       }
+
+      // Fase 5 #219: Event/milestone textual annotations on specific X dates/labels
+      if (Array.isArray(spec.annotations) && spec.annotations.length > 0) {
+        for (const ann of spec.annotations) {
+          const targetPt =
+            typeof ann.index === "number"
+              ? points[ann.index]
+              : ann.label
+                ? points.find((pt) => pt.d.label === ann.label)
+                : undefined;
+          if (!targetPt) continue;
+          svg.appendChild(
+            svgEl(doc, "line", {
+              x1: targetPt.x,
+              y1: padT,
+              x2: targetPt.x,
+              y2: padT + plotH,
+              stroke: CHART_PALETTE[5],
+              "stroke-width": 1.3,
+              "stroke-dasharray": "3 3",
+              class: "chart-annotation-line",
+            })
+          );
+          const annLbl = svgEl(doc, "text", {
+            x: Math.min(width - padR - 4, Math.max(padL + 4, targetPt.x)),
+            y: padT + 10,
+            "text-anchor": "middle",
+            fill: CHART_PALETTE[5],
+            class: "chart-annotation-label chart-axis-label",
+          });
+          annLbl.textContent = ann.text;
+          svg.appendChild(annLbl);
+        }
+      }
     } else if (visibleItems.length > 0) {
       // Vertical bar chart
       const slotW = plotW / visibleItems.length;
@@ -1277,6 +1355,7 @@ export interface TableColumnDef {
   align?: "left" | "right" | "center";
   summary?: "sum" | "avg";
   badge_map?: Record<string, "positive" | "warning" | "danger" | "neutral">;
+  masked?: boolean;
 }
 
 export interface RowStyleRule {
@@ -1292,6 +1371,7 @@ export interface RowActionSpec {
   action: string;
   id_column?: number;
   tone?: "default" | "primary" | "danger";
+  confirm?: boolean;
 }
 
 export interface SortableTableOptions {
@@ -1794,6 +1874,37 @@ export function renderSortableTable(
       status.textContent = `CSV exportado (${lines.length - 1} filas)`;
     });
     toolsRight.appendChild(btnExportCsv);
+
+    // Fase 5 #215: Export/copy visible filtered rows as a GFM Markdown table
+    const btnExportMd = doc.createElement("button");
+    btnExportMd.type = "button";
+    btnExportMd.className = "btn btn-sm";
+    btnExportMd.textContent = "Copiar Markdown";
+    btnExportMd.title = "Copiar la tabla visible en formato Markdown";
+    btnExportMd.addEventListener("click", async () => {
+      const visibleColIdxs = colDefs.map((_, i) => i).filter((i) => !hiddenCols.has(i));
+      const escMd = (s: string) => s.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+      const hdr = `| ${visibleColIdxs.map((i) => escMd(colDefs[i].label)).join(" | ")} |`;
+      const sep = `| ${visibleColIdxs.map(() => "---").join(" | ")} |`;
+      const body = visibleRowIndices.map((rIdx) => {
+        const rawRow = rows[rIdx] ?? [];
+        return `| ${visibleColIdxs
+          .map((i) => {
+            const c = colDefs[i];
+            const txt = formatCellValue(rawRow[i], c);
+            return escMd(c.masked ? maskSensitiveValue(txt) : txt);
+          })
+          .join(" | ")} |`;
+      });
+      const md = `${[hdr, sep, ...body].join("\n")}\n`;
+      await copyTextSafe(md, opts?.onCopy);
+      status.textContent = `Tabla Markdown copiada (${body.length} filas)`;
+      btnExportMd.textContent = "Markdown copiado ✓";
+      setTimeout(() => {
+        btnExportMd.textContent = "Copiar Markdown";
+      }, 1500);
+    });
+    toolsRight.appendChild(btnExportMd);
   }
 
   // Fase 4 #164: Sticky first column toggle for wide tables with horizontal scroll
@@ -1918,6 +2029,28 @@ export function renderSortableTable(
                 : "• ";
         badge.textContent = `${sym}${formatted}`;
         td.appendChild(badge);
+      } else if (col.masked && formatted && formatted !== "-") {
+        // Fase 5 #212: Privacy mask for sensitive columns (CUIT, CBU, phone) with reveal toggle
+        let revealed = false;
+        const maskedStr = maskSensitiveValue(formatted);
+        const span = doc.createElement("span");
+        span.className = "masked-cell-value";
+        span.textContent = maskedStr;
+        const eyeBtn = doc.createElement("button");
+        eyeBtn.type = "button";
+        eyeBtn.className = "btn btn-sm btn-ghost masked-toggle-btn";
+        eyeBtn.textContent = "👁";
+        eyeBtn.title = "Mostrar u ocultar valor sensible";
+        eyeBtn.setAttribute("aria-label", `Revelar ${col.label}`);
+        eyeBtn.setAttribute("aria-pressed", "false");
+        eyeBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          revealed = !revealed;
+          span.textContent = revealed ? formatted : maskedStr;
+          eyeBtn.setAttribute("aria-pressed", revealed ? "true" : "false");
+          eyeBtn.textContent = revealed ? "🙈" : "👁";
+        });
+        td.append(span, eyeBtn);
       } else {
         td.textContent = formatted;
       }
@@ -1983,7 +2116,27 @@ export function renderSortableTable(
             ? "btn btn-sm btn-primary"
             : "btn btn-sm";
       b.textContent = act.label;
+      let armed = false;
+      let armTimer: ReturnType<typeof setTimeout> | null = null;
+      const disarm = () => {
+        armed = false;
+        b.textContent = act.label;
+        b.removeAttribute("data-confirm-armed");
+        if (armTimer) {
+          clearTimeout(armTimer);
+          armTimer = null;
+        }
+      };
       b.addEventListener("click", () => {
+        // Fase 5 #211: Inline 2-click confirmation for destructive row actions (`confirm: true`)
+        if (act.confirm && !armed) {
+          armed = true;
+          b.textContent = `¿Confirmar ${act.label}?`;
+          b.setAttribute("data-confirm-armed", "true");
+          armTimer = setTimeout(disarm, 4500);
+          return;
+        }
+        disarm();
         const idCol = act.id_column ?? 0;
         const rowMap: Record<string, unknown> = {};
         colDefs.forEach((c, idx) => {
@@ -2237,9 +2390,129 @@ export function renderSortableTable(
   return wrapper;
 }
 
+function maskSensitiveValue(raw: string): string {
+  const s = raw.trim();
+  if (s.length <= 4) return "••••";
+  return `•••• ${s.slice(-4)}`;
+}
+
+/**
+ * Fase 5 #217: Visual line-by-line diff renderer for comparing two Markdown/text versions.
+ */
+export function renderMarkdownDiff(
+  doc: Document,
+  beforeText: string,
+  afterText: string,
+  opts?: { beforeLabel?: string; afterLabel?: string }
+): HTMLElement {
+  const wrap = doc.createElement("div");
+  wrap.className = "diff-viewer";
+
+  const a = beforeText.replace(/\r\n/g, "\n").split("\n");
+  const b = afterText.replace(/\r\n/g, "\n").split("\n");
+  const m = a.length;
+  const n = b.length;
+
+  // Bounded LCS table (fallback to simple positional diff if huge)
+  const ops: Array<{ kind: "eq" | "del" | "add"; text: string }> = [];
+  if (m * n <= 160_000) {
+    const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+    for (let i = m - 1; i >= 0; i -= 1) {
+      for (let j = n - 1; j >= 0; j -= 1) {
+        dp[i][j] = a[i] === b[j] ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (a[i] === b[j]) {
+        ops.push({ kind: "eq", text: a[i] });
+        i += 1;
+        j += 1;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ kind: "del", text: a[i] });
+        i += 1;
+      } else {
+        ops.push({ kind: "add", text: b[j] });
+        j += 1;
+      }
+    }
+    while (i < m) ops.push({ kind: "del", text: a[i++] });
+    while (j < n) ops.push({ kind: "add", text: b[j++] });
+  } else {
+    const maxL = Math.max(m, n);
+    for (let k = 0; k < maxL; k += 1) {
+      if (a[k] === b[k]) ops.push({ kind: "eq", text: a[k] ?? "" });
+      else {
+        if (k < m) ops.push({ kind: "del", text: a[k] });
+        if (k < n) ops.push({ kind: "add", text: b[k] });
+      }
+    }
+  }
+
+  const added = ops.filter((o) => o.kind === "add").length;
+  const removed = ops.filter((o) => o.kind === "del").length;
+  const head = doc.createElement("div");
+  head.className = "diff-header inline-actions";
+  const lbl = doc.createElement("span");
+  lbl.className = "muted";
+  lbl.textContent = `${opts?.beforeLabel ?? "Anterior"} → ${opts?.afterLabel ?? "Actual"} · +${added} / -${removed} línea(s)`;
+  head.appendChild(lbl);
+  wrap.appendChild(head);
+
+  const pre = doc.createElement("div");
+  pre.className = "diff-lines";
+  pre.setAttribute("role", "region");
+  pre.setAttribute("aria-label", "Comparación de cambios");
+  for (const op of ops) {
+    const line = doc.createElement("div");
+    line.className = `diff-line diff-${op.kind}`;
+    const prefix = op.kind === "add" ? "+ " : op.kind === "del" ? "- " : "  ";
+    line.textContent = `${prefix}${op.text}`;
+    pre.appendChild(line);
+  }
+  wrap.appendChild(pre);
+  return wrap;
+}
+
+/**
+ * Fase 5 #220: Generates a clean plain-text executive summary of a dashboard block.
+ */
+export function buildDashboardTextSummary(block: any): string {
+  const lines: string[] = [];
+  if (block?.title) lines.push(String(block.title), "=".repeat(Math.min(48, String(block.title).length)));
+  for (const child of block?.blocks ?? []) {
+    if (!child) continue;
+    if (child.title) lines.push("", `## ${child.title}`);
+    if (child.type === "cards") {
+      for (const it of child.items ?? []) {
+        const d = it.delta ? ` (${it.delta})` : "";
+        lines.push(`- ${it.label}: ${it.value}${d}`);
+      }
+    } else if (child.type === "key_value") {
+      for (const it of child.items ?? []) {
+        lines.push(`- ${it.label}: ${it.value ?? "-"}`);
+      }
+    } else if (child.type === "table") {
+      const cols = (child.columns ?? []).map((c: any) => (typeof c === "string" ? c : c.label));
+      const rows = child.rows ?? [];
+      lines.push(`Tabla (${rows.length} fila(s)): ${cols.join(" | ")}`);
+      for (const r of rows.slice(0, 5)) {
+        lines.push(`  • ${(r ?? []).join(" | ")}`);
+      }
+    } else if (child.type === "chart") {
+      const pts = child.data ?? [];
+      for (const p of pts.slice(0, 8)) {
+        lines.push(`- ${p.label}: ${p.value}${child.unit ? ` ${child.unit}` : ""}`);
+      }
+    }
+  }
+  return lines.join("\n").trim();
+}
+
 /**
  * Renders any visualization block (`cards`, `key_value`, `chart`, `progress_list`,
- * `timeline`, `markdown`, `table`, or composite `dashboard`).
+ * `timeline`, `markdown`, `table`, `diff`, or composite `dashboard`).
  */
 export function renderVisualizationBlock(
   doc: Document,
@@ -2299,7 +2572,33 @@ export function renderVisualizationBlock(
         )
       );
       break;
+    case "diff":
+      section.appendChild(
+        renderMarkdownDiff(doc, String(block.before ?? ""), String(block.after ?? ""), {
+          beforeLabel: block.before_label ? String(block.before_label) : undefined,
+          afterLabel: block.after_label ? String(block.after_label) : undefined,
+        })
+      );
+      break;
     case "dashboard": {
+      // Fase 5 #220: Automatic plain-text dashboard summary copy button
+      const dashTools = doc.createElement("div");
+      dashTools.className = "inline-actions dashboard-tools";
+      const btnCopySummary = doc.createElement("button");
+      btnCopySummary.type = "button";
+      btnCopySummary.className = "btn btn-sm";
+      btnCopySummary.textContent = "Copiar resumen";
+      btnCopySummary.addEventListener("click", async () => {
+        const text = buildDashboardTextSummary(block);
+        await copyTextSafe(text, tableOpts?.onCopy);
+        btnCopySummary.textContent = "Resumen copiado ✓";
+        setTimeout(() => {
+          btnCopySummary.textContent = "Copiar resumen";
+        }, 1500);
+      });
+      dashTools.appendChild(btnCopySummary);
+      section.appendChild(dashTools);
+
       const grid = doc.createElement("div");
       grid.className = "dashboard-stack";
       for (const child of block.blocks ?? []) {

@@ -1514,6 +1514,47 @@ export function renderDeclarativeForm(
       }
     }
 
+    // Fase 5 #213: Declarative cross-field validation (`x-greater-than`, `x-matches`)
+    for (const [key, prop] of Object.entries(properties)) {
+      const container = fieldContainers.get(key);
+      if (container && container.el.hidden) continue;
+      if (fieldErrorEls.get(key)?.textContent) continue; // already has per-field error
+
+      const val = payload[key];
+      const gtTarget = typeof prop["x-greater-than"] === "string" ? prop["x-greater-than"] : null;
+      if (gtTarget && gtTarget in payload) {
+        const other = payload[gtTarget];
+        const targetLabel = String(properties[gtTarget]?.title ?? gtTarget);
+        const bothPresent =
+          val !== "" &&
+          val !== null &&
+          val !== undefined &&
+          other !== "" &&
+          other !== null &&
+          other !== undefined;
+        if (bothPresent) {
+          const isNumeric = typeof val === "number" || typeof other === "number";
+          const failed = isNumeric
+            ? Number(val) < Number(other)
+            : String(val).localeCompare(String(other)) < 0;
+          if (failed) {
+            setFieldError(key, `Debe ser mayor o igual que «${targetLabel}».`);
+            if (!firstInvalidKey) firstInvalidKey = key;
+          }
+        }
+      }
+
+      const matchTarget = typeof prop["x-matches"] === "string" ? prop["x-matches"] : null;
+      if (matchTarget && matchTarget in payload) {
+        const other = payload[matchTarget];
+        const targetLabel = String(properties[matchTarget]?.title ?? matchTarget);
+        if (String(val ?? "") !== String(other ?? "")) {
+          setFieldError(key, `Debe coincidir exactamente con «${targetLabel}».`);
+          if (!firstInvalidKey) firstInvalidKey = key;
+        }
+      }
+    }
+
     if (firstInvalidKey) {
       fieldInputEls.get(firstInvalidKey)?.focus();
       return;
