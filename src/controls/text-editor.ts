@@ -1252,6 +1252,28 @@ export function createMarkdownEditorControl(
   textarea.addEventListener("click", centerActiveLine);
   toolbar.appendChild(btnTypewriter);
 
+  // Fase 9 #419: Quick download of Markdown draft as local `.md` file
+  const btnDownloadMd = doc.createElement("button");
+  btnDownloadMd.type = "button";
+  btnDownloadMd.className = "btn btn-sm md-download-btn";
+  btnDownloadMd.textContent = "Descargar .md";
+  btnDownloadMd.title = "Guardar una copia local de este borrador Markdown (.md)";
+  btnDownloadMd.addEventListener("click", () => {
+    const safeName = `${name.replace(/[^a-z0-9_-]+/gi, "-").toLowerCase() || "borrador"}.md`;
+    const blob = new Blob([textarea.value], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = doc.createElement("a");
+    a.href = url;
+    a.download = safeName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    btnDownloadMd.textContent = ".md descargado ✓";
+    setTimeout(() => {
+      btnDownloadMd.textContent = "Descargar .md";
+    }, 1500);
+  });
+  toolbar.appendChild(btnDownloadMd);
+
   // Fase 7 #316: Personal text snippets menu + slash `/` trigger
   const snippetsWrap = doc.createElement("details");
   snippetsWrap.className = "md-snippets-picker";

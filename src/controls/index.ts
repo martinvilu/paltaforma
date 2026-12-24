@@ -12,8 +12,13 @@ export {
 export {
   saveFormDraft,
   loadFormDraft,
+  getFormDraftSavedAt,
   clearFormDraft,
   clearAllFormDrafts,
+  setEncryptedSessionDraftsEnabled,
+  isEncryptedSessionDraftsEnabled,
+  saveEncryptedSessionDraft,
+  loadEncryptedSessionDraft,
 } from "./drafts";
 export {
   renderSafeMarkdown,

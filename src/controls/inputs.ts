@@ -8,7 +8,12 @@
  * - #24 Keyboard form submission via Ctrl+Enter / Cmd+Enter from any input or editor
  */
 
-import { clearFormDraft, loadFormDraft, saveFormDraft } from "./drafts";
+import {
+  clearFormDraft,
+  getFormDraftSavedAt,
+  loadFormDraft,
+  saveFormDraft,
+} from "./drafts";
 import {
   createCodeEditorControl,
   createMarkdownEditorControl,
@@ -388,6 +393,36 @@ export function renderDeclarativeForm(
   draftNotice.textContent = "Borrador restaurado automáticamente de esta sesión.";
   draftNotice.hidden = !restoredDraft;
 
+  // Fase 9 #411: Live "Borrador guardado hace X s" status badge when session draft is active
+  const draftAgeBadge = doc.createElement("div");
+  draftAgeBadge.className = "draft-saved-indicator muted";
+  draftAgeBadge.setAttribute("aria-live", "polite");
+  draftAgeBadge.hidden = true;
+  let draftAgeTimer: ReturnType<typeof setInterval> | null = null;
+
+  const updateDraftAgeText = () => {
+    if (!draftKey) return;
+    const savedAt = getFormDraftSavedAt(draftKey);
+    if (!savedAt) {
+      draftAgeBadge.hidden = true;
+      return;
+    }
+    const secs = Math.max(0, Math.floor((Date.now() - savedAt) / 1000));
+    draftAgeBadge.textContent =
+      secs < 2
+        ? "Borrador guardado recién ✓"
+        : secs < 60
+          ? `Borrador guardado hace ${secs} s`
+          : `Borrador guardado hace ${Math.floor(secs / 60)} min`;
+    draftAgeBadge.hidden = false;
+  };
+  if (draftKey && restoredDraft) {
+    updateDraftAgeText();
+  }
+  if (draftKey) {
+    draftAgeTimer = setInterval(updateDraftAgeText, 1000);
+  }
+
   // Fase 8 #361: Clickable error summary at top of form when validation fails
   const errorSummary = doc.createElement("div");
   errorSummary.className = "form-error-summary";
@@ -395,7 +430,7 @@ export function renderDeclarativeForm(
   errorSummary.tabIndex = -1;
   errorSummary.hidden = true;
 
-  form.append(errorSummary, draftNotice, fieldsRoot);
+  form.append(errorSummary, draftNotice, draftAgeBadge, fieldsRoot);
 
   const persistDraft = () => {
     if (!draftKey) return;
@@ -406,6 +441,7 @@ export function renderDeclarativeForm(
       if (reader) snap[key] = reader();
     }
     saveFormDraft(draftKey, snap);
+    updateDraftAgeText();
   };
 
   const setFieldError = (key: string, message: string | null) => {
@@ -1703,6 +1739,80 @@ export function renderDeclarativeForm(
         currentSeg = schemaDefault;
         renderSeg();
       });
+    } else if (xui === "json-viewer") {
+      // Fase 9 #415: Read-only collapsible JSON inspector built with safe DOM nodes (no innerHTML)
+      let currentJsonVal: unknown =
+        initialOverride !== undefined ? initialOverride : prop.default ?? {};
+      const viewerWrap = doc.createElement("div");
+      viewerWrap.id = inputId;
+      viewerWrap.className = "json-viewer";
+      viewerWrap.setAttribute("role", "region");
+      viewerWrap.setAttribute("aria-label", title);
+
+      const renderJsonNode = (val: unknown, nodeKey?: string, depth = 0): HTMLElement => {
+        if (val !== null && typeof val === "object") {
+          const isArr = Array.isArray(val);
+          const entries = isArr
+            ? (val as unknown[]).map((v, i) => [String(i), v] as const)
+            : Object.entries(val as Record<string, unknown>);
+          const det = doc.createElement("details");
+          det.className = "json-viewer-branch";
+          det.open = depth < 2;
+          const sum = doc.createElement("summary");
+          sum.className = "json-viewer-summary";
+          const prefix = nodeKey !== undefined ? `${nodeKey}: ` : "";
+          sum.textContent = isArr
+            ? `${prefix}[${entries.length} elemento(s)]`
+            : `${prefix}{${entries.length} clave(s)}`;
+          det.appendChild(sum);
+          const body = doc.createElement("div");
+          body.className = "json-viewer-children";
+          for (const [k, v] of entries) {
+            body.appendChild(renderJsonNode(v, k, depth + 1));
+          }
+          det.appendChild(body);
+          return det;
+        }
+        const leaf = doc.createElement("div");
+        leaf.className = "json-viewer-leaf";
+        if (nodeKey !== undefined) {
+          const kSpan = doc.createElement("span");
+          kSpan.className = "json-viewer-key";
+          kSpan.textContent = `${nodeKey}: `;
+          leaf.appendChild(kSpan);
+        }
+        const vSpan = doc.createElement("span");
+        vSpan.className = `json-viewer-val json-type-${val === null ? "null" : typeof val}`;
+        vSpan.textContent = typeof val === "string" ? `"${val}"` : String(val);
+        leaf.appendChild(vSpan);
+        return leaf;
+      };
+
+      const redrawJson = () => {
+        viewerWrap.replaceChildren();
+        let parsed = currentJsonVal;
+        if (typeof parsed === "string") {
+          try {
+            parsed = JSON.parse(parsed);
+          } catch {
+            // keep raw string
+          }
+        }
+        viewerWrap.appendChild(renderJsonNode(parsed, undefined, 0));
+      };
+      redrawJson();
+
+      field.appendChild(viewerWrap);
+      fieldInputEls.set(key, viewerWrap);
+      valueReaders.set(key, () => currentJsonVal);
+      valueSetters.set(key, (v) => {
+        currentJsonVal = v;
+        redrawJson();
+      });
+      valueResetters.set(key, () => {
+        currentJsonVal = prop.default ?? {};
+        redrawJson();
+      });
     } else if (xui === "rating") {
       // Fase 7 #312: Accessible keyboard-navigable 1-5 star rating control
       const maxStars = Math.max(
@@ -2367,6 +2477,10 @@ export function renderDeclarativeForm(
   }
 
   const cleanup = async () => {
+    if (draftAgeTimer) {
+      clearInterval(draftAgeTimer);
+      draftAgeTimer = null;
+    }
     disarmReset();
     const handles: string[] = [];
     for (const list of activeFileHandles.values()) {

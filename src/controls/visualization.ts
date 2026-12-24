@@ -192,11 +192,14 @@ export interface ChartSpec {
     | "stacked_bar"
     | "stacked_area"
     | "scatter"
-    | "combo";
+    | "combo"
+    | "waterfall";
   title?: string;
   unit?: string;
   x_label?: string;
   y_label?: string;
+  /** Fase 9 #417: Optional logarithmic Y scale for bar and line charts */
+  scale?: "linear" | "log";
   target?: number;
   target_label?: string;
   current_label?: string;
@@ -324,9 +327,47 @@ export function renderChart(
     return customColor ?? CHART_PALETTE[idx % CHART_PALETTE.length];
   };
 
+  // Fase 9 #418: Direct CSV export button for any chart dataset
+  const attachExportCsvBtn = (headers: string[], csvRows: Array<Array<string | number>>) => {
+    const btnCsv = doc.createElement("button");
+    btnCsv.type = "button";
+    btnCsv.className = "btn btn-sm btn-ghost chart-export-csv-btn";
+    btnCsv.textContent = "Exportar CSV";
+    btnCsv.title = "Descargar los datos de este gráfico en formato CSV";
+    btnCsv.addEventListener("click", () => {
+      const esc = (v: string | number) => {
+        const s = String(v ?? "");
+        return /[",\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const lines = [
+        headers.map(esc).join(","),
+        ...csvRows.map((r) => r.map(esc).join(",")),
+      ];
+      const csvText = lines.join("\n") + "\n";
+      const fileName = `${(spec.title ?? "grafico").toLowerCase().replace(/[^a-z0-9]+/g, "-")}.csv`;
+      if (opts?.onDownloadSvg) {
+        opts.onDownloadSvg(csvText, fileName);
+      } else {
+        const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = doc.createElement("a");
+        a.href = url;
+        a.download = fileName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+      btnCsv.textContent = "CSV exportado ✓";
+      setTimeout(() => {
+        btnCsv.textContent = "Exportar CSV";
+      }, 1500);
+    });
+    headBar.appendChild(btnCsv);
+  };
+
   // Fase 4 #194 & Fase 8 #367: Accessible data table alongside SVG charts + interactive "Ver como tabla" toggle
   let chartTableToggleAdded = false;
   const appendSrChartTable = (headers: string[], tableRows: Array<Array<string | number>>) => {
+    attachExportCsvBtn(headers, tableRows);
     const srTbl = doc.createElement("table");
     srTbl.className = "sr-only chart-sr-table";
     const cap = doc.createElement("caption");
@@ -377,6 +418,121 @@ export function renderChart(
       headBar.appendChild(btnToggleTbl);
     }
   };
+
+  // Fase 9 #416: Waterfall SVG chart for cash flows & income/expense step breakdowns
+  if (spec.chart_type === "waterfall") {
+    const unit = spec.unit ? ` ${spec.unit}` : "";
+    const width = 560;
+    const height = 270;
+    const padL = 58;
+    const padR = 20;
+    const padT = 22;
+    const padB = 38;
+    const plotW = width - padL - padR;
+    const plotH = height - padT - padB;
+    const svg = svgEl(doc, "svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      role: "img",
+      "aria-label": spec.title ?? "Gráfico de cascada",
+      class: "chart-svg chart-waterfall",
+    });
+
+    interface WfStep {
+      label: string;
+      delta: number;
+      start: number;
+      end: number;
+      isTotal: boolean;
+    }
+    const steps: WfStep[] = [];
+    let running = 0;
+    for (const d of data) {
+      const isTotal = Boolean((d as any).is_total);
+      const val = Number(d.value);
+      if (isTotal) {
+        steps.push({ label: d.label, delta: running, start: 0, end: running, isTotal: true });
+      } else {
+        const start = running;
+        running += val;
+        steps.push({ label: d.label, delta: val, start, end: running, isTotal: false });
+      }
+    }
+    const allVals = [0, ...steps.flatMap((s) => [s.start, s.end])];
+    const minV = Math.min(...allVals);
+    const maxV = Math.max(...allVals, minV + 1);
+    const range = maxV - minV || 1;
+    const yOf = (v: number) => padT + plotH - ((v - minV) / range) * plotH;
+
+    // Zero baseline
+    const zeroY = yOf(0);
+    svg.appendChild(
+      svgEl(doc, "line", { x1: padL, y1: zeroY, x2: width - padR, y2: zeroY, class: "chart-axis" })
+    );
+    const slotW = plotW / Math.max(1, steps.length);
+    const barW = Math.max(14, Math.min(46, slotW * 0.6));
+
+    steps.forEach((st, idx) => {
+      const x = padL + idx * slotW + (slotW - barW) / 2;
+      const yTop = yOf(Math.max(st.start, st.end));
+      const yBot = yOf(Math.min(st.start, st.end));
+      const h = Math.max(2, yBot - yTop);
+      const fill = st.isTotal
+        ? CHART_PALETTE[0]
+        : st.delta >= 0
+          ? "#2d6a4f"
+          : "#b42318";
+      const tip = st.isTotal
+        ? `${st.label}: ${st.end}${unit} (acumulado)`
+        : `${st.label}: ${st.delta >= 0 ? "+" : ""}${st.delta}${unit} (saldo ${st.end}${unit})`;
+      const rect = svgEl(doc, "rect", {
+        x,
+        y: yTop,
+        width: barW,
+        height: h,
+        rx: 3,
+        fill,
+        class: "chart-bar chart-waterfall-bar",
+      });
+      rect.addEventListener("mouseenter", () => showTip(tip));
+      rect.addEventListener("mouseleave", hideTip);
+      const t = svgEl(doc, "title");
+      t.textContent = tip;
+      rect.appendChild(t);
+      svg.appendChild(rect);
+
+      // Dashed connector to next bar
+      if (idx + 1 < steps.length) {
+        const nextX = padL + (idx + 1) * slotW + (slotW - barW) / 2;
+        const connY = yOf(st.end);
+        svg.appendChild(
+          svgEl(doc, "line", {
+            x1: x + barW,
+            y1: connY,
+            x2: nextX,
+            y2: connY,
+            stroke: "var(--border)",
+            "stroke-dasharray": "3 3",
+          })
+        );
+      }
+
+      const xLbl = svgEl(doc, "text", {
+        x: x + barW / 2,
+        y: height - 10,
+        "text-anchor": "middle",
+        class: "chart-axis-label",
+      });
+      xLbl.textContent = st.label;
+      svg.appendChild(xLbl);
+    });
+
+    card.append(svg, tooltip);
+    appendSrChartTable(
+      ["Etiqueta", "Variación", "Saldo"],
+      steps.map((s) => [s.label, s.isTotal ? "Total" : s.delta, s.end])
+    );
+    return card;
+  }
 
   // Fase 4 #169: Scatter chart (X vs Y correlation)
   if (spec.chart_type === "scatter") {
@@ -1033,13 +1189,24 @@ export function renderChart(
       1
     );
 
+    const isLogScale = spec.scale === "log";
+    const scaleRatio = (rawVal: number): number => {
+      const clamped = Math.max(0, rawVal);
+      if (!isLogScale) return clamped / maxVal;
+      const maxLog = Math.log10(maxVal + 1) || 1;
+      return Math.log10(clamped + 1) / maxLog;
+    };
+
     // Horizontal guide lines
     for (let step = 0; step <= 4; step++) {
       const y = padT + (plotH * step) / 4;
       svg.appendChild(
         svgEl(doc, "line", { x1: padL, y1: y, x2: width - padR, y2: y, class: "chart-grid" })
       );
-      const labelVal = Math.round(maxVal * (1 - step / 4));
+      const frac = 1 - step / 4;
+      const labelVal = isLogScale
+        ? Math.round(Math.pow(10, Math.log10(maxVal + 1) * frac) - 1)
+        : Math.round(maxVal * frac);
       const txt = svgEl(doc, "text", {
         x: padL - 6,
         y: y + 4,
@@ -1056,7 +1223,7 @@ export function renderChart(
           visibleItems.length <= 1
             ? padL + plotW / 2
             : padL + (plotW * pos) / (visibleItems.length - 1);
-        const y = padT + plotH - (Math.max(0, d.value) / maxVal) * plotH;
+        const y = padT + plotH - scaleRatio(d.value) * plotH;
         return { x, y, d };
       });
 
@@ -1154,7 +1321,7 @@ export function renderChart(
       const prevSeriesLbl = spec.previous_label ?? "Anterior";
 
       visibleItems.forEach(({ d, idx }, pos) => {
-        const barH = (Math.max(0, d.value) / maxVal) * plotH;
+        const barH = scaleRatio(d.value) * plotH;
         const groupCenterX = padL + pos * slotW + slotW / 2;
         const x = hasComparison ? groupCenterX + 2 : groupCenterX - barW / 2;
         const y = padT + plotH - barH;
@@ -1162,7 +1329,7 @@ export function renderChart(
 
         if (hasComparison && typeof d.previous_value === "number" && Number.isFinite(d.previous_value)) {
           const prevVal = Math.max(0, d.previous_value);
-          const prevH = (prevVal / maxVal) * plotH;
+          const prevH = scaleRatio(prevVal) * plotH;
           const prevX = groupCenterX - barW - 2;
           const prevY = padT + plotH - prevH;
           const pctDelta =
@@ -1272,24 +1439,7 @@ export function renderChart(
         btn.addEventListener("click", () => {
           if (hiddenBars.has(idx)) hiddenBars.delete(idx);
           else hiddenBars.add(idx);
-          // Fase 8 #366: Optional hatch-pattern toggle button for colorblind / B&W printing clarity
-  if (spec.chart_type === "bar") {
-    const btnHatch = doc.createElement("button");
-    btnHatch.type = "button";
-    btnHatch.className = "btn btn-sm btn-ghost chart-hatch-btn";
-    btnHatch.textContent = hatchEnabled ? "Trama ✓" : "Trama";
-    btnHatch.title = "Activar patrones de trama en barras (accesibilidad daltonismo / B&N)";
-    btnHatch.setAttribute("aria-pressed", hatchEnabled ? "true" : "false");
-    btnHatch.addEventListener("click", () => {
-      hatchEnabled = !hatchEnabled;
-      btnHatch.setAttribute("aria-pressed", hatchEnabled ? "true" : "false");
-      btnHatch.textContent = hatchEnabled ? "Trama ✓" : "Trama";
-      drawCartesian();
-    });
-    headBar.appendChild(btnHatch);
-  }
-
-  drawCartesian();
+          drawCartesian();
         });
         li.appendChild(btn);
         legendUl.appendChild(li);
@@ -1315,28 +1465,30 @@ export function renderChart(
         for (const sib of Array.from(zoomBar.querySelectorAll("button"))) {
           sib.setAttribute("aria-pressed", sib === b ? "true" : "false");
         }
-        // Fase 8 #366: Optional hatch-pattern toggle button for colorblind / B&W printing clarity
-  if (spec.chart_type === "bar") {
-    const btnHatch = doc.createElement("button");
-    btnHatch.type = "button";
-    btnHatch.className = "btn btn-sm btn-ghost chart-hatch-btn";
-    btnHatch.textContent = hatchEnabled ? "Trama ✓" : "Trama";
-    btnHatch.title = "Activar patrones de trama en barras (accesibilidad daltonismo / B&N)";
-    btnHatch.setAttribute("aria-pressed", hatchEnabled ? "true" : "false");
-    btnHatch.addEventListener("click", () => {
-      hatchEnabled = !hatchEnabled;
-      btnHatch.setAttribute("aria-pressed", hatchEnabled ? "true" : "false");
-      btnHatch.textContent = hatchEnabled ? "Trama ✓" : "Trama";
-      drawCartesian();
-    });
-    headBar.appendChild(btnHatch);
-  }
-
-  drawCartesian();
+        drawCartesian();
       });
       zoomBar.appendChild(b);
     }
     headBar.appendChild(zoomBar);
+  }
+
+  // Fase 9 #417: Interactive linear/log scale badge & toggle for bar/line charts
+  if (spec.chart_type === "bar" || spec.chart_type === "line") {
+    const btnScale = doc.createElement("button");
+    btnScale.type = "button";
+    btnScale.className = "btn btn-sm btn-ghost chart-scale-btn";
+    const syncScaleBtn = () => {
+      const isLog = spec.scale === "log";
+      btnScale.textContent = isLog ? "Escala: Log" : "Escala: Lineal";
+      btnScale.setAttribute("aria-pressed", isLog ? "true" : "false");
+    };
+    syncScaleBtn();
+    btnScale.addEventListener("click", () => {
+      spec = { ...spec, scale: spec.scale === "log" ? "linear" : "log" };
+      syncScaleBtn();
+      drawCartesian();
+    });
+    headBar.appendChild(btnScale);
   }
 
   // Fase 8 #366: Optional hatch-pattern toggle button for colorblind / B&W printing clarity
@@ -2493,8 +2645,68 @@ export function renderSortableTable(
     toolsRight.appendChild(btnSticky);
   }
 
+  // Fase 9 #413: Quick numeric column statistics panel (min, max, sum, avg, empty)
+  const colStatsBar = doc.createElement("div");
+  colStatsBar.className = "table-col-stats-bar muted";
+  colStatsBar.setAttribute("aria-live", "polite");
+  colStatsBar.hidden = true;
+  const numericColIndices = colDefs
+    .map((c, idx) => {
+      const nums = rows
+        .map((r) => Number(r[idx]))
+        .filter((n) => Number.isFinite(n));
+      return { idx, label: c.label, isNum: c.format === "number" || c.format === "currency" || (rows.length > 0 && nums.length >= Math.ceil(rows.length * 0.6)) };
+    })
+    .filter((x) => x.isNum);
+  if (numericColIndices.length > 0) {
+    const btnStats = doc.createElement("button");
+    btnStats.type = "button";
+    btnStats.className = "btn btn-sm table-col-stats-btn";
+    btnStats.textContent = "Σ Estadísticas";
+    btnStats.setAttribute("aria-pressed", "false");
+    btnStats.addEventListener("click", () => {
+      const nextOpen = colStatsBar.hidden;
+      colStatsBar.hidden = !nextOpen;
+      btnStats.setAttribute("aria-pressed", nextOpen ? "true" : "false");
+      if (nextOpen) {
+        const activeRows = rowRecords.filter((r) => !r.tr.hidden).map((r) => r.row);
+        const parts: string[] = [];
+        for (const nc of numericColIndices) {
+          const vals: number[] = [];
+          let emptyCount = 0;
+          for (const r of activeRows) {
+            const raw = r[nc.idx];
+            if (raw === null || raw === undefined || String(raw).trim() === "") {
+              emptyCount += 1;
+              continue;
+            }
+            const n = Number(raw);
+            if (Number.isFinite(n)) vals.push(n);
+            else emptyCount += 1;
+          }
+          if (vals.length === 0) {
+            parts.push(`${nc.label}: sin números (${emptyCount} vacíos)`);
+          } else {
+            const sum = vals.reduce((a, b) => a + b, 0);
+            const min = Math.min(...vals);
+            const max = Math.max(...vals);
+            const avg = sum / vals.length;
+            const fmt = (x: number) =>
+              new Intl.NumberFormat("es-AR", { maximumFractionDigits: 2 }).format(x);
+            parts.push(
+              `${nc.label} → Mín: ${fmt(min)} · Máx: ${fmt(max)} · Suma: ${fmt(sum)} · Prom: ${fmt(avg)} · Vacíos: ${emptyCount}`
+            );
+          }
+        }
+        colStatsBar.textContent = parts.join("   |   ");
+      }
+    });
+    toolsRight.appendChild(btnStats);
+  }
+
   toolbar.appendChild(toolsRight);
   wrapper.appendChild(toolbar);
+  wrapper.appendChild(colStatsBar);
   if (hasBulk) wrapper.appendChild(bulkBar);
 
   const region = doc.createElement("div");
@@ -2828,6 +3040,17 @@ export function renderSortableTable(
       } else if (e.key === "Enter") {
         e.preventDefault();
         openDetailDrawer(row);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+        // Fase 9 #414: Ctrl+C on focused table row copies it as TSV (unless user selected text manually)
+        const sel = doc.getSelection?.()?.toString() ?? "";
+        if (!sel) {
+          e.preventDefault();
+          const tsv = colDefs
+            .map((c, idx) => formatCellValue(row[idx], c))
+            .join("\t");
+          void copyTextSafe(tsv, opts?.onCopy);
+          status.textContent = "Fila copiada en TSV (Ctrl+C) ✓";
+        }
       } else if (e.key === "Escape" && !drawer.hidden) {
         e.preventDefault();
         drawer.hidden = true;
@@ -3541,8 +3764,13 @@ export function renderVisualizationBlock(
       section.appendChild(dashTools);
 
       const grid = doc.createElement("div");
-      grid.className = "dashboard-stack";
-      for (const child of block.blocks ?? []) {
+      const rawBlocks: any[] = block.blocks ?? [];
+      const chartCount = rawBlocks.filter((b) => b?.type === "chart").length;
+      // Fase 9 #420: Side-by-side 2-column comparison layout for analytical dashboards with 2+ charts
+      const isCompare =
+        block.layout === "compare" || (rawBlocks.length === 2 && chartCount === 2);
+      grid.className = isCompare ? "dashboard-stack dashboard-compare-grid" : "dashboard-stack";
+      for (const child of rawBlocks) {
         const childEl = renderVisualizationBlock(doc, child, tableOpts);
         // Fase 7 #320: Allow pinning a summary block (KPIs / key_value) at the top of the dashboard
         if (child?.pinned === true) {
