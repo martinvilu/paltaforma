@@ -77,13 +77,20 @@ function normalizeSearchStr(s: string): string {
 export interface FilePickerHost {
   pickOpen(extensions?: string[], multiple?: boolean): Promise<PickedFilePayload | PickedFilePayload[] | null>;
   release(fileHandle: string): Promise<void>;
-  previewCsv?(fileHandle: string): Promise<CsvPreviewData | null>;
+  previewCsv?(
+    fileHandle: string,
+    opts?: { delimiter?: string; encoding?: string }
+  ): Promise<CsvPreviewData | null>;
 }
 
 export interface DeclarativeFormOptions {
   draftKey?: string;
   autoFocusFirst?: boolean;
   onDirtyChange?: (dirty: boolean) => void;
+  onAutocomplete?: (
+    action: string,
+    query: string
+  ) => Promise<Array<string | { value: string; label?: string }>>;
   onRegisterDropTarget?: (
     el: HTMLElement,
     accept: string[] | undefined,
@@ -552,22 +559,95 @@ export function renderDeclarativeForm(
       csvPreviewBox.className = "csv-preview-box";
       csvPreviewBox.hidden = true;
 
+      let csvDelimOverride = "auto";
+      let csvEncOverride = "auto";
+
       const renderCsvPreview = async (file: PickedFilePayload | undefined) => {
         csvPreviewBox.replaceChildren();
         csvPreviewBox.hidden = true;
         csvColumnMaps.delete(key);
         if (!file || file.extension !== ".csv" || !fileHost.previewCsv) return;
         try {
-          const prev = await fileHost.previewCsv(file.file_handle);
+          const prev = await fileHost.previewCsv(file.file_handle, {
+            delimiter: csvDelimOverride !== "auto" ? csvDelimOverride : undefined,
+            encoding: csvEncOverride !== "auto" ? csvEncOverride : undefined,
+          });
           if (!prev || prev.headers.length === 0) return;
+
+          // Fase 6 #282: Manual delimiter & encoding selector in CSV preview
+          const controlsRow = doc.createElement("div");
+          controlsRow.className = "csv-preview-controls inline-actions";
+
+          const delimLbl = doc.createElement("label");
+          delimLbl.className = "inline-option";
+          delimLbl.appendChild(doc.createTextNode("Separador:"));
+          const delimSel = doc.createElement("select");
+          delimSel.className = "csv-delim-select";
+          delimSel.setAttribute("aria-label", "Separador CSV");
+          for (const [val, txt] of [
+            ["auto", "Auto"],
+            [",", "Coma (,)"],
+            [";", "Punto y coma (;)"],
+            ["\t", "Tabulación"],
+            ["|", "Barra (|)"],
+          ]) {
+            const opt = doc.createElement("option");
+            opt.value = val;
+            opt.textContent = txt;
+            delimSel.appendChild(opt);
+          }
+          delimSel.value = csvDelimOverride;
+          delimSel.addEventListener("change", () => {
+            csvDelimOverride = delimSel.value;
+            void renderCsvPreview(file);
+          });
+          delimLbl.appendChild(delimSel);
+
+          const encLbl = doc.createElement("label");
+          encLbl.className = "inline-option";
+          encLbl.appendChild(doc.createTextNode("Codificación:"));
+          const encSel = doc.createElement("select");
+          encSel.className = "csv-encoding-select";
+          encSel.setAttribute("aria-label", "Codificación CSV");
+          for (const [val, txt] of [
+            ["auto", "Auto"],
+            ["utf-8", "UTF-8"],
+            ["windows-1252", "Windows-1252"],
+            ["utf-16le", "UTF-16 LE"],
+            ["utf-16be", "UTF-16 BE"],
+          ]) {
+            const opt = doc.createElement("option");
+            opt.value = val;
+            opt.textContent = txt;
+            encSel.appendChild(opt);
+          }
+          encSel.value = csvEncOverride;
+          encSel.addEventListener("change", () => {
+            csvEncOverride = encSel.value;
+            void renderCsvPreview(file);
+          });
+          encLbl.appendChild(encSel);
+
+          controlsRow.append(delimLbl, encLbl);
+          csvPreviewBox.appendChild(controlsRow);
+
           const cap = doc.createElement("div");
           cap.className = "csv-preview-meta muted";
-          const delimLabel = prev.delimiter === ";" ? "punto y coma (;)" : prev.delimiter === "\t" ? "tabulación" : "coma (,)";
+          const effectiveDelim = csvDelimOverride !== "auto" ? csvDelimOverride : prev.delimiter;
+          const delimLabel =
+            effectiveDelim === ";"
+              ? "punto y coma (;)"
+              : effectiveDelim === "\t"
+                ? "tabulación"
+                : effectiveDelim === "|"
+                  ? "barra (|)"
+                  : "coma (,)";
           // Fase 3 #132: Show detected date format alongside delimiter & encoding
           const dateSuffix = prev.detected_date_format
             ? ` · Fechas: ${prev.detected_date_format}`
             : "";
-          cap.textContent = `Vista previa (${prev.rows.length} filas) · Separador: ${delimLabel} · Codificación: ${prev.detected_encoding}${dateSuffix}`;
+          const shownEnc = csvEncOverride !== "auto" ? csvEncOverride : prev.detected_encoding;
+          cap.textContent = `Vista previa (${prev.rows.length} filas) · Separador: ${delimLabel} · Codificación: ${shownEnc}${dateSuffix}`;
           const tbl = doc.createElement("table");
           tbl.className = "data-table csv-preview-table";
           const thead = doc.createElement("thead");
@@ -820,6 +900,148 @@ export function renderDeclarativeForm(
       valueReaders.set(key, ctrl.getValue);
       valueSetters.set(key, (v) => ctrl.setValue(String(v ?? "")));
       valueResetters.set(key, () => ctrl.setValue(schemaDefault));
+    } else if (xui === "autocomplete") {
+      // Fase 6 #262: Python-action-backed autocomplete with 250ms debounce & accessible listbox
+      const schemaDefault = prop.default !== undefined ? String(prop.default) : "";
+      const acWrap = doc.createElement("div");
+      acWrap.className = "autocomplete-wrap";
+
+      const input = doc.createElement("input");
+      input.type = "text";
+      input.id = inputId;
+      input.name = key;
+      input.value = initialOverride !== undefined ? String(initialOverride) : schemaDefault;
+      if (prop["x-placeholder"]) input.placeholder = String(prop["x-placeholder"]);
+      if (required.has(key)) input.required = true;
+      input.setAttribute("role", "combobox");
+      input.setAttribute("aria-autocomplete", "list");
+      input.setAttribute("aria-expanded", "false");
+      const listId = `${inputId}_ac_list`;
+      input.setAttribute("aria-controls", listId);
+
+      const listEl = doc.createElement("ul");
+      listEl.id = listId;
+      listEl.className = "autocomplete-menu";
+      listEl.setAttribute("role", "listbox");
+      listEl.hidden = true;
+
+      const actionName = typeof prop["x-action"] === "string" ? prop["x-action"] : "";
+      const staticOptions: string[] = Array.isArray(prop.enum) ? prop.enum.map(String) : [];
+      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+      let activeIdx = -1;
+      let currentSuggestions: Array<{ value: string; label: string }> = [];
+
+      const closeMenu = () => {
+        listEl.hidden = true;
+        input.setAttribute("aria-expanded", "false");
+        activeIdx = -1;
+      };
+
+      const renderSuggestions = (items: Array<{ value: string; label: string }>) => {
+        currentSuggestions = items;
+        listEl.replaceChildren();
+        activeIdx = -1;
+        if (items.length === 0) {
+          closeMenu();
+          return;
+        }
+        items.forEach((item, idx) => {
+          const li = doc.createElement("li");
+          li.className = "autocomplete-item";
+          li.setAttribute("role", "option");
+          li.textContent = item.label;
+          li.addEventListener("mousedown", (ev) => {
+            ev.preventDefault();
+            input.value = item.value;
+            closeMenu();
+            onFieldInteraction(key);
+          });
+          li.addEventListener("mouseenter", () => {
+            activeIdx = idx;
+            for (const sib of Array.from(listEl.children)) {
+              sib.classList.toggle("active", sib === li);
+            }
+          });
+          listEl.appendChild(li);
+        });
+        listEl.hidden = false;
+        input.setAttribute("aria-expanded", "true");
+      };
+
+      const triggerLookup = () => {
+        const q = input.value.trim();
+        if (!q) {
+          closeMenu();
+          return;
+        }
+        if (actionName && formOpts?.onAutocomplete) {
+          void formOpts
+            .onAutocomplete(actionName, q)
+            .then((res) => {
+              const normalized = (Array.isArray(res) ? res : []).map((r) =>
+                typeof r === "string"
+                  ? { value: r, label: r }
+                  : { value: String(r.value), label: String(r.label ?? r.value) }
+              );
+              renderSuggestions(normalized.slice(0, 12));
+            })
+            .catch(() => closeMenu());
+        } else if (staticOptions.length > 0) {
+          const normQ = normalizeSearchStr(q);
+          renderSuggestions(
+            staticOptions
+              .filter((o) => normalizeSearchStr(o).includes(normQ))
+              .slice(0, 12)
+              .map((o) => ({ value: o, label: o }))
+          );
+        }
+      };
+
+      input.addEventListener("input", () => {
+        onFieldInteraction(key);
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(triggerLookup, 250);
+      });
+      input.addEventListener("keydown", (e: KeyboardEvent) => {
+        if (listEl.hidden || currentSuggestions.length === 0) return;
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          activeIdx = (activeIdx + 1) % currentSuggestions.length;
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          activeIdx = (activeIdx - 1 + currentSuggestions.length) % currentSuggestions.length;
+        } else if (e.key === "Enter" && activeIdx >= 0) {
+          e.preventDefault();
+          input.value = currentSuggestions[activeIdx].value;
+          closeMenu();
+          onFieldInteraction(key);
+          return;
+        } else if (e.key === "Escape") {
+          closeMenu();
+          return;
+        } else {
+          return;
+        }
+        Array.from(listEl.children).forEach((el, idx) => {
+          el.classList.toggle("active", idx === activeIdx);
+        });
+      });
+      input.addEventListener("blur", () => {
+        setTimeout(closeMenu, 150);
+      });
+
+      acWrap.append(input, listEl);
+      field.appendChild(acWrap);
+      fieldInputEls.set(key, input);
+      valueReaders.set(key, () => input.value);
+      valueSetters.set(key, (v) => {
+        input.value = v !== undefined && v !== null ? String(v) : "";
+      });
+      valueResetters.set(key, () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
+        closeMenu();
+        input.value = schemaDefault;
+      });
     } else if (xui === "textarea") {
       const schemaDefault = prop.default !== undefined ? String(prop.default) : "";
       const ctrl = createTextareaControl(doc, inputId, key, {
@@ -1412,6 +1634,79 @@ export function renderDeclarativeForm(
 
   syncConditionalFields();
 
+  // Fase 6 #261: Multi-step wizard stepper (`x-ui: "stepper"` or fields with `x-step`)
+  const stepTitles: string[] = Array.isArray(schema["x-steps"])
+    ? schema["x-steps"].map(String)
+    : [];
+  const fieldStepMap = new Map<string, number>();
+  let maxStep = stepTitles.length;
+  for (const [k, prop] of Object.entries(properties)) {
+    const sn = typeof prop["x-step"] === "number" ? Math.max(1, Math.floor(prop["x-step"])) : 1;
+    fieldStepMap.set(k, sn);
+    if (sn > maxStep) maxStep = sn;
+  }
+  const isStepper =
+    schema["x-ui"] === "stepper" || stepTitles.length > 1 || maxStep > 1;
+  let currentStep = 1;
+  let stepperBar: HTMLElement | null = null;
+  let btnStepPrev: HTMLButtonElement | null = null;
+  let btnStepNext: HTMLButtonElement | null = null;
+
+  const validateStepFields = (stepNum: number): string | null => {
+    let firstBad: string | null = null;
+    for (const [k, prop] of Object.entries(properties)) {
+      if ((fieldStepMap.get(k) ?? 1) !== stepNum) continue;
+      const container = fieldContainers.get(k);
+      if (container && container.el.dataset.condHidden === "true") continue;
+      const val = valueReaders.get(k)?.() ?? null;
+      const errMsg = validateFieldValue(k, prop, val, required.has(k));
+      setFieldError(k, errMsg);
+      if (errMsg && !firstBad) firstBad = k;
+    }
+    return firstBad;
+  };
+
+  const applyStepperView = () => {
+    if (!isStepper) return;
+    for (const [k, container] of fieldContainers) {
+      const fStep = fieldStepMap.get(k) ?? 1;
+      const condHidden = container.el.dataset.condHidden === "true";
+      container.el.hidden = condHidden || fStep !== currentStep;
+    }
+    if (stepperBar) {
+      const label = stepTitles[currentStep - 1]
+        ? `Paso ${currentStep} de ${maxStep}: ${stepTitles[currentStep - 1]}`
+        : `Paso ${currentStep} de ${maxStep}`;
+      const heading = stepperBar.querySelector(".stepper-label");
+      if (heading) heading.textContent = label;
+      Array.from(stepperBar.querySelectorAll<HTMLElement>(".stepper-pill")).forEach((pill, i) => {
+        pill.classList.toggle("is-active", i + 1 === currentStep);
+        pill.classList.toggle("is-done", i + 1 < currentStep);
+      });
+    }
+    if (btnStepPrev) btnStepPrev.hidden = currentStep <= 1;
+    if (btnStepNext) btnStepNext.hidden = currentStep >= maxStep;
+    submitBtn.hidden = currentStep < maxStep;
+  };
+
+  if (isStepper) {
+    stepperBar = doc.createElement("div");
+    stepperBar.className = "form-stepper-bar";
+    stepperBar.setAttribute("role", "status");
+    const stepLbl = doc.createElement("strong");
+    stepLbl.className = "stepper-label";
+    const pills = doc.createElement("div");
+    pills.className = "stepper-pills";
+    for (let s = 1; s <= maxStep; s++) {
+      const pill = doc.createElement("span");
+      pill.className = "stepper-pill";
+      pill.textContent = stepTitles[s - 1] ? `${s}. ${stepTitles[s - 1]}` : `Paso ${s}`;
+      pills.appendChild(pill);
+    }
+    stepperBar.append(stepLbl, pills);
+    form.insertBefore(stepperBar, form.firstChild);
+  }
+
   // Action buttons row: Submit (Ctrl+Enter), Duplicate last submission (#65), Reset (#23)
   const actionsRow = doc.createElement("div");
   actionsRow.className = "form-actions-row";
@@ -1421,6 +1716,37 @@ export function renderDeclarativeForm(
   submitBtn.className = "btn btn-primary";
   submitBtn.title = "Atajo: Ctrl+Enter";
   submitBtn.textContent = submitLabel || "Enviar";
+
+  if (isStepper) {
+    btnStepPrev = doc.createElement("button");
+    btnStepPrev.type = "button";
+    btnStepPrev.className = "btn";
+    btnStepPrev.textContent = "← Anterior";
+    btnStepPrev.addEventListener("click", () => {
+      if (currentStep > 1) {
+        currentStep -= 1;
+        applyStepperView();
+      }
+    });
+
+    btnStepNext = doc.createElement("button");
+    btnStepNext.type = "button";
+    btnStepNext.className = "btn btn-primary";
+    btnStepNext.textContent = "Siguiente →";
+    btnStepNext.addEventListener("click", () => {
+      const bad = validateStepFields(currentStep);
+      if (bad) {
+        fieldInputEls.get(bad)?.focus();
+        return;
+      }
+      if (currentStep < maxStep) {
+        currentStep += 1;
+        applyStepperView();
+      }
+    });
+    actionsRow.append(btnStepPrev, btnStepNext);
+    applyStepperView();
+  }
 
   // Fase 2 #65: Duplicate last submitted record button
   const dupBtn = doc.createElement("button");
@@ -1498,7 +1824,10 @@ export function renderDeclarativeForm(
 
     for (const [key, prop] of Object.entries(properties)) {
       const container = fieldContainers.get(key);
-      if (container && container.el.hidden) {
+      if (container && container.el.hidden && !isStepper) {
+        continue;
+      }
+      if (container && container.el.dataset.condHidden === "true") {
         continue;
       }
       const reader = valueReaders.get(key);

@@ -1378,6 +1378,7 @@ export interface SortableTableOptions {
   searchable?: boolean;
   storageKey?: string;
   stickyFirstColumn?: boolean;
+  groupBy?: string | number;
   rowStyle?: RowStyleRule[];
   badgeMap?: Record<string, "positive" | "warning" | "danger" | "neutral">;
   rowActions?: RowActionSpec[];
@@ -1389,6 +1390,7 @@ export interface SortableTableOptions {
   ) => void | Promise<void>;
   onCopy?: (text: string) => void | Promise<void>;
   onExportCsv?: (csv: string, suggestedName: string) => void | Promise<void>;
+  onExportMarkdownPdf?: (title: string, markdown: string) => void | Promise<void>;
 }
 
 function normalizeColumn(col: TableColumnSpec): TableColumnDef {
@@ -1651,6 +1653,89 @@ export function renderSortableTable(
     return true;
   };
 
+  // Fase 6 #263: Row grouping (`group_by`) with collapsible subtotals
+  const resolveGroupColIdx = (spec?: string | number): number | null => {
+    if (typeof spec === "number" && spec >= 0 && spec < colDefs.length) return spec;
+    if (typeof spec === "string" && spec.trim()) {
+      const idx = colDefs.findIndex(
+        (c) =>
+          c.key?.toLowerCase() === spec.toLowerCase() ||
+          c.label.toLowerCase() === spec.toLowerCase()
+      );
+      if (idx >= 0) return idx;
+    }
+    return null;
+  };
+  let activeGroupColIdx: number | null = resolveGroupColIdx(opts?.groupBy);
+  const collapsedGroups = new Set<string>();
+  const renderedGroupHeaderRows: HTMLTableRowElement[] = [];
+
+  const applyGrouping = () => {
+    for (const gr of renderedGroupHeaderRows) gr.remove();
+    renderedGroupHeaderRows.length = 0;
+
+    if (activeGroupColIdx === null) return;
+    const gCol = activeGroupColIdx;
+    const groups = new Map<string, typeof rowRecords>();
+    for (const rec of rowRecords) {
+      if (rec.tr.hidden) continue;
+      const gKey = formatCellValue(rec.row[gCol], colDefs[gCol]);
+      const list = groups.get(gKey) ?? [];
+      list.push(rec);
+      groups.set(gKey, list);
+    }
+
+    const totalCols = colDefs.length + colOffset + 1;
+    const frag = doc.createDocumentFragment();
+    for (const [gKey, members] of groups) {
+      const isCollapsed = collapsedGroups.has(gKey);
+      // Compute numeric subtotals for columns with numeric values
+      const subtotals: string[] = [];
+      colDefs.forEach((col, cIdx) => {
+        if (cIdx === gCol || hiddenCols.has(cIdx)) return;
+        if (colTypes[cIdx] !== "number" && col.format !== "currency" && col.format !== "number") {
+          return;
+        }
+        const vals = members
+          .map((m) => Number(m.row[cIdx]))
+          .filter((n) => Number.isFinite(n));
+        if (vals.length === 0) return;
+        const sum = vals.reduce((a, b) => a + b, 0);
+        subtotals.push(`${col.label}: ${formatCellValue(sum, col)}`);
+      });
+
+      const gTr = doc.createElement("tr");
+      gTr.className = "table-group-row";
+      const gTd = doc.createElement("td");
+      gTd.colSpan = totalCols;
+      const toggleBtn = doc.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "table-group-toggle";
+      toggleBtn.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
+      const subTxt = subtotals.length > 0 ? ` · ${subtotals.slice(0, 3).join(" · ")}` : "";
+      toggleBtn.textContent = `${isCollapsed ? "▸" : "▾"} ${colDefs[gCol].label}: ${gKey} (${members.length})${subTxt}`;
+      toggleBtn.addEventListener("click", () => {
+        if (collapsedGroups.has(gKey)) collapsedGroups.delete(gKey);
+        else collapsedGroups.add(gKey);
+        applyAllFilters();
+      });
+      gTd.appendChild(toggleBtn);
+      gTr.appendChild(gTd);
+      renderedGroupHeaderRows.push(gTr);
+      frag.appendChild(gTr);
+
+      for (const m of members) {
+        m.tr.hidden = isCollapsed;
+        frag.appendChild(m.tr);
+      }
+    }
+    // Append remaining hidden rows so they stay attached to tbody
+    for (const rec of rowRecords) {
+      if (!frag.contains(rec.tr)) frag.appendChild(rec.tr);
+    }
+    tbody.appendChild(frag);
+  };
+
   const applyAllFilters = () => {
     const matchedIndices: number[] = [];
     let renderedCount = 0;
@@ -1668,6 +1753,7 @@ export function renderSortableTable(
     visibleRowIndices = matchedIndices;
     status.textContent = `${matchedIndices.length} fila(s) visible(s)`;
     updateSummaryFooter();
+    applyGrouping();
     if (virtualInfoBar) {
       virtualInfoBar.replaceChildren();
       if (isVirtualized && matchedIndices.length > renderedCount) {
@@ -1907,6 +1993,148 @@ export function renderSortableTable(
     toolsRight.appendChild(btnExportMd);
   }
 
+  // Fase 6 #263: Interactive Group-By selector in table toolbar
+  let groupBySelect: HTMLSelectElement | null = null;
+  if (rows.length > 0 && colDefs.length > 1) {
+    groupBySelect = doc.createElement("select");
+    groupBySelect.className = "table-groupby-select";
+    groupBySelect.setAttribute("aria-label", "Agrupar filas por columna");
+    const noneOpt = doc.createElement("option");
+    noneOpt.value = "";
+    noneOpt.textContent = "Sin agrupar";
+    groupBySelect.appendChild(noneOpt);
+    colDefs.forEach((c, idx) => {
+      const opt = doc.createElement("option");
+      opt.value = String(idx);
+      opt.textContent = `Agrupar: ${c.label}`;
+      groupBySelect!.appendChild(opt);
+    });
+    if (activeGroupColIdx !== null) groupBySelect.value = String(activeGroupColIdx);
+    groupBySelect.addEventListener("change", () => {
+      activeGroupColIdx = groupBySelect!.value === "" ? null : Number(groupBySelect!.value);
+      collapsedGroups.clear();
+      applyAllFilters();
+    });
+    toolsRight.appendChild(groupBySelect);
+  }
+
+  // Fase 6 #265: Saved table filter presets (`localStorage`)
+  if (rows.length > 0) {
+    const presetKey = `palta_table_presets:${opts?.storageKey ?? captionText}`;
+    interface TableFilterPreset {
+      name: string;
+      search: string;
+      hiddenCols: number[];
+      groupBy: number | null;
+      colFilters: Array<[number, { min?: string; max?: string; exact?: string }]>;
+    }
+    const loadPresets = (): TableFilterPreset[] => {
+      try {
+        const raw = globalThis.localStorage?.getItem(presetKey);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
+    const savePresets = (list: TableFilterPreset[]) => {
+      try {
+        globalThis.localStorage?.setItem(presetKey, JSON.stringify(list));
+      } catch {
+        // ignore storage errors
+      }
+    };
+
+    const presetDetails = doc.createElement("details");
+    presetDetails.className = "column-picker table-presets-picker";
+    const pSum = doc.createElement("summary");
+    pSum.className = "btn btn-sm";
+    pSum.textContent = "Vistas guardadas";
+    const pMenu = doc.createElement("div");
+    pMenu.className = "column-picker-menu stack";
+
+    const renderPresetMenu = () => {
+      pMenu.replaceChildren();
+      const saveRow = doc.createElement("div");
+      saveRow.className = "inline-actions";
+      const nameIn = doc.createElement("input");
+      nameIn.type = "text";
+      nameIn.placeholder = "Nombre de vista…";
+      nameIn.setAttribute("aria-label", "Nombre del preset de filtro");
+      const btnSave = doc.createElement("button");
+      btnSave.type = "button";
+      btnSave.className = "btn btn-sm btn-primary";
+      btnSave.textContent = "Guardar";
+      btnSave.addEventListener("click", () => {
+        const name = nameIn.value.trim();
+        if (!name) return;
+        const list = loadPresets().filter((p) => p.name !== name);
+        list.unshift({
+          name,
+          search: globalSearchText,
+          hiddenCols: [...hiddenCols],
+          groupBy: activeGroupColIdx,
+          colFilters: Array.from(colFilterState.entries()),
+        });
+        savePresets(list.slice(0, 12));
+        nameIn.value = "";
+        renderPresetMenu();
+        status.textContent = `Vista «${name}» guardada`;
+      });
+      saveRow.append(nameIn, btnSave);
+      pMenu.appendChild(saveRow);
+
+      const presets = loadPresets();
+      if (presets.length === 0) {
+        const empty = doc.createElement("span");
+        empty.className = "muted";
+        empty.textContent = "Todavía no guardaste vistas de filtro.";
+        pMenu.appendChild(empty);
+      } else {
+        for (const pr of presets) {
+          const row = doc.createElement("div");
+          row.className = "inline-actions";
+          const btnApply = doc.createElement("button");
+          btnApply.type = "button";
+          btnApply.className = "btn btn-sm btn-ghost";
+          btnApply.textContent = pr.name;
+          btnApply.addEventListener("click", () => {
+            globalSearchText = pr.search ?? "";
+            const searchEl = toolbar.querySelector<HTMLInputElement>(".table-filter");
+            if (searchEl) searchEl.value = globalSearchText;
+            hiddenCols.clear();
+            for (const c of pr.hiddenCols ?? []) hiddenCols.add(Number(c));
+            saveHiddenCols(opts?.storageKey, hiddenCols);
+            colFilterState.clear();
+            for (const [ci, flt] of pr.colFilters ?? []) colFilterState.set(ci, flt);
+            activeGroupColIdx = typeof pr.groupBy === "number" ? pr.groupBy : null;
+            if (groupBySelect) {
+              groupBySelect.value = activeGroupColIdx === null ? "" : String(activeGroupColIdx);
+            }
+            applyColumnVisibility();
+            applyAllFilters();
+            presetDetails.open = false;
+            status.textContent = `Vista «${pr.name}» aplicada`;
+          });
+          const btnDel = doc.createElement("button");
+          btnDel.type = "button";
+          btnDel.className = "btn btn-sm btn-ghost";
+          btnDel.textContent = "×";
+          btnDel.setAttribute("aria-label", `Eliminar vista ${pr.name}`);
+          btnDel.addEventListener("click", () => {
+            savePresets(loadPresets().filter((x) => x.name !== pr.name));
+            renderPresetMenu();
+          });
+          row.append(btnApply, btnDel);
+          pMenu.appendChild(row);
+        }
+      }
+    };
+    renderPresetMenu();
+    presetDetails.append(pSum, pMenu);
+    toolsRight.appendChild(presetDetails);
+  }
+
   // Fase 4 #164: Sticky first column toggle for wide tables with horizontal scroll
   if (colDefs.length > 2) {
     let stickyOn = Boolean(opts?.stickyFirstColumn);
@@ -1987,6 +2215,9 @@ export function renderSortableTable(
     tr.focus();
   };
 
+  // Fase 6 #264: Track last clicked row checkbox for Shift+Click contiguous range selection
+  let lastCheckedRowIdx: number | null = null;
+
   rows.forEach((row, rowIdx) => {
     const tr = doc.createElement("tr");
     tr.tabIndex = 0;
@@ -1998,9 +2229,30 @@ export function renderSortableTable(
       rowCb = doc.createElement("input");
       rowCb.type = "checkbox";
       rowCb.setAttribute("aria-label", `Seleccionar fila ${rowIdx + 1}`);
+      rowCb.addEventListener("click", (ev: MouseEvent) => {
+        if (ev.shiftKey && lastCheckedRowIdx !== null) {
+          const startPos = visibleRowIndices.indexOf(lastCheckedRowIdx);
+          const endPos = visibleRowIndices.indexOf(rowIdx);
+          if (startPos !== -1 && endPos !== -1) {
+            const lo = Math.min(startPos, endPos);
+            const hi = Math.max(startPos, endPos);
+            const targetState = rowCb!.checked;
+            for (let p = lo; p <= hi; p++) {
+              const targetIdx = visibleRowIndices[p];
+              if (targetState) selectedRowIndices.add(targetIdx);
+              else selectedRowIndices.delete(targetIdx);
+              const rec = rowRecords.find((r) => r.rowIdx === targetIdx);
+              if (rec?.cb) rec.cb.checked = targetState;
+            }
+            syncBulkBar();
+          }
+        }
+        lastCheckedRowIdx = rowIdx;
+      });
       rowCb.addEventListener("change", () => {
         if (rowCb!.checked) selectedRowIndices.add(rowIdx);
         else selectedRowIndices.delete(rowIdx);
+        lastCheckedRowIdx = rowIdx;
         syncBulkBar();
       });
       selTd.appendChild(rowCb);
@@ -2511,8 +2763,257 @@ export function buildDashboardTextSummary(block: any): string {
 }
 
 /**
- * Renders any visualization block (`cards`, `key_value`, `chart`, `progress_list`,
- * `timeline`, `markdown`, `table`, `diff`, or composite `dashboard`).
+ * Fase 6 #269: Declarative Calendar Heatmap SVG visualization (7-row weekday grid).
+ */
+export function renderCalendarHeatmap(
+  doc: Document,
+  spec: {
+    title?: string;
+    unit?: string;
+    data: Array<{ date: string; value: number; label?: string }>;
+  }
+): HTMLElement {
+  const card = doc.createElement("div");
+  card.className = "chart-card calendar-heatmap-card";
+  if (spec.title) {
+    const h = doc.createElement("h4");
+    h.className = "chart-title";
+    h.textContent = spec.title;
+    card.appendChild(h);
+  }
+  const items = Array.isArray(spec.data) ? spec.data : [];
+  if (items.length === 0) {
+    const empty = doc.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "Sin registros diarios para el mapa de calor.";
+    card.appendChild(empty);
+    return card;
+  }
+
+  const maxVal = Math.max(1, ...items.map((d) => Number(d.value) || 0));
+  const cellSize = 13;
+  const gap = 3;
+  const cols = Math.max(1, Math.ceil(items.length / 7));
+  const padL = 28;
+  const padT = 18;
+  const width = padL + cols * (cellSize + gap) + 12;
+  const height = padT + 7 * (cellSize + gap) + 12;
+
+  const svg = svgEl(doc, "svg", {
+    viewBox: `0 0 ${width} ${height}`,
+    class: "chart-svg calendar-heatmap-svg",
+    role: "img",
+    "aria-label": spec.title ?? "Mapa de calor calendario",
+  });
+  const dayNames = ["L", "M", "X", "J", "V", "S", "D"];
+  dayNames.forEach((dn, row) => {
+    const t = svgEl(doc, "text", {
+      x: 10,
+      y: padT + row * (cellSize + gap) + 10,
+      class: "chart-axis-label",
+    });
+    t.textContent = dn;
+    svg.appendChild(t);
+  });
+
+  const palette = ["#e2e8f0", "#b7e4c7", "#74c69d", "#40916c", "#1b4332"];
+  const tooltip = doc.createElement("div");
+  tooltip.className = "chart-tooltip muted";
+  tooltip.textContent = "Pasá el cursor sobre un día para ver el valor.";
+
+  items.forEach((d, idx) => {
+    const col = Math.floor(idx / 7);
+    const row = idx % 7;
+    const val = Math.max(0, Number(d.value) || 0);
+    const level = val === 0 ? 0 : Math.min(4, Math.ceil((val / maxVal) * 4));
+    const rect = svgEl(doc, "rect", {
+      x: padL + col * (cellSize + gap),
+      y: padT + row * (cellSize + gap),
+      width: cellSize,
+      height: cellSize,
+      rx: 2,
+      fill: palette[level],
+      class: "heatmap-cell",
+    });
+    const tipText = `${d.date}: ${val}${spec.unit ? ` ${spec.unit}` : ""}${d.label ? ` (${d.label})` : ""}`;
+    const titleNode = svgEl(doc, "title", {});
+    titleNode.textContent = tipText;
+    rect.appendChild(titleNode);
+    rect.addEventListener("mouseenter", () => {
+      tooltip.textContent = tipText;
+    });
+    svg.appendChild(rect);
+  });
+
+  card.append(svg, tooltip);
+  return card;
+}
+
+/**
+ * Fase 6 #270: Declarative Funnel SVG chart showing stage volume & conversion ratios.
+ */
+export function renderFunnelChart(
+  doc: Document,
+  spec: {
+    title?: string;
+    unit?: string;
+    data: Array<{ label: string; value: number; color?: string }>;
+  }
+): HTMLElement {
+  const card = doc.createElement("div");
+  card.className = "chart-card funnel-chart-card";
+  if (spec.title) {
+    const h = doc.createElement("h4");
+    h.className = "chart-title";
+    h.textContent = spec.title;
+    card.appendChild(h);
+  }
+  const stages = Array.isArray(spec.data) ? spec.data : [];
+  if (stages.length === 0) {
+    const empty = doc.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "Sin etapas para el gráfico de embudo.";
+    card.appendChild(empty);
+    return card;
+  }
+
+  const maxVal = Math.max(1, ...stages.map((s) => Math.max(0, Number(s.value) || 0)));
+  const width = 460;
+  const stageH = 34;
+  const gap = 6;
+  const height = stages.length * (stageH + gap) + 16;
+
+  const svg = svgEl(doc, "svg", {
+    viewBox: `0 0 ${width} ${height}`,
+    class: "chart-svg funnel-svg",
+    role: "img",
+    "aria-label": spec.title ?? "Gráfico de embudo",
+  });
+
+  const cx = width / 2;
+  const maxBarW = width - 40;
+  stages.forEach((st, idx) => {
+    const val = Math.max(0, Number(st.value) || 0);
+    const nextVal = idx + 1 < stages.length ? Math.max(0, Number(stages[idx + 1].value) || 0) : val * 0.85;
+    const topW = Math.max(64, (val / maxVal) * maxBarW);
+    const botW = Math.max(54, (nextVal / maxVal) * maxBarW);
+    const y = 8 + idx * (stageH + gap);
+    const pts = `${cx - topW / 2},${y} ${cx + topW / 2},${y} ${cx + botW / 2},${y + stageH} ${cx - botW / 2},${y + stageH}`;
+    const poly = svgEl(doc, "polygon", {
+      points: pts,
+      fill: st.color ?? CHART_PALETTE[idx % CHART_PALETTE.length],
+      opacity: "0.9",
+      class: "funnel-stage",
+    });
+    const pct = Math.round((val / maxVal) * 100);
+    const lbl = svgEl(doc, "text", {
+      x: cx,
+      y: y + stageH / 2 + 4,
+      "text-anchor": "middle",
+      fill: "#ffffff",
+      "font-size": "11",
+      "font-weight": "600",
+    });
+    lbl.textContent = `${st.label}: ${val}${spec.unit ? ` ${spec.unit}` : ""} (${pct}%)`;
+    svg.append(poly, lbl);
+  });
+
+  card.appendChild(svg);
+  return card;
+}
+
+/**
+ * Fase 6 #270: Declarative Semi-Circular Gauge SVG chart for target progress.
+ */
+export function renderGaugeChart(
+  doc: Document,
+  spec: {
+    title?: string;
+    value: number;
+    min?: number;
+    max?: number;
+    unit?: string;
+    subtitle?: string;
+  }
+): HTMLElement {
+  const card = doc.createElement("div");
+  card.className = "chart-card gauge-chart-card";
+  if (spec.title) {
+    const h = doc.createElement("h4");
+    h.className = "chart-title";
+    h.textContent = spec.title;
+    card.appendChild(h);
+  }
+  const min = Number.isFinite(Number(spec.min)) ? Number(spec.min) : 0;
+  const max = Number.isFinite(Number(spec.max)) && Number(spec.max) > min ? Number(spec.max) : 100;
+  const val = Number.isFinite(Number(spec.value)) ? Number(spec.value) : min;
+  const ratio = Math.max(0, Math.min(1, (val - min) / (max - min)));
+
+  const width = 260;
+  const height = 150;
+  const cx = 130;
+  const cy = 122;
+  const r = 88;
+  const semiLen = Math.PI * r;
+  const color = ratio >= 0.75 ? "#2d6a4f" : ratio >= 0.4 ? "#d97706" : "#dc2626";
+
+  const svg = svgEl(doc, "svg", {
+    viewBox: `0 0 ${width} ${height}`,
+    class: "chart-svg gauge-svg",
+    role: "img",
+    "aria-label": `${spec.title ?? "Medidor"}: ${val}${spec.unit ?? ""} de ${max}${spec.unit ?? ""}`,
+  });
+
+  const arcPath = `M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}`;
+  svg.appendChild(
+    svgEl(doc, "path", {
+      d: arcPath,
+      fill: "none",
+      stroke: "#e2e8f0",
+      "stroke-width": "18",
+      "stroke-linecap": "round",
+    })
+  );
+  svg.appendChild(
+    svgEl(doc, "path", {
+      d: arcPath,
+      fill: "none",
+      stroke: color,
+      "stroke-width": "18",
+      "stroke-linecap": "round",
+      "stroke-dasharray": `${(semiLen * ratio).toFixed(1)} ${semiLen.toFixed(1)}`,
+      class: "gauge-arc-fill",
+    })
+  );
+
+  const valText = svgEl(doc, "text", {
+    x: cx,
+    y: cy - 16,
+    "text-anchor": "middle",
+    "font-size": "24",
+    "font-weight": "700",
+    class: "gauge-value-label",
+  });
+  valText.textContent = `${val}${spec.unit ?? ""}`;
+  svg.appendChild(valText);
+
+  const subText = svgEl(doc, "text", {
+    x: cx,
+    y: cy + 4,
+    "text-anchor": "middle",
+    "font-size": "11",
+    class: "chart-axis-label",
+  });
+  subText.textContent = spec.subtitle ?? `${Math.round(ratio * 100)}% (${min}–${max})`;
+  svg.appendChild(subText);
+
+  card.appendChild(svg);
+  return card;
+}
+
+/**
+ * Renders any visualization block (`cards`, `key_value`, `chart`, `calendar_heatmap`, `funnel`,
+ * `gauge`, `progress_list`, `timeline`, `markdown`, `table`, `diff`, or composite `dashboard`).
  */
 export function renderVisualizationBlock(
   doc: Document,
@@ -2522,7 +3023,13 @@ export function renderVisualizationBlock(
   const section = doc.createElement("section");
   section.className = "viz-block";
 
-  if (block?.title && block.type !== "chart") {
+  if (
+    block?.title &&
+    block.type !== "chart" &&
+    block.type !== "calendar_heatmap" &&
+    block.type !== "funnel" &&
+    block.type !== "gauge"
+  ) {
     const h = doc.createElement("h3");
     h.className = "viz-heading";
     h.textContent = String(block.title);
@@ -2539,6 +3046,15 @@ export function renderVisualizationBlock(
     case "chart":
       section.appendChild(renderChart(doc, block));
       break;
+    case "calendar_heatmap":
+      section.appendChild(renderCalendarHeatmap(doc, block));
+      break;
+    case "funnel":
+      section.appendChild(renderFunnelChart(doc, block));
+      break;
+    case "gauge":
+      section.appendChild(renderGaugeChart(doc, block));
+      break;
     case "progress_list":
       section.appendChild(renderProgressList(doc, block.items ?? []));
       break;
@@ -2548,8 +3064,11 @@ export function renderVisualizationBlock(
     case "markdown": {
       const content = String(block.content ?? "");
       section.appendChild(
-        block.searchable || content.length > 260
-          ? renderSearchableMarkdown(doc, content)
+        block.searchable || content.length > 260 || tableOpts?.onExportMarkdownPdf
+          ? renderSearchableMarkdown(doc, content, {
+              title: block.title ? String(block.title) : undefined,
+              onExportPdf: tableOpts?.onExportMarkdownPdf,
+            })
           : renderSafeMarkdown(doc, content)
       );
       break;
@@ -2563,6 +3082,7 @@ export function renderVisualizationBlock(
           block.rows ?? [],
           {
             ...tableOpts,
+            groupBy: block.group_by ?? block.groupBy ?? tableOpts?.groupBy,
             stickyFirstColumn:
               block.sticky_first_column ?? block.stickyFirstColumn ?? tableOpts?.stickyFirstColumn,
             rowStyle: block.row_style ?? block.rowStyle ?? tableOpts?.rowStyle,

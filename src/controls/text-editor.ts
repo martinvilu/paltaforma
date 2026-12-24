@@ -52,9 +52,33 @@ function parseTableAlignments(line: string): Array<"left" | "center" | "right"> 
  */
 export function renderSafeMarkdown(doc: Document, source: string): DocumentFragment {
   const frag = doc.createDocumentFragment();
-  const lines = source.split(/\r?\n/);
+  const rawLines = source.split(/\r?\n/);
+
+  // Fase 6 #267: Collect footnote definitions (`[^id]: texto`) up front without raw HTML
+  const footnotes = new Map<string, string>();
+  const lines: string[] = [];
+  for (const raw of rawLines) {
+    const fnDef = raw.trim().match(/^\[\^([A-Za-z0-9_-]+)\]:\s+(.+)$/);
+    if (fnDef) {
+      footnotes.set(fnDef[1], fnDef[2].trim());
+    } else {
+      lines.push(raw);
+    }
+  }
+  const usedFootnoteOrder: string[] = [];
+  const registerFootnoteRef = (id: string): number | null => {
+    if (!footnotes.has(id)) return null;
+    let idx = usedFootnoteOrder.indexOf(id);
+    if (idx === -1) {
+      usedFootnoteOrder.push(id);
+      idx = usedFootnoteOrder.length - 1;
+    }
+    return idx + 1;
+  };
+
   let currentList: HTMLUListElement | null = null;
   let currentQuote: HTMLElement | null = null;
+  let currentDl: HTMLDListElement | null = null;
 
   const flushBlocks = () => {
     if (currentList) {
@@ -64,6 +88,10 @@ export function renderSafeMarkdown(doc: Document, source: string): DocumentFragm
     if (currentQuote) {
       frag.appendChild(currentQuote);
       currentQuote = null;
+    }
+    if (currentDl) {
+      frag.appendChild(currentDl);
+      currentDl = null;
     }
   };
 
@@ -274,20 +302,75 @@ export function renderSafeMarkdown(doc: Document, source: string): DocumentFragm
       continue;
     }
 
+    // Fase 6 #267: Safe Markdown definition lists (`Término\n: Definición`)
+    if (i + 1 < lines.length && lines[i + 1].trim().startsWith(": ")) {
+      if (currentList) {
+        frag.appendChild(currentList);
+        currentList = null;
+      }
+      if (currentQuote) {
+        frag.appendChild(currentQuote);
+        currentQuote = null;
+      }
+      if (!currentDl) {
+        currentDl = doc.createElement("dl");
+        currentDl.className = "md-deflist";
+      }
+      const dt = doc.createElement("dt");
+      appendInlineMarkdown(doc, dt, line, registerFootnoteRef);
+      currentDl.appendChild(dt);
+      while (i + 1 < lines.length && lines[i + 1].trim().startsWith(": ")) {
+        i += 1;
+        const dd = doc.createElement("dd");
+        appendInlineMarkdown(doc, dd, lines[i].trim().slice(2), registerFootnoteRef);
+        currentDl.appendChild(dd);
+      }
+      continue;
+    }
+
     flushBlocks();
     const p = doc.createElement("p");
-    appendInlineMarkdown(doc, p, line);
+    appendInlineMarkdown(doc, p, line, registerFootnoteRef);
     frag.appendChild(p);
   }
 
   flushBlocks();
+
+  // Fase 6 #267: Render referenced footnotes in a clean accessible section
+  if (usedFootnoteOrder.length > 0) {
+    const fnSection = doc.createElement("section");
+    fnSection.className = "md-footnotes";
+    fnSection.setAttribute("aria-label", "Notas al pie");
+    const hr = doc.createElement("hr");
+    const ol = doc.createElement("ol");
+    usedFootnoteOrder.forEach((id, idx) => {
+      const li = doc.createElement("li");
+      li.id = `md-fn-${id}`;
+      const numTag = doc.createElement("strong");
+      numTag.textContent = `[${idx + 1}] `;
+      li.appendChild(numTag);
+      appendInlineMarkdown(doc, li, footnotes.get(id) ?? "");
+      ol.appendChild(li);
+    });
+    fnSection.append(hr, ol);
+    frag.appendChild(fnSection);
+  }
+
   return frag;
 }
 
 /**
- * Renders safe Markdown with a built-in search bar for filtering long documents (QoL #40).
+ * Renders safe Markdown with a built-in search bar for filtering long documents (QoL #40)
+ * and optional direct PDF export via @platform/report:1.0 (Fase 6 #266).
  */
-export function renderSearchableMarkdown(doc: Document, source: string): HTMLElement {
+export function renderSearchableMarkdown(
+  doc: Document,
+  source: string,
+  opts?: {
+    title?: string;
+    onExportPdf?: (title: string, markdown: string) => void | Promise<void>;
+  }
+): HTMLElement {
   const wrap = doc.createElement("div");
   wrap.className = "md-searchable";
 
@@ -311,6 +394,23 @@ export function renderSearchableMarkdown(doc: Document, source: string): HTMLEle
   readTime.textContent = `~${readMins} min de lectura · ${words} palabra(s)`;
 
   bar.append(input, count, readTime);
+
+  // Fase 6 #266: Native "Imprimir / PDF" button on Markdown views
+  if (opts?.onExportPdf) {
+    const btnPdf = doc.createElement("button");
+    btnPdf.type = "button";
+    btnPdf.className = "btn btn-sm";
+    btnPdf.textContent = "Imprimir / PDF";
+    btnPdf.addEventListener("click", async () => {
+      btnPdf.disabled = true;
+      try {
+        await opts.onExportPdf?.(opts.title ?? "Documento", source);
+      } finally {
+        btnPdf.disabled = false;
+      }
+    });
+    bar.appendChild(btnPdf);
+  }
 
   const body = doc.createElement("div");
   body.className = "md-document-body";
@@ -375,8 +475,14 @@ export function renderSearchableMarkdown(doc: Document, source: string): HTMLEle
   return wrap;
 }
 
-function appendInlineMarkdown(doc: Document, parent: HTMLElement, text: string): void {
-  const tokenRe = /\[([^\]]+)\]\(([^)]+)\)|`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*/g;
+function appendInlineMarkdown(
+  doc: Document,
+  parent: HTMLElement,
+  text: string,
+  registerFootnoteRef?: (id: string) => number | null
+): void {
+  const tokenRe =
+    /\[\^([A-Za-z0-9_-]+)\]|\[([^\]]+)\]\(([^)]+)\)|`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
 
@@ -384,29 +490,42 @@ function appendInlineMarkdown(doc: Document, parent: HTMLElement, text: string):
     if (match.index > lastIdx) {
       parent.appendChild(doc.createTextNode(text.slice(lastIdx, match.index)));
     }
-    if (match[1] !== undefined && match[2] !== undefined) {
-      const safeHref = sanitizeLinkHref(match[2]);
+    if (match[1] !== undefined) {
+      const num = registerFootnoteRef?.(match[1]) ?? null;
+      if (num !== null) {
+        const sup = doc.createElement("sup");
+        sup.className = "md-fn-ref";
+        const a = doc.createElement("a");
+        a.href = `#md-fn-${match[1]}`;
+        a.textContent = `[${num}]`;
+        sup.appendChild(a);
+        parent.appendChild(sup);
+      } else {
+        parent.appendChild(doc.createTextNode(match[0]));
+      }
+    } else if (match[2] !== undefined && match[3] !== undefined) {
+      const safeHref = sanitizeLinkHref(match[3]);
       if (safeHref) {
         const a = doc.createElement("a");
         a.href = safeHref;
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        a.textContent = match[1];
+        a.textContent = match[2];
         parent.appendChild(a);
       } else {
-        parent.appendChild(doc.createTextNode(match[1]));
+        parent.appendChild(doc.createTextNode(match[2]));
       }
-    } else if (match[3] !== undefined) {
-      const code = doc.createElement("code");
-      code.textContent = match[3];
-      parent.appendChild(code);
     } else if (match[4] !== undefined) {
-      const strong = doc.createElement("strong");
-      strong.textContent = match[4];
-      parent.appendChild(strong);
+      const code = doc.createElement("code");
+      code.textContent = match[4];
+      parent.appendChild(code);
     } else if (match[5] !== undefined) {
+      const strong = doc.createElement("strong");
+      strong.textContent = match[5];
+      parent.appendChild(strong);
+    } else if (match[6] !== undefined) {
       const em = doc.createElement("em");
-      em.textContent = match[5];
+      em.textContent = match[6];
       parent.appendChild(em);
     }
     lastIdx = tokenRe.lastIndex;
@@ -761,6 +880,39 @@ export function createMarkdownEditorControl(
 
   textarea.addEventListener("input", () => recordSessionDraft(false));
   textarea.addEventListener("blur", () => recordSessionDraft(true));
+
+  // Fase 6 #268: Typewriter scrolling mode keeps active line vertically centered
+  let typewriterMode = false;
+  const btnTypewriter = doc.createElement("button");
+  btnTypewriter.type = "button";
+  btnTypewriter.className = "btn btn-sm";
+  btnTypewriter.textContent = "Máquina de escribir";
+  btnTypewriter.title = "Mantener centrada la línea actual al redactar";
+  btnTypewriter.setAttribute("aria-pressed", "false");
+  const centerActiveLine = () => {
+    if (!typewriterMode) return;
+    const pos = textarea.selectionStart ?? 0;
+    const lineIdx = textarea.value.slice(0, pos).split("\n").length - 1;
+    const totalLines = Math.max(1, textarea.value.split("\n").length);
+    const approxLineHeight =
+      textarea.scrollHeight > 0 ? textarea.scrollHeight / totalLines : 22;
+    const targetTop = Math.max(
+      0,
+      lineIdx * approxLineHeight - textarea.clientHeight / 2 + approxLineHeight / 2
+    );
+    textarea.scrollTop = targetTop;
+  };
+  btnTypewriter.addEventListener("click", () => {
+    typewriterMode = !typewriterMode;
+    btnTypewriter.setAttribute("aria-pressed", typewriterMode ? "true" : "false");
+    btnTypewriter.classList.toggle("active", typewriterMode);
+    textarea.classList.toggle("typewriter-active", typewriterMode);
+    if (typewriterMode) centerActiveLine();
+  });
+  textarea.addEventListener("input", centerActiveLine);
+  textarea.addEventListener("keyup", centerActiveLine);
+  textarea.addEventListener("click", centerActiveLine);
+  toolbar.appendChild(btnTypewriter);
 
   const spacer = doc.createElement("span");
   spacer.className = "toolbar-spacer";

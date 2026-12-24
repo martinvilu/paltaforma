@@ -15,9 +15,14 @@ export interface PaletteCommand {
   subtitle?: string;
   shortcut?: string;
   keywords?: string[];
+  /** Fase 6 #257: Optional short action token supporting `> token argumento` quick execution */
+  actionToken?: string;
   run: () => void | Promise<void>;
+  runWithArg?: (arg: string) => void | Promise<void>;
   runSecondary?: () => void | Promise<void>;
   secondaryHint?: string;
+  /** Fase 6 #258: Optional sub-items expanded inline on `ArrowRight` (e.g. app profiles) */
+  getSubCommands?: () => PaletteCommand[];
 }
 
 export interface PaletteUsageTracker {
@@ -125,6 +130,68 @@ export function matchesInitials(label: string, queryTerm: string): boolean {
   return qi === queryTerm.length;
 }
 
+/** Fase 6 #253: Iterative Levenshtein edit distance (bounded for typo-tolerant search). */
+export function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  if (Math.abs(a.length - b.length) > 2) return Math.abs(a.length - b.length);
+  const prev = new Array<number>(b.length + 1);
+  const curr = new Array<number>(b.length + 1);
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= b.length; j++) prev[j] = curr[j];
+  }
+  return prev[b.length];
+}
+
+/** Fase 6 #253: Matches a search term against haystack using substring OR Levenshtein ≤ 1 on words (≥ 4 chars). */
+export function matchesFuzzyTypo(haystack: string, rawTerm: string): boolean {
+  const normHay = normalizeForSearch(haystack);
+  const term = normalizeForSearch(rawTerm);
+  if (!term) return true;
+  if (normHay.includes(term)) return true;
+  if (term.length < 4) return false;
+  const words = normHay.split(/[^a-z0-9]+/).filter((w) => w.length >= 3);
+  for (const w of words) {
+    if (levenshteinDistance(w, term) <= 1) return true;
+    // Handle adjacent transposition like "facutracion" vs "facturacion" (Levenshtein 2, Damerau 1)
+    if (w.length === term.length && w.length >= 5) {
+      const diffs: number[] = [];
+      for (let i = 0; i < w.length; i++) {
+        if (w[i] !== term[i]) diffs.push(i);
+      }
+      if (
+        diffs.length === 2 &&
+        diffs[1] === diffs[0] + 1 &&
+        w[diffs[0]] === term[diffs[1]] &&
+        w[diffs[1]] === term[diffs[0]]
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Fase 6 #257: Extracts quick-argument invocation when user types `> <cmd> <arg>`. */
+export function parsePaletteQuickArg(query: string): { cmdTerm: string; arg: string } | null {
+  const trimmed = query.trim();
+  if (!trimmed.startsWith(">")) return null;
+  const body = trimmed.slice(1).trim();
+  const sp = body.indexOf(" ");
+  if (sp <= 0) return null;
+  const cmdTerm = normalizeForSearch(body.slice(0, sp));
+  const arg = body.slice(sp + 1).trim();
+  if (!cmdTerm || !arg) return null;
+  return { cmdTerm, arg };
+}
+
 export function filterPaletteCommands(
   commands: PaletteCommand[],
   query: string,
@@ -132,6 +199,25 @@ export function filterPaletteCommands(
 ): PaletteCommand[] {
   let raw = query.trim();
   let scopeFilter: "all" | "actions" | "profiles" | "views" | "settings" | "diagnostics" = "all";
+
+  // Fase 6 #257: If `> token argumento` matches a command with `runWithArg`, surface it first
+  const quickArg = parsePaletteQuickArg(raw);
+  if (quickArg) {
+    const argMatches = commands.filter((cmd) => {
+      if (!cmd.runWithArg) return false;
+      const hay = normalizeForSearch(
+        [cmd.actionToken ?? "", cmd.label, ...(cmd.keywords ?? [])].join(" ")
+      );
+      return hay.includes(quickArg.cmdTerm) || matchesFuzzyTypo(hay, quickArg.cmdTerm);
+    });
+    if (argMatches.length > 0) {
+      return argMatches.map((cmd) => ({
+        ...cmd,
+        subtitle: `Ejecutar con argumento: «${quickArg.arg}»${cmd.subtitle ? ` · ${cmd.subtitle}` : ""}`,
+        run: () => cmd.runWithArg!(quickArg.arg),
+      }));
+    }
+  }
 
   // #14 + Fase 2 #56 (`?` settings/prefs) & #57 (`!` diagnostics/recovery) prefix filtering
   if (raw.startsWith(">")) {
@@ -168,10 +254,10 @@ export function filterPaletteCommands(
   if (raw) {
     const terms = normalizeForSearch(raw).split(/\s+/).filter(Boolean);
     pool = pool.filter((cmd) => {
-      const haystack = normalizeForSearch(
-        [cmd.label, cmd.subtitle ?? "", cmd.category, ...(cmd.keywords ?? [])].join(" ")
+      const haystack = [cmd.label, cmd.subtitle ?? "", cmd.category, ...(cmd.keywords ?? [])].join(" ");
+      return terms.every(
+        (t) => matchesFuzzyTypo(haystack, t) || matchesInitials(cmd.label, t)
       );
-      return terms.every((t) => haystack.includes(t) || matchesInitials(cmd.label, t));
     });
   }
 
@@ -204,13 +290,29 @@ export function bindCommandPalette(
 ) {
   let filtered: PaletteCommand[] = [];
   let selectedIdx = 0;
+  // Fase 6 #258: Sub-menu drill-down state (ArrowRight expands an app's profiles; ArrowLeft returns)
+  let activeSubScope: { title: string; commands: PaletteCommand[] } | null = null;
 
   function render() {
-    filtered = filterPaletteCommands(getCommands(), input.value, tracker);
+    const sourceCommands = activeSubScope ? activeSubScope.commands : getCommands();
+    filtered = filterPaletteCommands(sourceCommands, input.value, activeSubScope ? undefined : tracker);
     if (selectedIdx >= filtered.length) {
       selectedIdx = Math.max(0, filtered.length - 1);
     }
     listEl.replaceChildren();
+
+    if (activeSubScope) {
+      const backHdr = doc.createElement("div");
+      backHdr.className = "palette-section-header palette-sub-header";
+      backHdr.textContent = `← ${activeSubScope.title} (presioná ← para volver)`;
+      backHdr.addEventListener("click", () => {
+        activeSubScope = null;
+        input.value = "";
+        selectedIdx = 0;
+        render();
+      });
+      listEl.appendChild(backHdr);
+    }
 
     if (filtered.length === 0) {
       const li = doc.createElement("li");
@@ -288,6 +390,14 @@ export function bindCommandPalette(
         right.appendChild(sec);
       }
 
+      // Fase 6 #258: Visual cue that ArrowRight expands app profiles inline
+      if (cmd.getSubCommands && !activeSubScope) {
+        const subHint = doc.createElement("span");
+        subHint.className = "palette-sec-hint";
+        subHint.textContent = "→ Perfiles";
+        right.appendChild(subHint);
+      }
+
       li.append(leftCol, right);
       li.addEventListener("mouseenter", () => {
         selectedIdx = idx;
@@ -313,6 +423,7 @@ export function bindCommandPalette(
   }
 
   function open(initialQuery = "") {
+    activeSubScope = null;
     input.value = initialQuery;
     selectedIdx = 0;
     render();
@@ -340,6 +451,24 @@ export function bindCommandPalette(
         selectedIdx = (selectedIdx - 1 + filtered.length) % filtered.length;
         render();
       }
+    } else if (e.key === "ArrowRight" && !activeSubScope) {
+      const cmd = filtered[selectedIdx];
+      if (cmd?.getSubCommands) {
+        const subs = cmd.getSubCommands();
+        if (subs.length > 0) {
+          e.preventDefault();
+          activeSubScope = { title: cmd.label, commands: subs };
+          input.value = "";
+          selectedIdx = 0;
+          render();
+        }
+      }
+    } else if ((e.key === "ArrowLeft" || (e.key === "Backspace" && !input.value)) && activeSubScope) {
+      e.preventDefault();
+      activeSubScope = null;
+      input.value = "";
+      selectedIdx = 0;
+      render();
     } else if (e.key === "Enter") {
       e.preventDefault();
       void executeIndex(selectedIdx, e.shiftKey);
