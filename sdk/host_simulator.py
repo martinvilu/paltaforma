@@ -38,14 +38,30 @@ class SimulatedSqliteAlias:
         rows = [list(r) for r in cur.fetchall()]
         limit = min(max_rows or 1000, 1000)
         truncated = len(rows) > limit
-        return {"columns": cols, "rows": rows[:limit], "truncated": truncated}
+        res = {"columns": cols, "rows": rows[:limit], "truncated": truncated}
+        if self._sim:
+            self._sim._record_call(
+                "sqlite",
+                "query",
+                {"db": "principal", "sql": sql, "args": list(args or []), "max_rows": max_rows},
+                res,
+            )
+        return res
 
     async def execute(self, sql: str, args: list[Any] | None = None) -> dict[str, Any]:
         if self._sim:
             self._sim._maybe_raise("sqlite")
         cur = self._conn.execute(sql, list(args or []))
         self._conn.commit()
-        return {"changes": cur.rowcount, "last_insert_rowid": cur.lastrowid}
+        res = {"changes": cur.rowcount, "last_insert_rowid": cur.lastrowid}
+        if self._sim:
+            self._sim._record_call(
+                "sqlite",
+                "execute",
+                {"db": "principal", "sql": sql, "args": list(args or [])},
+                res,
+            )
+        return res
 
     async def transaction(self, statements: list[dict[str, Any]]) -> dict[str, Any]:
         results = []
@@ -92,6 +108,9 @@ class SimulatedHost:
         self.net_handler: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None
         self.sidecar_handler: Callable[[str, str, dict[str, Any]], Any] | None = None
         self._injected_errors: dict[str, list[dict[str, Any]]] = {}
+        # Fase 6 #299: IPC call recorder & replay buffer
+        self._recording: bool = False
+        self.recorded_calls: list[dict[str, Any]] = []
 
         self.reports = _SimReports(self)
         self.net = _SimNet(self)
@@ -183,6 +202,77 @@ class SimulatedHost:
             conn.close()
         self._dbs.clear()
 
+    # Fase 6 #299: IPC call recorder & reproducible regression test generator/replayer
+    def start_recording(self) -> None:
+        """Comienza a grabar todas las llamadas IPC sobre este SimulatedHost."""
+        self.recorded_calls.clear()
+        self._recording = True
+
+    def stop_recording(self) -> list[dict[str, Any]]:
+        """Detiene la grabación y devuelve la lista serializable de llamadas IPC."""
+        self._recording = False
+        return [dict(c) for c in self.recorded_calls]
+
+    def _record_call(self, capability: str, method: str, params: dict[str, Any], result: Any) -> None:
+        if self._recording:
+            self.recorded_calls.append(
+                {
+                    "capability": capability,
+                    "method": method,
+                    "params": params,
+                    "result": result,
+                }
+            )
+
+    async def replay_recording(self, events: list[dict[str, Any]]) -> list[Any]:
+        """Reproduce una sesión grabada de llamadas IPC y devuelve los resultados obtenidos."""
+        outputs: list[Any] = []
+        for ev in events:
+            cap = str(ev.get("capability", ""))
+            meth = str(ev.get("method", ""))
+            p = dict(ev.get("params") or {})
+            if cap == "sqlite":
+                db = self.sqlite(str(p.get("db", "principal")))
+                if meth == "query":
+                    outputs.append(await db.query(p["sql"], p.get("args"), p.get("max_rows")))
+                elif meth == "execute":
+                    outputs.append(await db.execute(p["sql"], p.get("args")))
+            elif cap == "reports":
+                if meth == "export_pdf":
+                    outputs.append(
+                        await self.reports.export_pdf(
+                            p["template"], p["data"], p["suggested_name"], p.get("options")
+                        )
+                    )
+                elif meth == "export_batch":
+                    outputs.append(
+                        await self.reports.export_batch(
+                            p["template"], p["items"], p["suggested_name"], p.get("options")
+                        )
+                    )
+            elif cap == "net" and meth == "request":
+                outputs.append(await self.net.request(p["method"], p["url"], **(p.get("kwargs") or {})))
+            elif cap == "ui" and meth == "notify":
+                outputs.append(await self.ui.notify(p["level"], p["message"]))
+        return outputs
+
+    def export_recording_test(self, test_name: str = "test_recorded_session") -> str:
+        """Convierte la sesión grabada en código Python de test de regresión reproducible."""
+        lines = [
+            "import unittest",
+            "from host_simulator import install_simulator",
+            "",
+            "",
+            f"class RecordedSessionTests(unittest.IsolatedAsyncioTestCase):",
+            f"    async def {test_name}(self):",
+            f"        events = {self.recorded_calls!r}",
+            "        with install_simulator() as sim:",
+            "            results = await sim.replay_recording(events)",
+            "            self.assertEqual(len(results), len(events))",
+            "",
+        ]
+        return "\n".join(lines)
+
 
 class _SimReports:
     def __init__(self, sim: SimulatedHost):
@@ -191,7 +281,32 @@ class _SimReports:
     async def export_pdf(self, template: str, data: dict, suggested_name: str, options=None):
         rec = {"template": template, "data": data, "suggested_name": suggested_name, "options": options}
         self._sim.exported_reports.append(rec)
-        return {"exported": True, "cancelled": False, "page_count": 1, "size_bytes": 1024}
+        res = {"exported": True, "cancelled": False, "page_count": 1, "size_bytes": 1024}
+        self._sim._record_call("reports", "export_pdf", rec, res)
+        return res
+
+    async def export_batch(self, template: str, items: list, suggested_name: str, options=None):
+        """Fase 6 #280: Compilación simulada de lote PDF de múltiples comprobantes."""
+        if not items:
+            raise HostError("E_INVALID_PARAMS", "items no puede estar vacío en export_batch.")
+        if len(items) > 200:
+            raise HostError("E_QUOTA_EXCEEDED", "Máximo 200 comprobantes por lote.")
+        rec = {
+            "template": template,
+            "items": list(items),
+            "suggested_name": suggested_name,
+            "options": options,
+        }
+        self._sim.exported_reports.append(rec)
+        res = {
+            "exported": True,
+            "cancelled": False,
+            "item_count": len(items),
+            "page_count": len(items),
+            "size_bytes": 1024 * len(items),
+        }
+        self._sim._record_call("reports", "export_batch", rec, res)
+        return res
 
     async def preview(self, template: str, data: dict, options=None, page_range=None):
         return {"page_count": 1, "rendered_range": [1, 1], "pages": [{"page": 1, "svg": "<svg></svg>"}]}
@@ -211,7 +326,9 @@ class _SimNet:
     async def request(self, method: str, url: str, **kwargs):
         self._sim._maybe_raise("net")
         if self._sim.net_handler:
-            return self._sim.net_handler(method, url, kwargs)
+            res = self._sim.net_handler(method, url, kwargs)
+            self._sim._record_call("net", "request", {"method": method, "url": url, "kwargs": kwargs}, res)
+            return res
         raise HostError("E_OFFLINE", "No hay net_handler configurado en SimulatedHost.", True)
 
     async def get(self, url: str, **kwargs):
@@ -433,7 +550,9 @@ class _SimUi:
 
     async def notify(self, level: str, message: str):
         self._sim.notifications.append((level, message))
-        return {"ok": True}
+        res = {"ok": True}
+        self._sim._record_call("ui", "notify", {"level": level, "message": message}, res)
+        return res
 
 
 class _SimExchange:

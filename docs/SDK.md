@@ -8,7 +8,7 @@
 | Espacio | Acceso en Python | Métodos disponibles |
 | --- | --- | --- |
 | SQLite | `host.sqlite(alias)` | 5 |
-| `reports` | `host.reports` | 3 |
+| `reports` | `host.reports` | 4 |
 | `net` | `host.net` | 4 |
 | `files` | `host.files` | 22 |
 | `sidecar` | `host.sidecar` | 1 |
@@ -31,12 +31,13 @@
 ## `host.reports`
 
 - `async def export_pdf(template: str, data: dict[str, Any], suggested_name: str, options: dict[str, Any] | None = None) -> dict[str, Any]`
+- `async def export_batch(template: str, items: list[dict[str, Any]], suggested_name: str, options: dict[str, Any] | None = None) -> dict[str, Any]`
 - `async def preview(template: str, data: dict[str, Any], options: dict[str, Any] | None = None, page_range: tuple[int, int] | list[int] | None = None) -> dict[str, Any]`
 - `async def from_sqlite(template: str, db: str, queries: dict[str, dict[str, Any]], extra_data: dict[str, Any] | None = None, output: Literal['preview', 'export_pdf'] = 'preview', suggested_name: str = 'informe.pdf', options: dict[str, Any] | None = None, page_range: tuple[int, int] | list[int] | None = None) -> dict[str, Any]`
 
 ## `host.net`
 
-- `async def request(method: str, url: str, headers: dict[str, str] | None = None, query: dict[str, str] | None = None, body: Any = None, response_type: Literal['json', 'text'] = 'json', timeout_ms: int | None = None, auth_profile: str | None = None, cache_mode: Literal['default', 'prefer_cache_offline', 'no_cache'] = 'default') -> dict[str, Any]`
+- `async def request(method: str, url: str, headers: dict[str, str] | None = None, query: dict[str, str] | None = None, body: Any = None, response_type: Literal['json', 'text'] = 'json', timeout_ms: int | None = None, auth_profile: str | None = None, cache_mode: Literal['default', 'prefer_cache_offline', 'no_cache'] = 'default', retryable: bool = False, retry_tag: str | None = None) -> dict[str, Any]`
 - `async def get(url: str, **kwargs: Any) -> dict[str, Any]`
 - `async def post(url: str, **kwargs: Any) -> dict[str, Any]`
 - `async def download_and_save(url: str, suggested_name: str, headers: dict[str, str] | None = None, timeout_ms: int | None = None, auth_profile: str | None = None) -> dict[str, Any]`

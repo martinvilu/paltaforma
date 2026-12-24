@@ -52,6 +52,13 @@ class _Reports:
         suggested_name: str,
         options: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
+    async def export_batch(
+        self,
+        template: str,
+        items: list[dict[str, Any]],
+        suggested_name: str,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
     async def preview(
         self,
         template: str,
@@ -83,6 +90,8 @@ class _Net:
         timeout_ms: int | None = None,
         auth_profile: str | None = None,
         cache_mode: Literal["default", "prefer_cache_offline", "no_cache"] = "default",
+        retryable: bool = False,
+        retry_tag: str | None = None,
     ) -> dict[str, Any]: ...
     async def get(self, url: str, **kwargs: Any) -> dict[str, Any]: ...
     async def post(self, url: str, **kwargs: Any) -> dict[str, Any]: ...

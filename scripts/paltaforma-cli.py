@@ -422,6 +422,34 @@ if __name__ == "__main__":
         json.dumps(pyright_cfg, indent=2) + "\n", encoding="utf-8"
     )
 
+    # Fase 6 #298: Optional GitHub Actions CI workflow template (`--ci`)
+    if getattr(args, "ci", False):
+        wf_dir = target / ".github" / "workflows"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        ci_yaml = """name: CI de Paltapp
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  validate-and-pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validar manifiesto y seguridad (--strict)
+        run: python3 scripts/paltaforma-cli.py check . --strict
+      - name: Ejecutar pruebas unitarias con host_simulator
+        run: python3 scripts/paltaforma-cli.py test .
+      - name: Empaquetar .palta reproducible
+        run: python3 scripts/paltaforma-cli.py pack .
+"""
+        (wf_dir / "paltaforma-ci.yml").write_text(ci_yaml, encoding="utf-8")
+        print(f"Workflow CI generado ✓ {wf_dir / 'paltaforma-ci.yml'}")
+
     print(f"Módulo '{name}' (plantilla '{template}') creado en: {target}")
     print(f"Podés validarlo con: python3 scripts/paltaforma-cli.py check {target}")
     print(f"Y empaquetarlo con:  python3 scripts/paltaforma-cli.py pack {target}")
@@ -675,7 +703,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def cmd_pack(args: argparse.Namespace) -> int:
-    """Fase 1 #46: Valida y empaqueta un módulo como .palta reproducible (timestamps normalizados)."""
+    """Fase 1 #46 + Fase 6 #297: Valida y empaqueta un módulo como .palta reproducible (con modo --dev)."""
     mod_dir = Path(args.dir).resolve()
     errors, warnings, manifest = validate_module_dir(mod_dir)
     for w in warnings:
@@ -686,17 +714,32 @@ def cmd_pack(args: argparse.Namespace) -> int:
         return 1
 
     mod = manifest["module"]
+    # Fase 6 #297: --dev executes get_ui_schema() in host_simulator to fail fast on broken views
+    if getattr(args, "dev", False) and (manifest.get("ui") or {}).get("mode", "declarative") == "declarative":
+        entry = str(mod.get("entry") or "main.py")
+        try:
+            schema, _ = load_module_schema_in_simulator(mod_dir, entry)
+        except Exception as exc:
+            print(f"ERROR (--dev): Falló get_ui_schema() en el simulador: {exc}", file=sys.stderr)
+            return 1
+        if not isinstance(schema, dict) or not isinstance(schema.get("views"), list):
+            print("ERROR (--dev): get_ui_schema() debe devolver {'views': [...]}.", file=sys.stderr)
+            return 1
+        print(f"Schema verificado en simulador (--dev) ✓ ({len(schema['views'])} vista/s)")
+
     slug = slugify(str(mod.get("name", mod_dir.name)))
     version = str(mod.get("version", "0.1.0"))
+    suffix = "-dev.palta" if getattr(args, "dev", False) else ".palta"
     out_path = (
         Path(args.out).resolve()
         if args.out
-        else (mod_dir.parent / f"{slug}-{version}.palta")
+        else (mod_dir.parent / f"{slug}-{version}{suffix}")
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     pkg_files = iter_package_files(mod_dir)
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    comp_lvl = 1 if getattr(args, "dev", False) else 9
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=comp_lvl) as zf:
         for fpath in pkg_files:
             rel_posix = fpath.relative_to(mod_dir).as_posix()
             info = zipfile.ZipInfo(filename=rel_posix, date_time=REPRODUCIBLE_ZIP_DATE)
@@ -933,11 +976,25 @@ def inspect_module_ui_schema_warnings(mod_dir: Path, entry: str, mod_meta: dict)
             )
 
     try:
-        schema, _ = load_module_schema_in_simulator(mod_dir, entry)
+        schema, sample_data = load_module_schema_in_simulator(mod_dir, entry)
     except Exception:
         return warns
     if not isinstance(schema, dict):
         return warns
+
+    # Fase 6 #300: Accessibility check helper for chart/visualization blocks
+    def _check_viz_a11y(block: object, ctx: str) -> None:
+        if not isinstance(block, dict):
+            return
+        btype = str(block.get("type") or "")
+        if btype in ("chart", "calendar_heatmap", "funnel", "gauge"):
+            if not str(block.get("title") or "").strip():
+                warns.append(
+                    f"Accesibilidad (#300): El gráfico ({btype}) en {ctx} no tiene 'title' descriptivo para lectores de pantalla."
+                )
+        if btype == "dashboard":
+            for b_idx, child in enumerate(block.get("blocks") or []):
+                _check_viz_a11y(child, f"{ctx}.blocks[{b_idx}]")
 
     for idx, view in enumerate(schema.get("views") or []):
         if not isinstance(view, dict):
@@ -948,6 +1005,10 @@ def inspect_module_ui_schema_warnings(mod_dir: Path, entry: str, mod_meta: dict)
             warns.append(f"UI (#198): La vista '{vid}' tiene title vacío.")
         else:
             _check_copy(title, f"vista '{vid}'.title")
+
+        _check_viz_a11y(view, f"vista '{vid}'")
+        if vid in sample_data:
+            _check_viz_a11y(sample_data[vid], f"vista '{vid}' (respuesta data_action)")
 
         if view.get("type") == "form":
             submit_lbl = view.get("submit_label")
@@ -1463,6 +1524,78 @@ description = "Resumen de movimientos en solo lectura para otras aplicaciones."
 '''
 
 
+def diff_palta_packages(path_a: Path, path_b: Path) -> dict:
+    """Fase 6 #296: Compara manifiesto, permisos y archivos modificados entre dos paquetes .palta."""
+    def _read_pkg(p: Path) -> tuple[dict, dict[str, tuple[int, str]]]:
+        with zipfile.ZipFile(p, "r") as zf:
+            manifest_raw = zf.read("module.toml").decode("utf-8")
+            manifest = tomllib.loads(manifest_raw)
+            files: dict[str, tuple[int, str]] = {}
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                data = zf.read(info.filename)
+                files[info.filename] = (len(data), hashlib.sha256(data).hexdigest())
+            return manifest, files
+
+    man_a, files_a = _read_pkg(path_a)
+    man_b, files_b = _read_pkg(path_b)
+
+    perms_a = set((man_a.get("permissions") or {}).keys())
+    perms_b = set((man_b.get("permissions") or {}).keys())
+    hosts_a = set(((man_a.get("permissions") or {}).get("net") or {}).get("allowed_hosts") or [])
+    hosts_b = set(((man_b.get("permissions") or {}).get("net") or {}).get("allowed_hosts") or [])
+
+    added_files = sorted(k for k in files_b if k not in files_a)
+    removed_files = sorted(k for k in files_a if k not in files_b)
+    modified_files = sorted(
+        (k, files_a[k][0], files_b[k][0])
+        for k in files_a
+        if k in files_b and files_a[k][1] != files_b[k][1]
+    )
+
+    return {
+        "module_a": (man_a.get("module") or {}).get("id"),
+        "module_b": (man_b.get("module") or {}).get("id"),
+        "version_a": (man_a.get("module") or {}).get("version"),
+        "version_b": (man_b.get("module") or {}).get("version"),
+        "added_permissions": sorted(perms_b - perms_a),
+        "removed_permissions": sorted(perms_a - perms_b),
+        "added_net_hosts": sorted(hosts_b - hosts_a),
+        "removed_net_hosts": sorted(hosts_a - hosts_b),
+        "added_files": added_files,
+        "removed_files": removed_files,
+        "modified_files": modified_files,
+    }
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    """Fase 6 #296: Subcomando `paltaforma diff <v1.palta> <v2.palta>`."""
+    p_a = Path(args.v1).resolve()
+    p_b = Path(args.v2).resolve()
+    if not p_a.is_file() or not p_b.is_file():
+        print("ERROR: Ambos archivos .palta deben existir.", file=sys.stderr)
+        return 1
+    d = diff_palta_packages(p_a, p_b)
+    print(f"Comparación: {p_a.name} (v{d['version_a']}) → {p_b.name} (v{d['version_b']})")
+    print(f"Permisos agregados: {', '.join(d['added_permissions']) or 'ninguno'}")
+    print(f"Permisos quitados:  {', '.join(d['removed_permissions']) or 'ninguno'}")
+    if d["added_net_hosts"] or d["removed_net_hosts"]:
+        print(f"Hosts red nuevos:   {', '.join(d['added_net_hosts']) or 'ninguno'}")
+        print(f"Hosts red quitados: {', '.join(d['removed_net_hosts']) or 'ninguno'}")
+    print(f"Archivos agregados ({len(d['added_files'])}): {', '.join(d['added_files']) or 'ninguno'}")
+    print(f"Archivos quitados ({len(d['removed_files'])}): {', '.join(d['removed_files']) or 'ninguno'}")
+    if d["modified_files"]:
+        print(f"Archivos modificados ({len(d['modified_files'])}):")
+        for fname, sa, sb in d["modified_files"]:
+            delta = sb - sa
+            sign = "+" if delta > 0 else ""
+            print(f"  ~ {fname} ({sa} B → {sb} B, {sign}{delta} B)")
+    else:
+        print("Archivos modificados (0): ninguno")
+    return 0
+
+
 def cmd_example_manifest(args: argparse.Namespace) -> int:
     """Fase 5 #249: Exporta un module.toml completo y comentado con todas las secciones válidas."""
     if args.out:
@@ -1520,6 +1653,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_new.add_argument("--id", help="Identificador DNS inverso (ej. org.ejemplo.miapp).")
     p_new.add_argument("--dir", help="Carpeta destino.")
+    p_new.add_argument(
+        "--ci",
+        action="store_true",
+        help="Generar plantilla de GitHub Actions (.github/workflows/paltaforma-ci.yml).",
+    )
     p_new.set_defaults(func=cmd_new)
 
     p_check = sub.add_parser("check", help="Validar module.toml, ícono, dependencias, seguridad AST y tamaño.")
@@ -1534,7 +1672,17 @@ def main(argv: list[str] | None = None) -> int:
     p_pack = sub.add_parser("pack", help="Validar y empaquetar un módulo como archivo .palta reproducible.")
     p_pack.add_argument("dir", help="Carpeta del módulo a empaquetar.")
     p_pack.add_argument("--out", help="Ruta del archivo .palta de salida (opcional).")
+    p_pack.add_argument(
+        "--dev",
+        action="store_true",
+        help="Empaquetado rápido de desarrollo validando get_ui_schema() en el simulador.",
+    )
     p_pack.set_defaults(func=cmd_pack)
+
+    p_diff = sub.add_parser("diff", help="Comparar manifiesto, permisos y archivos entre dos paquetes .palta.")
+    p_diff.add_argument("v1", help="Paquete .palta base (versión anterior).")
+    p_diff.add_argument("v2", help="Paquete .palta nuevo (versión actualizada).")
+    p_diff.set_defaults(func=cmd_diff)
 
     p_test = sub.add_parser("test", help="Ejecutar los tests Python del módulo con el simulador host_simulator.")
     p_test.add_argument("dir", help="Carpeta del módulo con archivos test_*.py.")
