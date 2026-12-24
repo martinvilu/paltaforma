@@ -21,10 +21,12 @@ import json
 import os
 import random
 import re
+import shutil
 import sqlite3
 import struct
 import subprocess
 import sys
+import time
 import tomllib
 import zipfile
 import zlib
@@ -372,6 +374,24 @@ async def run_action(action: str, payload: dict):
 '''
 
     (target / "module.toml").write_text(manifest, encoding="utf-8")
+    # Fase 7 #349: Optional multi-file package layout (`src/*.py`)
+    if getattr(args, "multi_file", False):
+        src_dir = target / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        (src_dir / "__init__.py").write_text(
+            '"""Submódulos internos de la aplicación."""\n', encoding="utf-8"
+        )
+        (src_dir / "helpers.py").write_text(
+            '''"""Funciones auxiliares de negocio desacopladas de main.py."""
+
+
+def normalizar_texto(raw: str) -> str:
+    return " ".join(str(raw or "").strip().split())
+''',
+            encoding="utf-8",
+        )
+        main_py = "from src.helpers import normalizar_texto\n\n" + main_py
+
     (target / "main.py").write_text(main_py, encoding="utf-8")
 
     test_py = '''import asyncio
@@ -648,6 +668,12 @@ def validate_module_dir(mod_dir: Path) -> tuple[list[str], list[str], dict | Non
 
     # Fase 5 #246: Validador de seguridad estática AST para archivos Python del módulo
     warnings.extend(inspect_python_security_warnings(mod_dir))
+
+    # Fase 7 #347: Validador de migraciones SQLite en memoria + PRAGMA foreign_key_check
+    if perms.get("sqlite") and entry and (mod_dir / entry).is_file():
+        mig_errors, mig_warnings = validate_sqlite_migrations(mod_dir, entry)
+        errors.extend(mig_errors)
+        warnings.extend(mig_warnings)
 
     # Fase 1 #50: Validate total uncompressed size & file count against host package limits
     pkg_files = iter_package_files(mod_dir)
@@ -929,33 +955,42 @@ def load_module_schema_in_simulator(mod_dir: Path, entry: str = "main.py") -> tu
     sample_data: dict[str, dict] = {}
 
     async def _run() -> dict | None:
-        with install_simulator(profile_id="preview", profile_label="Vista Previa"):
-            spec = importlib.util.spec_from_file_location(
-                f"palta_preview_{abs(hash(str(entry_path)))}", entry_path
-            )
-            if spec is None or spec.loader is None:
-                return None
-            mod_obj = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod_obj)
-            if hasattr(mod_obj, "init"):
-                await mod_obj.init()
-            if not hasattr(mod_obj, "get_ui_schema"):
-                return None
-            schema = await mod_obj.get_ui_schema()
-            if isinstance(schema, dict) and hasattr(mod_obj, "run_action"):
-                for view in schema.get("views") or []:
-                    if not isinstance(view, dict):
-                        continue
-                    data_action = view.get("data_action")
-                    vid = str(view.get("id") or "")
-                    if data_action and vid:
-                        try:
-                            res = await mod_obj.run_action(str(data_action), {})
-                            if isinstance(res, dict):
-                                sample_data[vid] = res
-                        except Exception:
-                            pass
-            return schema if isinstance(schema, dict) else None
+        mod_dir_str = str(mod_dir)
+        inserted_path = False
+        if mod_dir_str not in sys.path:
+            sys.path.insert(0, mod_dir_str)
+            inserted_path = True
+        try:
+            with install_simulator(profile_id="preview", profile_label="Vista Previa"):
+                spec = importlib.util.spec_from_file_location(
+                    f"palta_preview_{abs(hash(str(entry_path)))}", entry_path
+                )
+                if spec is None or spec.loader is None:
+                    return None
+                mod_obj = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod_obj)
+                if hasattr(mod_obj, "init"):
+                    await mod_obj.init()
+                if not hasattr(mod_obj, "get_ui_schema"):
+                    return None
+                schema = await mod_obj.get_ui_schema()
+                if isinstance(schema, dict) and hasattr(mod_obj, "run_action"):
+                    for view in schema.get("views") or []:
+                        if not isinstance(view, dict):
+                            continue
+                        data_action = view.get("data_action")
+                        vid = str(view.get("id") or "")
+                        if data_action and vid:
+                            try:
+                                res = await mod_obj.run_action(str(data_action), {})
+                                if isinstance(res, dict):
+                                    sample_data[vid] = res
+                            except Exception:
+                                pass
+                return schema if isinstance(schema, dict) else None
+        finally:
+            if inserted_path and mod_dir_str in sys.path:
+                sys.path.remove(mod_dir_str)
 
     return asyncio.run(_run()), sample_data
 
@@ -1622,6 +1657,291 @@ def cmd_sdk_docs(args: argparse.Namespace) -> int:
     return 0
 
 
+def validate_sqlite_migrations(mod_dir: Path, entry: str = "main.py") -> tuple[list[str], list[str]]:
+    """Fase 7 #347: Ejecuta init() en SQLite en memoria y verifica PRAGMA foreign_key_check e integrity_check."""
+    errs: list[str] = []
+    warns: list[str] = []
+    sdk_dir = REPO_ROOT / "sdk"
+    if str(sdk_dir) not in sys.path:
+        sys.path.insert(0, str(sdk_dir))
+    try:
+        from host_simulator import install_simulator  # type: ignore[import-not-found]
+    except Exception:
+        return errs, warns
+
+    entry_path = (mod_dir / entry).resolve()
+    mod_dir_str = str(mod_dir)
+    inserted = False
+    if mod_dir_str not in sys.path:
+        sys.path.insert(0, mod_dir_str)
+        inserted = True
+
+    async def _run() -> None:
+        with install_simulator(profile_id="mig_check", profile_label="Migraciones") as sim:
+            spec = importlib.util.spec_from_file_location(
+                f"palta_mig_{abs(hash(str(entry_path)))}", entry_path
+            )
+            if spec is None or spec.loader is None:
+                return
+            mod_obj = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod_obj)
+            if hasattr(mod_obj, "init"):
+                await mod_obj.init()
+            for alias, db_wrap in getattr(sim, "_dbs", {}).items():
+                conn = getattr(db_wrap, "_conn", None)
+                if conn is None:
+                    continue
+                fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if fk_rows:
+                    errs.append(
+                        f"Migración SQLite '{alias}' (#347): PRAGMA foreign_key_check reportó {len(fk_rows)} violación(es)."
+                    )
+                ic = conn.execute("PRAGMA integrity_check").fetchone()
+                if ic and str(ic[0]).lower() != "ok":
+                    errs.append(
+                        f"Migración SQLite '{alias}' (#347): PRAGMA integrity_check falló: {ic[0]}."
+                    )
+
+    try:
+        asyncio.run(_run())
+    except Exception as exc:
+        warns.append(f"Migraciones SQLite (#347): No se pudo validar init() en memoria ({exc}).")
+    finally:
+        if inserted and mod_dir_str in sys.path:
+            sys.path.remove(mod_dir_str)
+    return errs, warns
+
+
+def render_user_guide_docs(manifest: dict, schema: dict | None) -> str:
+    """Fase 7 #348: Genera una guía para usuario final en español rioplatense con vistas, respaldos y capturas sugeridas."""
+    mod = manifest.get("module") or {}
+    name = str(mod.get("name") or "Aplicación")
+    summary = str(mod.get("summary") or "Aplicación local de escritorio para paltaforma.")
+    version = str(mod.get("version") or "0.1.0")
+    views = (schema or {}).get("views") or []
+
+    lines = [
+        f"# Guía de uso: {name}",
+        "",
+        f"> Versión `{version}` · Ejecutá esta aplicación de forma local y privada dentro de **paltaforma**.",
+        "",
+        summary,
+        "",
+        "## 1. Primeros pasos",
+        "",
+        f"1. Abrí **paltaforma** e instalá el paquete `.palta` de **{name}** (podés arrastrarlo directo a la ventana o hacer doble clic).",
+        "2. Revisá los permisos solicitados y confirmá la instalación.",
+        "3. Si trabajás con varios contextos (por ejemplo *Personal* y *Estudio*), podés crear perfiles separados desde **Ajustes → Perfiles**.",
+        "",
+        "## 2. Pantallas y vistas disponibles",
+        "",
+    ]
+    if not views:
+        lines.append("- Esta aplicación utiliza una vista personalizada única.")
+    else:
+        for idx, v in enumerate(views, start=1):
+            if not isinstance(v, dict):
+                continue
+            vtitle = str(v.get("title") or v.get("id") or f"Vista {idx}")
+            vtype = str(v.get("type") or "vista")
+            lines.append(f"### {idx}. {vtitle} (`{vtype}`)")
+            lines.append("")
+            if vtype == "form":
+                props = (v.get("input_schema") or {}).get("properties") or {}
+                if props:
+                    campos = ", ".join(str(p.get("title") or k) for k, p in props.items() if isinstance(p, dict))
+                    lines.append(f"- **Campos principales:** {campos}.")
+                lines.append("- *Tip:* presioná `Ctrl+Enter` para guardar sin soltar el teclado.")
+            elif vtype == "data_table":
+                lines.append("- Podés ordenar columnas, filtrar, exportar a CSV/Markdown y ver el detalle con `Enter`.")
+            else:
+                lines.append("- Vista de consulta y resumen interactivo.")
+            lines.append(f"- *Captura sugerida:* `docs/capturas/{slugify(vtitle)}.png`")
+            lines.append("")
+
+    lines.extend([
+        "## 3. Copias de seguridad y recuperación",
+        "",
+        "- Entrá a **Ajustes → Mis datos y respaldos** para exportar una copia `.appbackup` (opcionalmente cifrada con contraseña).",
+        "- Podés agregar un comentario descriptivo antes de guardar (ej.: *«Antes de cierre mensual»*) y restaurar en un perfil separado para comparar datos sin sobrescribir.",
+        "",
+        "## 4. Atajos útiles",
+        "",
+        "- `Ctrl+K`: Paleta rápida para saltar a cualquier vista, acción o perfil.",
+        "- `Alt+1..9`: Cambiar entre pestañas de la aplicación.",
+        "- `Ctrl+L`: Bloquear pantalla momentáneamente sin cerrar tu trabajo.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def run_doctor_checks() -> dict:
+    """Fase 7 #346: Diagnóstico del entorno local de desarrollo de paltaforma."""
+    def _tool_ver(cmd: list[str]) -> tuple[bool, str]:
+        exe = shutil.which(cmd[0])
+        if not exe:
+            return False, "no encontrado en PATH"
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+            out = (proc.stdout or proc.stderr or "").strip().splitlines()
+            return proc.returncode == 0, (out[0] if out else "ok")
+        except Exception as exc:
+            return False, str(exc)
+
+    py_ok = sys.version_info >= (3, 10)
+    node_ok, node_ver = _tool_ver(["node", "--version"])
+    npm_ok, npm_ver = _tool_ver(["npm", "--version"])
+    rustc_ok, rustc_ver = _tool_ver(["rustc", "--version"])
+    cargo_ok, cargo_ver = _tool_ver(["cargo", "--version"])
+
+    lock_path = REPO_ROOT / "src-tauri" / "runtime-lock.json"
+    lock_ok = False
+    lock_detail = "no encontrado"
+    if lock_path.is_file():
+        try:
+            lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+            arts = lock_data.get("artifacts") or []
+            lock_ok = isinstance(arts, list) and len(arts) > 0
+            lock_detail = f"Pyodide {lock_data.get('pyodide_version', '?')} ({len(arts)} artefactos)"
+        except Exception as exc:
+            lock_detail = f"JSON inválido ({exc})"
+
+    sdk_ok = (REPO_ROOT / "sdk" / "host_simulator.py").is_file()
+    writable_ok = os.access(str(Path.cwd()), os.W_OK)
+
+    checks = [
+        {"name": "Python (>= 3.10)", "ok": py_ok, "detail": sys.version.split()[0]},
+        {"name": "Node.js", "ok": node_ok, "detail": node_ver},
+        {"name": "npm", "ok": npm_ok, "detail": npm_ver},
+        {"name": "Rust (rustc)", "ok": rustc_ok, "detail": rustc_ver},
+        {"name": "Cargo", "ok": cargo_ok, "detail": cargo_ver},
+        {"name": "runtime-lock.json", "ok": lock_ok, "detail": lock_detail},
+        {"name": "SDK host_simulator", "ok": sdk_ok, "detail": str(REPO_ROOT / "sdk")},
+        {"name": "Permisos de escritura", "ok": writable_ok, "detail": str(Path.cwd())},
+    ]
+    return {
+        "all_ok": all(c["ok"] for c in checks),
+        "core_ok": py_ok and lock_ok and sdk_ok and writable_ok,
+        "checks": checks,
+    }
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Fase 7 #346: Subcomando `paltaforma doctor`."""
+    report = run_doctor_checks()
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print("Diagnóstico de entorno paltaforma (doctor):")
+        for c in report["checks"]:
+            mark = "OK ✓" if c["ok"] else "FALTA ⚠"
+            print(f"  [{mark}] {c['name']}: {c['detail']}")
+    return 0 if report["core_ok"] else 1
+
+
+def run_module_benchmark(mod_dir: Path, iterations: int = 5) -> dict:
+    """Fase 7 #350: Mide tiempos promedio (ms) de init(), get_ui_schema() y data_actions/SQLite del módulo."""
+    errors, _, manifest = validate_module_dir(mod_dir)
+    if errors or manifest is None:
+        raise ValueError("; ".join(errors) or "Manifiesto inválido.")
+    entry = str((manifest.get("module") or {}).get("entry", "main.py"))
+    entry_path = (mod_dir / entry).resolve()
+    iters = max(1, min(int(iterations), 50))
+
+    sdk_dir = REPO_ROOT / "sdk"
+    if str(sdk_dir) not in sys.path:
+        sys.path.insert(0, str(sdk_dir))
+    from host_simulator import install_simulator  # type: ignore[import-not-found]
+
+    mod_dir_str = str(mod_dir)
+    inserted = False
+    if mod_dir_str not in sys.path:
+        sys.path.insert(0, mod_dir_str)
+        inserted = True
+
+    init_samples: list[float] = []
+    schema_samples: list[float] = []
+    action_samples: dict[str, list[float]] = {}
+
+    async def _bench() -> None:
+        for i in range(iters):
+            with install_simulator(profile_id=f"bench_{i}", profile_label="Benchmark"):
+                spec = importlib.util.spec_from_file_location(
+                    f"palta_bench_{i}_{abs(hash(str(entry_path)))}", entry_path
+                )
+                if spec is None or spec.loader is None:
+                    continue
+                mod_obj = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod_obj)
+
+                t0 = time.perf_counter()
+                if hasattr(mod_obj, "init"):
+                    await mod_obj.init()
+                init_samples.append((time.perf_counter() - t0) * 1000.0)
+
+                t1 = time.perf_counter()
+                schema = await mod_obj.get_ui_schema() if hasattr(mod_obj, "get_ui_schema") else {}
+                schema_samples.append((time.perf_counter() - t1) * 1000.0)
+
+                if isinstance(schema, dict) and hasattr(mod_obj, "run_action"):
+                    for view in schema.get("views") or []:
+                        if not isinstance(view, dict):
+                            continue
+                        da = view.get("data_action")
+                        if not da:
+                            continue
+                        act_name = str(da)
+                        ta = time.perf_counter()
+                        try:
+                            await mod_obj.run_action(act_name, {})
+                            elapsed = (time.perf_counter() - ta) * 1000.0
+                            action_samples.setdefault(act_name, []).append(elapsed)
+                        except Exception:
+                            pass
+
+    try:
+        asyncio.run(_bench())
+    finally:
+        if inserted and mod_dir_str in sys.path:
+            sys.path.remove(mod_dir_str)
+
+    def _stats(vals: list[float]) -> dict:
+        if not vals:
+            return {"avg_ms": 0.0, "min_ms": 0.0, "max_ms": 0.0}
+        return {
+            "avg_ms": round(sum(vals) / len(vals), 3),
+            "min_ms": round(min(vals), 3),
+            "max_ms": round(max(vals), 3),
+        }
+
+    return {
+        "module_id": (manifest.get("module") or {}).get("id"),
+        "iterations": iters,
+        "init": _stats(init_samples),
+        "get_ui_schema": _stats(schema_samples),
+        "actions": {k: _stats(v) for k, v in action_samples.items()},
+    }
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    """Fase 7 #350: Banco de pruebas de rendimiento para módulos paltaforma."""
+    mod_dir = Path(args.dir).resolve()
+    try:
+        res = run_module_benchmark(mod_dir, iterations=args.iterations)
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(f"Benchmark ({res['module_id']} · {res['iterations']} iteraciones):")
+        print(f"  init():          avg {res['init']['avg_ms']:.2f} ms (min {res['init']['min_ms']:.2f} / max {res['init']['max_ms']:.2f})")
+        print(f"  get_ui_schema(): avg {res['get_ui_schema']['avg_ms']:.2f} ms (min {res['get_ui_schema']['min_ms']:.2f} / max {res['get_ui_schema']['max_ms']:.2f})")
+        for act, st in res["actions"].items():
+            print(f"  action '{act}': avg {st['avg_ms']:.2f} ms (min {st['min_ms']:.2f} / max {st['max_ms']:.2f})")
+    return 0
+
+
 def cmd_docs(args: argparse.Namespace) -> int:
     mod_dir = Path(args.dir).resolve()
     errors, _, manifest = validate_module_dir(mod_dir)
@@ -1629,7 +1949,16 @@ def cmd_docs(args: argparse.Namespace) -> int:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
-    md = render_module_docs(manifest)
+    if getattr(args, "user_guide", False):
+        entry = str((manifest.get("module") or {}).get("entry", "main.py"))
+        schema = None
+        try:
+            schema, _ = load_module_schema_in_simulator(mod_dir, entry)
+        except Exception:
+            schema = None
+        md = render_user_guide_docs(manifest, schema)
+    else:
+        md = render_module_docs(manifest)
     if args.out:
         out_path = Path(args.out).resolve()
         out_path.write_text(md, encoding="utf-8")
@@ -1657,6 +1986,11 @@ def main(argv: list[str] | None = None) -> int:
         "--ci",
         action="store_true",
         help="Generar plantilla de GitHub Actions (.github/workflows/paltaforma-ci.yml).",
+    )
+    p_new.add_argument(
+        "--multi-file",
+        action="store_true",
+        help="Crear estructura multi-archivo con carpeta src/*.py.",
     )
     p_new.set_defaults(func=cmd_new)
 
@@ -1699,10 +2033,25 @@ def main(argv: list[str] | None = None) -> int:
     p_reg.add_argument("--sign-key", help="Clave secreta minisign opcional para generar .minisig.")
     p_reg.set_defaults(func=cmd_registry)
 
-    p_docs = sub.add_parser("docs", help="Generar ficha técnica Markdown desde module.toml.")
+    p_docs = sub.add_parser("docs", help="Generar ficha técnica o guía de usuario final desde module.toml.")
     p_docs.add_argument("dir", help="Carpeta del módulo.")
     p_docs.add_argument("--out", help="Ruta del archivo .md de salida (opcional).")
+    p_docs.add_argument(
+        "--user-guide",
+        action="store_true",
+        help="Generar guía para usuario final en español rioplatense con vistas, respaldos y capturas sugeridas.",
+    )
     p_docs.set_defaults(func=cmd_docs)
+
+    p_doc = sub.add_parser("doctor", help="Verificar versiones de Python, Node, Rust, runtime-lock.json y permisos.")
+    p_doc.add_argument("--json", action="store_true", help="Mostrar salida en formato JSON.")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_bench = sub.add_parser("bench", help="Medir tiempos de init(), get_ui_schema() y acciones SQLite del módulo.")
+    p_bench.add_argument("dir", help="Carpeta del módulo.")
+    p_bench.add_argument("--iterations", type=int, default=5, help="Cantidad de iteraciones (default 5).")
+    p_bench.add_argument("--json", action="store_true", help="Mostrar resultados en formato JSON.")
+    p_bench.set_defaults(func=cmd_bench)
 
     p_prev = sub.add_parser("preview-schema", help="Generar simulador HTML interactivo desde get_ui_schema() sin Tauri.")
     p_prev.add_argument("dir", help="Carpeta del módulo.")
