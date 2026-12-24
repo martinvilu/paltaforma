@@ -580,6 +580,20 @@
             </div>
           </div>
           <ul id="private-files-list" class="profiles-list"></ul>
+
+          <hr />
+          <section id="exchange-links-section" class="stack">
+            <div class="inline-actions" style="justify-content: space-between">
+              <h2 style="margin: 0">Vínculos entre aplicaciones (solo lectura)</h2>
+              <button id="btn-exchange-connect-manual" type="button" class="btn btn-sm btn-primary" hidden>
+                Conectar fuente
+              </button>
+            </div>
+            <p class="muted" style="margin: 0">
+              Conectá fuentes contractuales de solo lectura entre tus aplicaciones sin compartir bases SQLite crudas. Podés pausar o revocar cualquier vínculo al instante.
+            </p>
+            <ul id="exchange-links-list" class="profiles-list"></ul>
+          </section>
         </div>
       </div>
 
@@ -963,6 +977,32 @@
       <form method="dialog" class="dialog-actions">
         <button value="close" class="btn btn-primary" autofocus>Cerrar</button>
       </form>
+    </dialog>
+
+    <!-- Powerbox modal: Connect Mediated Read-Only Feed (Fase 4 — SPEC.md §12.5–§12.6) -->
+    <dialog id="exchange-link-dialog" class="dialog-wide" aria-labelledby="exchange-link-title">
+      <h1 id="exchange-link-title">Conectar fuente de datos (solo lectura)</h1>
+      <p id="exchange-link-desc"></p>
+      <p id="exchange-link-reason" class="muted" hidden></p>
+      <label id="exchange-link-schema-row" class="form-field" hidden>
+        <span>Tipo de fuente (esquema contractual)</span>
+        <select id="exchange-link-schema-select"></select>
+      </label>
+      <div id="exchange-providers-list" class="stack"></div>
+      <div id="exchange-l2n-warning" class="warning-box stack" hidden>
+        <strong id="exchange-l2n-title">⚠ Alerta de privacidad: cruce de app local hacia app con red</strong>
+        <p id="exchange-l2n-text" style="margin: 0"></p>
+        <label class="inline-option">
+          <input id="exchange-ack-l2n" type="checkbox" />
+          <span>Entiendo que esta aplicación tiene acceso a red y autorizo que lea esta fuente en solo lectura.</span>
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button id="btn-exchange-link-cancel" type="button" class="btn">Cancelar</button>
+        <button id="btn-exchange-link-confirm" type="button" class="btn btn-primary" disabled>
+          Conectar fuente
+        </button>
+      </div>
     </dialog>
 
     <!-- Signed Remote Registry Catalog modal (QoL #97) -->
