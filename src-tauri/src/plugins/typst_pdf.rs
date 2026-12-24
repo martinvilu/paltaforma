@@ -122,6 +122,83 @@ pub fn read_profile_template(
     fs::read_to_string(&path).map_err(|_| HostError::not_found("La plantilla no existe."))
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TypstTemplateVersion {
+    pub version_id: String,
+    pub saved_at: String,
+    pub size_bytes: usize,
+}
+
+const MAX_TEMPLATE_HISTORY: usize = 5;
+
+fn template_history_dir(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    slug: &str,
+) -> PathBuf {
+    paths
+        .profile_templates_dir(module_id, profile_id)
+        .join(".history")
+        .join(slug)
+}
+
+/// Fase 4 #180: Lists up to the last 5 saved versions of a custom `.typ` template.
+pub fn list_template_history(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    name: &str,
+) -> HostResult<Vec<TypstTemplateVersion>> {
+    let slug = validate_template_slug(name)?;
+    let dir = template_history_dir(paths, module_id, profile_id, &slug);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let mut versions = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("typ") || !p.is_file() {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let meta = fs::metadata(&p).ok();
+        let saved_at = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+            .unwrap_or_else(|| stem.to_string());
+        versions.push(TypstTemplateVersion {
+            version_id: stem.to_string(),
+            saved_at,
+            size_bytes: meta.map(|m| m.len() as usize).unwrap_or(0),
+        });
+    }
+    versions.sort_by(|a, b| b.version_id.cmp(&a.version_id));
+    versions.truncate(MAX_TEMPLATE_HISTORY);
+    Ok(versions)
+}
+
+/// Fase 4 #180: Restores a previous saved version of a custom `.typ` template.
+pub fn restore_template_version(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    name: &str,
+    version_id: &str,
+) -> HostResult<String> {
+    let slug = validate_template_slug(name)?;
+    let clean_vid = validate_template_slug(version_id)?;
+    let hist_path =
+        template_history_dir(paths, module_id, profile_id, &slug).join(format!("{clean_vid}.typ"));
+    let src = fs::read_to_string(&hist_path)
+        .map_err(|_| HostError::not_found("La versión histórica solicitada no existe."))?;
+    save_profile_template(paths, module_id, profile_id, &slug, &src)?;
+    Ok(src)
+}
+
 pub fn save_profile_template(
     paths: &AppPaths,
     module_id: &str,
@@ -139,7 +216,32 @@ pub fn save_profile_template(
     fs::create_dir_all(&dir)
         .map_err(|_| HostError::backend("No se pudo crear directorio de plantillas."))?;
     let fname = format!("{slug}.typ");
-    write_file_atomic(&dir.join(&fname), source.as_bytes())?;
+    let live_path = dir.join(&fname);
+    // Fase 4 #180: Snapshot previous content before overwriting (keep last 5 versions)
+    if live_path.is_file() {
+        if let Ok(prev_bytes) = fs::read(&live_path) {
+            if prev_bytes != source.as_bytes() {
+                let hdir = template_history_dir(paths, module_id, profile_id, &slug);
+                if fs::create_dir_all(&hdir).is_ok() {
+                    let vid = format!("v_{}", chrono::Utc::now().timestamp_millis());
+                    let _ = write_file_atomic(&hdir.join(format!("{vid}.typ")), &prev_bytes);
+                    if let Ok(entries) = fs::read_dir(&hdir) {
+                        let mut hist: Vec<PathBuf> = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("typ"))
+                            .collect();
+                        hist.sort();
+                        while hist.len() > MAX_TEMPLATE_HISTORY {
+                            let oldest = hist.remove(0);
+                            let _ = fs::remove_file(oldest);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    write_file_atomic(&live_path, source.as_bytes())?;
     Ok(TypstTemplateInfo {
         id: format!("templates/{fname}"),
         name: slug,
@@ -477,7 +579,7 @@ pub fn import_typst_package_from_zip(
     })
 }
 
-const PAGE_PREAMBLE: &str = r#"
+const PAGE_PREAMBLE: &str = r##"
 #let data = json("/_ctx/data.json")
 #let meta = json("/_ctx/meta.json")
 #set document(title: meta.title, date: datetime.today())
@@ -487,7 +589,45 @@ const PAGE_PREAMBLE: &str = r#"
 #let brand_sub = branding.at("subtitle", default: "")
 #let brand_footer = branding.at("footer", default: "")
 #let brand_logo = branding.at("logo_file", default: none)
+#let brand_font_key = branding.at("font_family", default: "sans")
+#let brand_accent_hex = branding.at("accent_color", default: "#2d6a4f")
+#let brand_accent = rgb(brand_accent_hex)
 #let wm_text = meta.at("watermark", default: none)
+#let qr_rows = meta.at("qr_rows", default: none)
+#let qr_caption = meta.at("qr_caption", default: none)
+
+#set text(
+  font: if brand_font_key == "serif" { ("Linux Libertine", "New Computer Modern", "DejaVu Serif") }
+        else if brand_font_key == "mono" { ("DejaVu Sans Mono", "Liberation Mono") }
+        else { ("New Computer Modern Sans", "DejaVu Sans", "Linux Libertine") }
+)
+
+#let render_qr_block() = {
+  if qr_rows != none and qr_rows.len() > 0 {
+    let n = qr_rows.len()
+    let cell = 1.65pt
+    v(4mm)
+    align(right)[
+      #box(inset: 4pt, stroke: 0.5pt + luma(200), radius: 3pt)[
+        #grid(
+          columns: (cell,) * n,
+          rows: (cell,) * n,
+          gutter: 0pt,
+          ..qr_rows.flatten().map(bit => rect(
+            width: cell,
+            height: cell,
+            fill: if bit == 1 { black } else { white },
+            stroke: none,
+          ))
+        )
+        #if qr_caption != none and qr_caption != "" [
+          #v(2pt)
+          #align(center)[#text(size: 7pt, fill: luma(90))[#qr_caption]]
+        ]
+      ]
+    ]
+  }
+}
 
 #let paper_cfg = meta.at("paper", default: "a4")
 #let margin_preset = meta.at("margins", default: "normal")
@@ -509,7 +649,7 @@ const PAGE_PREAMBLE: &str = r#"
   else if type(val) == bool { if val { "Sí" } else { "No" } }
   else { str(val) }
 }
-"#;
+"##;
 
 const TEMPLATE_TABLE_1_0: &str = r#"
 #set page(
@@ -537,12 +677,12 @@ const TEMPLATE_TABLE_1_0: &str = r#"
       #if brand_sub != "" [\ #text(size: 8.5pt, fill: luma(100))[#brand_sub]]
     ]
   )
-  #line(length: 100%, stroke: 0.4pt + luma(200))
+  #line(length: 100%, stroke: 0.7pt + brand_accent)
   #v(3mm)
 ]
 
 #let title_str = data.at("title", default: meta.title)
-#text(size: 16pt, weight: "bold")[#title_str]
+#text(size: 16pt, weight: "bold", fill: brand_accent)[#title_str]
 #v(2mm)
 #text(size: 8.5pt, fill: luma(100))[Fecha: #datetime.today().display("[year]-[month]-[day]")]
 #v(4mm)
@@ -560,13 +700,14 @@ const TEMPLATE_TABLE_1_0: &str = r#"
     stroke: (x: none, y: 0.5pt + luma(210)),
     inset: 6pt,
     table.header(
-      ..cols.map(c => text(weight: "bold")[#fmt_cell(c)])
+      ..cols.map(c => text(weight: "bold", fill: brand_accent)[#fmt_cell(c)])
     ),
     ..rows.flatten().map(c => fmt_cell(c))
   )
 } else {
   [Sin datos para mostrar.]
 }
+#render_qr_block()
 "#;
 
 const TEMPLATE_REPORT_1_0: &str = r#"
@@ -648,6 +789,7 @@ const TEMPLATE_REPORT_1_0: &str = r#"
   }
   v(3mm)
 }
+#render_qr_block()
 "#;
 
 const TEMPLATE_RECEIPT_1_0: &str = r#"
@@ -715,6 +857,7 @@ const TEMPLATE_RECEIPT_1_0: &str = r#"
 #v(3mm)
 #let notes = data.at("footer", default: if show_brand and brand_footer != "" { brand_footer } else { "Documento no válido como factura." })
 #align(center)[#text(size: 7.5pt, fill: luma(100))[#fmt_cell(notes)]]
+#render_qr_block()
 "#;
 
 const TEMPLATE_LETTER_1_0: &str = r#"
@@ -782,6 +925,7 @@ const TEMPLATE_LETTER_1_0: &str = r#"
   #v(10mm)
   *#fmt_cell(data.signature)*
 ]
+#render_qr_block()
 "#;
 
 /// Fase 3 #126: Built-in professional invoice / quote template with subtotals & IVA
@@ -865,6 +1009,7 @@ const TEMPLATE_INVOICE_1_0: &str = r#"
   #v(6mm)
   #text(size: 8.5pt, fill: luma(90))[#fmt_cell(data.notes)]
 ]
+#render_qr_block()
 "#;
 
 /// Fase 3 #127: Built-in adhesive label grid template (e.g. 3×8, 2×5)
@@ -1335,6 +1480,29 @@ fn compile_document(
         "narrow" | "wide" => options.margins.as_str(),
         _ => "normal",
     };
+    let font_family = match pp.font_family.as_str() {
+        "serif" | "mono" => pp.font_family.as_str(),
+        _ => "sans",
+    };
+    let accent_color = pp
+        .accent_color
+        .as_deref()
+        .filter(|c| is_valid_hex_color(c))
+        .unwrap_or("#2d6a4f");
+    let qr_text = data
+        .get("qr_text")
+        .or_else(|| data.get("qr"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let qr_rows = qr_text.and_then(encode_qr_matrix);
+    let qr_caption = data
+        .get("qr_caption")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(qr_text);
+
     let meta_bytes = serde_json::to_vec(&json!({
         "title": options.title,
         "paper": options.paper,
@@ -1342,12 +1510,16 @@ fn compile_document(
         "locale": options.locale,
         "profile": profile_id,
         "watermark": watermark,
+        "qr_rows": qr_rows,
+        "qr_caption": qr_caption,
         "branding": {
             "include_branding": include_branding,
             "organization": pp.organization,
             "subtitle": pp.subtitle,
             "footer": pp.footer,
             "logo_file": logo_file,
+            "font_family": font_family,
+            "accent_color": accent_color,
         }
     }))
     .map_err(|_| HostError::backend("No se pudo serializar meta JSON."))?;
@@ -1381,6 +1553,217 @@ fn compile_document(
     }
 
     Ok(document)
+}
+
+fn is_valid_hex_color(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Fase 4 #176: Pure-Rust deterministic Byte-mode QR code encoder (ISO/IEC 18004, Versions 1..=4, EC Level L).
+/// Produces a square 0/1 matrix renderable natively as Typst rectangles with zero external dependencies.
+pub fn encode_qr_matrix(text: &str) -> Option<Vec<Vec<u8>>> {
+    let data = text.as_bytes();
+    // Version table (1..=4, EC level L): (version, size, total_data_cw, ec_cw, alignment_center)
+    let specs: &[(usize, usize, usize, usize, Option<usize>)] = &[
+        (1, 21, 19, 7, None),
+        (2, 25, 34, 10, Some(18)),
+        (3, 29, 55, 15, Some(22)),
+        (4, 33, 80, 20, Some(26)),
+    ];
+    let &(_ver, size, data_cw, ec_cw, align_c) = specs
+        .iter()
+        .find(|&&(_, _, dcw, _, _)| data.len() + 2 <= dcw)?;
+
+    // Build bit stream: Byte mode (0100) + 8-bit length + bytes + terminator + pad
+    let mut bits: Vec<u8> = Vec::with_capacity(data_cw * 8);
+    let push_bits = |bits: &mut Vec<u8>, val: usize, count: usize| {
+        for i in (0..count).rev() {
+            bits.push(((val >> i) & 1) as u8);
+        }
+    };
+    push_bits(&mut bits, 0b0100, 4);
+    push_bits(&mut bits, data.len(), 8);
+    for &b in data {
+        push_bits(&mut bits, b as usize, 8);
+    }
+    let rem_bits = (data_cw * 8).saturating_sub(bits.len());
+    bits.extend(std::iter::repeat_n(0, rem_bits.min(4)));
+    while !bits.len().is_multiple_of(8) {
+        bits.push(0);
+    }
+    let mut codewords: Vec<u8> = bits
+        .chunks(8)
+        .map(|c| c.iter().fold(0u8, |acc, &b| (acc << 1) | b))
+        .collect();
+    let pad_bytes = [0xECu8, 0x11u8];
+    let mut p_idx = 0;
+    while codewords.len() < data_cw {
+        codewords.push(pad_bytes[p_idx % 2]);
+        p_idx += 1;
+    }
+
+    // GF(256) Reed-Solomon generator & remainder (primitive poly 0x11D)
+    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut res = 0u8;
+        while b > 0 {
+            if b & 1 != 0 {
+                res ^= a;
+            }
+            let hi = a & 0x80;
+            a <<= 1;
+            if hi != 0 {
+                a ^= 0x1D;
+            }
+            b >>= 1;
+        }
+        res
+    }
+    let mut gen = vec![1u8];
+    let mut alpha = 1u8;
+    for _ in 0..ec_cw {
+        let mut next = vec![0u8; gen.len() + 1];
+        for (i, &g) in gen.iter().enumerate() {
+            next[i] ^= g;
+            next[i + 1] ^= gf_mul(g, alpha);
+        }
+        gen = next;
+        alpha = gf_mul(alpha, 2);
+    }
+    let mut rem = vec![0u8; ec_cw];
+    for &cw in &codewords {
+        let factor = cw ^ rem[0];
+        rem.rotate_left(1);
+        rem[ec_cw - 1] = 0;
+        for i in 0..ec_cw {
+            rem[i] ^= gf_mul(gen[i + 1], factor);
+        }
+    }
+    codewords.extend_from_slice(&rem);
+
+    // Place function patterns
+    let mut grid = vec![vec![0u8; size]; size];
+    let mut reserved = vec![vec![false; size]; size];
+
+    let place_finder = |grid: &mut Vec<Vec<u8>>, res: &mut Vec<Vec<bool>>, r0: isize, c0: isize| {
+        for dr in -1..=7isize {
+            for dc in -1..=7isize {
+                let r = r0 + dr;
+                let c = c0 + dc;
+                if r < 0 || c < 0 || r >= size as isize || c >= size as isize {
+                    continue;
+                }
+                let dark = (0..=6).contains(&dr)
+                    && (0..=6).contains(&dc)
+                    && (dr == 0
+                        || dr == 6
+                        || dc == 0
+                        || dc == 6
+                        || ((2..=4).contains(&dr) && (2..=4).contains(&dc)));
+                grid[r as usize][c as usize] = u8::from(dark);
+                res[r as usize][c as usize] = true;
+            }
+        }
+    };
+    place_finder(&mut grid, &mut reserved, 0, 0);
+    place_finder(&mut grid, &mut reserved, 0, (size - 7) as isize);
+    place_finder(&mut grid, &mut reserved, (size - 7) as isize, 0);
+
+    // Timing patterns
+    for i in 8..(size - 8) {
+        let dark = u8::from(i.is_multiple_of(2));
+        grid[6][i] = dark;
+        reserved[6][i] = true;
+        grid[i][6] = dark;
+        reserved[i][6] = true;
+    }
+
+    // Alignment pattern (Versions 2..=4)
+    if let Some(ac) = align_c {
+        for dr in -2..=2isize {
+            for dc in -2..=2isize {
+                let r = (ac as isize + dr) as usize;
+                let c = (ac as isize + dc) as usize;
+                let dark = dr.abs() == 2 || dc.abs() == 2 || (dr == 0 && dc == 0);
+                grid[r][c] = u8::from(dark);
+                reserved[r][c] = true;
+            }
+        }
+    }
+
+    // Dark module & reserve format info areas
+    grid[size - 8][8] = 1;
+    reserved[size - 8][8] = true;
+    for i in 0..9 {
+        reserved[8][i] = true;
+        reserved[i][8] = true;
+    }
+    for i in (size - 8)..size {
+        reserved[8][i] = true;
+        reserved[i][8] = true;
+    }
+
+    // Zig-zag data placement with Mask 0 ((r + c) % 2 == 0)
+    let mut bit_idx = 0usize;
+    let total_bits = codewords.len() * 8;
+    let mut col = (size as isize) - 1;
+    let mut upward = true;
+    while col > 0 {
+        if col == 6 {
+            col -= 1;
+        }
+        for step in 0..size {
+            let r = if upward { size - 1 - step } else { step };
+            for dx in 0..2isize {
+                let c = (col - dx) as usize;
+                if reserved[r][c] {
+                    continue;
+                }
+                let bit = if bit_idx < total_bits {
+                    (codewords[bit_idx / 8] >> (7 - (bit_idx % 8))) & 1
+                } else {
+                    0
+                };
+                bit_idx += 1;
+                let mask = u8::from((r + c).is_multiple_of(2));
+                grid[r][c] = bit ^ mask;
+            }
+        }
+        upward = !upward;
+        col -= 2;
+    }
+
+    // Format information for EC Level L (01) + Mask 0 (000) -> 15-bit BCH + XOR 0x5412 = 0x77C4
+    let fmt: u16 = 0x77C4;
+    let fmt_bit = |i: usize| ((fmt >> (14 - i)) & 1) as u8;
+    let coords1 = [
+        (8, 0),
+        (8, 1),
+        (8, 2),
+        (8, 3),
+        (8, 4),
+        (8, 5),
+        (8, 7),
+        (8, 8),
+        (7, 8),
+        (5, 8),
+        (4, 8),
+        (3, 8),
+        (2, 8),
+        (1, 8),
+        (0, 8),
+    ];
+    for (i, &(r, c)) in coords1.iter().enumerate() {
+        grid[r][c] = fmt_bit(i);
+    }
+    for i in 0..7 {
+        grid[size - 1 - i][8] = fmt_bit(i);
+    }
+    for i in 0..8 {
+        grid[8][size - 8 + i] = fmt_bit(7 + i);
+    }
+
+    Some(grid)
 }
 
 /// Fase 3 #130: Parses a human page-selection string like `"1-3, 5"` into sorted 1-based indices.
@@ -2167,5 +2550,71 @@ mod tests {
         assert!(compile_platform_pdf("@platform/table:1.0", &json!({}), &opts).is_err());
         let ok_opts = ExportPdfOptions::default();
         assert!(compile_platform_pdf("templates/custom.typ", &json!({}), &ok_opts).is_err());
+    }
+
+    #[test]
+    fn fase4_qr_branding_fonts_and_template_version_history() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+
+        // #176: Pure-Rust QR matrix encoder + compilation inside report template
+        let mat = encode_qr_matrix("https://paltaforma.ar/v/1234").unwrap();
+        assert!(mat.len() >= 21);
+        assert_eq!(mat.len(), mat[0].len());
+        // Top-left 7x7 finder pattern corners are dark
+        assert_eq!(mat[0][0], 1);
+        assert_eq!(mat[0][6], 1);
+        assert_eq!(mat[6][0], 1);
+
+        let branding = PrintProfile {
+            organization: "Estudio Sur".into(),
+            font_family: "serif".into(),
+            accent_color: Some("#1b4332".into()),
+            ..Default::default()
+        };
+        let doc = compile_document(
+            "@platform/report:1.0",
+            &json!({
+                "title": "Comprobante con QR",
+                "qr_text": "https://paltaforma.ar/doc/42",
+                "qr_caption": "Verificar autenticidad",
+                "sections": [{"heading": "Detalle", "body": "Prueba con fuente serif y acento."}]
+            }),
+            &ExportPdfOptions::default(),
+            "default",
+            Some(&branding),
+            None,
+            None,
+            None,
+            vec![],
+            true,
+            MAX_TYPST_JSON_BYTES,
+        )
+        .unwrap();
+        assert_eq!(doc.pages.len(), 1);
+        let pdf = export_pdf_bytes(&doc, "1.7").unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.7"));
+
+        // #180: Template history keeps at most 5 snapshots and restores cleanly
+        for i in 1..=7 {
+            save_profile_template(
+                &paths,
+                "org.test.app",
+                "default",
+                "acta",
+                &format!("= Versión {i}\n"),
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let hist = list_template_history(&paths, "org.test.app", "default", "acta").unwrap();
+        assert_eq!(hist.len(), 5);
+        let oldest = hist.last().unwrap().version_id.clone();
+        let restored =
+            restore_template_version(&paths, "org.test.app", "default", "acta", &oldest).unwrap();
+        assert!(restored.contains("Versión"));
+        let on_disk = read_profile_template(&paths, "org.test.app", "default", "acta").unwrap();
+        assert_eq!(on_disk, restored);
     }
 }

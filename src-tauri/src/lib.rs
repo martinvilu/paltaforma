@@ -12,17 +12,19 @@ pub mod protocol;
 pub mod registry;
 
 use crate::backup::{
-    create_appbackup_for_profile, inspect_appbackup, restore_appbackup_for_profile,
-    BackupInspection, BackupMetadata,
+    attach_live_row_counts, create_appbackup_for_profile, inspect_appbackup,
+    restore_appbackup_for_profile, restore_appbackup_selective, write_sha256_sidecar,
+    BackupInspection, BackupMetadata, RestoreSelection,
 };
 use crate::bootstrap::{check_bootstrap_status, run_bootstrap, BootstrapStatus, RuntimeLock};
 use crate::broker::{CapabilityBroker, LaunchInfo};
 use crate::config::{
-    clear_profile_net_cache, compare_module_profiles_storage, compute_profile_storage_stats,
-    create_profile, delete_profile, duplicate_profile, mark_profile_backup_now, rename_profile,
-    update_profile_color, update_profile_meta, AppPaths, GlobalSettings, InstalledModuleRecord,
-    PermissionsStore, PrintProfile, ProfileRecord, ProfileStorageComparison, ProfileStorageStats,
-    SidecarTrustLevel, WindowState, DEFAULT_PROFILE_ID, HOST_VERSION,
+    cleanup_stale_temp_files, clear_profile_net_cache, compare_module_profiles_storage,
+    compute_profile_storage_stats, create_profile, delete_profile, duplicate_profile,
+    get_disk_free_bytes, mark_profile_backup_now, rename_profile, set_profile_archived,
+    set_profile_offline, update_profile_color, update_profile_meta, AppPaths, GlobalSettings,
+    InstalledModuleRecord, PermissionsStore, PrintProfile, ProfileRecord, ProfileStorageComparison,
+    ProfileStorageStats, SidecarTrustLevel, WindowState, DEFAULT_PROFILE_ID, HOST_VERSION,
 };
 use crate::deeplink::{
     create_app_shortcut, parse_paltaforma_uri, register_os_scheme_handler, ParsedDeepLink,
@@ -41,8 +43,9 @@ use crate::plugins::exchange::{
 };
 use crate::plugins::files::{
     delete_private_file_for_profile, delete_private_files_batch_for_profile,
-    list_granted_folders_for_profile, list_private_files_for_profile,
-    read_private_file_for_profile, read_private_file_preview_for_profile,
+    export_private_files_zip_for_profile, list_granted_folders_for_profile,
+    list_private_files_for_profile, read_private_file_for_profile,
+    read_private_file_preview_for_profile, read_private_image_preview_for_profile,
     rename_granted_folder_for_profile, resolve_granted_folder_path,
     revoke_granted_folder_for_profile, PersistentFolderStatus, PrivateFileInfo,
 };
@@ -59,9 +62,10 @@ use crate::plugins::sqlite::{
 };
 use crate::plugins::typst_pdf::{
     compile_to_temp_pdf, delete_profile_template, get_builtin_template_source,
-    import_typst_package_from_zip, list_profile_templates, list_verified_typst_packages,
-    list_verified_typst_packages_detailed, preview_template_draft, read_profile_template,
-    save_profile_template, ExportPdfOptions, TypstTemplateInfo, VerifiedTypstPackageStatus,
+    import_typst_package_from_zip, list_profile_templates, list_template_history,
+    list_verified_typst_packages, list_verified_typst_packages_detailed, preview_template_draft,
+    read_profile_template, restore_template_version, save_profile_template, ExportPdfOptions,
+    TypstTemplateInfo, TypstTemplateVersion, VerifiedTypstPackageStatus,
 };
 use crate::plugins::DialogProvider;
 use crate::registry::{verify_signed_registry, RegistryIndex};
@@ -1048,6 +1052,7 @@ async fn create_backup_dialog(
     module_id: String,
     profile_id: Option<String>,
     passphrase: Option<String>,
+    write_sha256: Option<bool>,
 ) -> Result<Option<BackupMetadata>, HostError> {
     let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
     let stamp = chrono::Utc::now().format("%Y-%m-%d");
@@ -1091,8 +1096,12 @@ async fn create_backup_dialog(
     let mod_id_c = module_id.clone();
     let pid_c = pid.clone();
     let dest_c = path.clone();
+    let write_sha = write_sha256.unwrap_or(false);
     let meta = tokio::task::spawn_blocking(move || {
         let m = create_appbackup_for_profile(&paths, &mod_id_c, &pid_c, &dest_c, pass.as_deref())?;
+        if write_sha {
+            let _ = write_sha256_sidecar(&dest_c);
+        }
         let _ = mark_profile_backup_now(&paths, &mod_id_c, &pid_c);
         Ok::<BackupMetadata, HostError>(m)
     })
@@ -1408,7 +1417,9 @@ async fn update_app_profile_color(
 #[tauri::command]
 async fn pick_and_inspect_backup(
     app: AppHandle,
+    state: State<'_, HostState>,
     module_id: String,
+    profile_id: Option<String>,
     passphrase: Option<String>,
 ) -> Result<Option<(String, BackupInspection)>, HostError> {
     let (tx, rx) = oneshot::channel();
@@ -1427,28 +1438,44 @@ async fn pick_and_inspect_backup(
         .ok_or_else(|| HostError::invalid_params("Ruta de respaldo inválida."))?;
     let path_str = path.to_string_lossy().to_string();
     let pass = passphrase.filter(|s| !s.is_empty());
-    let insp =
-        tokio::task::spawn_blocking(move || inspect_appbackup(&module_id, &path, pass.as_deref()))
-            .await
-            .map_err(|_| HostError::backend("Error al inspeccionar respaldo."))??;
+    let paths = state.broker.paths.clone();
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let insp = tokio::task::spawn_blocking(move || {
+        let mut i = inspect_appbackup(&module_id, &path, pass.as_deref())?;
+        if i.unlocked {
+            attach_live_row_counts(&paths, &module_id, &pid, &mut i);
+        }
+        Ok::<BackupInspection, HostError>(i)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al inspeccionar respaldo."))??;
     Ok(Some((path_str, insp)))
 }
 
 #[tauri::command]
 async fn inspect_backup_path(
+    state: State<'_, HostState>,
     module_id: String,
+    profile_id: Option<String>,
     backup_path: String,
     passphrase: Option<String>,
 ) -> Result<BackupInspection, HostError> {
     let pass = passphrase.filter(|s| !s.is_empty());
+    let paths = state.broker.paths.clone();
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
     tokio::task::spawn_blocking(move || {
-        inspect_appbackup(&module_id, &PathBuf::from(backup_path), pass.as_deref())
+        let mut i = inspect_appbackup(&module_id, &PathBuf::from(backup_path), pass.as_deref())?;
+        if i.unlocked {
+            attach_live_row_counts(&paths, &module_id, &pid, &mut i);
+        }
+        Ok::<BackupInspection, HostError>(i)
     })
     .await
     .map_err(|_| HostError::backend("Error al inspeccionar respaldo."))?
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn restore_backup_from_path(
     state: State<'_, HostState>,
     module_id: String,
@@ -1456,6 +1483,7 @@ async fn restore_backup_from_path(
     backup_path: String,
     passphrase: Option<String>,
     create_new_profile_label: Option<String>,
+    selection: Option<RestoreSelection>,
 ) -> Result<Value, HostError> {
     let paths = state.broker.paths.clone();
     let pass = passphrase.filter(|s| !s.is_empty());
@@ -1476,13 +1504,15 @@ async fn restore_backup_from_path(
     }
 
     let pid_c = target_pid.clone();
+    let sel = selection.unwrap_or_default();
     let meta = tokio::task::spawn_blocking(move || {
-        restore_appbackup_for_profile(
+        restore_appbackup_selective(
             &paths,
             &module_id,
             &pid_c,
             &PathBuf::from(backup_path),
             pass.as_deref(),
+            sel,
         )
     })
     .await
@@ -2130,6 +2160,197 @@ fn exchange_clear_audit(state: State<'_, HostState>) -> Result<(), HostError> {
     clear_exchange_audit(&state.broker.paths)
 }
 
+// ===== Fase 4 QoL (#151-#200) Host Commands =====
+
+#[tauri::command]
+fn set_profile_archived_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: String,
+    archived: bool,
+) -> Result<ProfileRecord, HostError> {
+    set_profile_archived(&state.broker.paths, &module_id, &profile_id, archived)
+}
+
+#[tauri::command]
+fn set_profile_offline_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: String,
+    always_offline: bool,
+) -> Result<ProfileRecord, HostError> {
+    set_profile_offline(&state.broker.paths, &module_id, &profile_id, always_offline)
+}
+
+#[tauri::command]
+fn list_template_history_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    name: String,
+) -> Result<Vec<TypstTemplateVersion>, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    list_template_history(&state.broker.paths, &module_id, pid, &name)
+}
+
+#[tauri::command]
+fn restore_template_version_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    name: String,
+    version_id: String,
+) -> Result<String, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    restore_template_version(&state.broker.paths, &module_id, pid, &name, &version_id)
+}
+
+#[tauri::command]
+async fn export_typst_template_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    name: String,
+) -> Result<bool, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let src = read_profile_template(&state.broker.paths, &module_id, &pid, &name)?;
+    let suggested = format!("{}.typ", name.trim_end_matches(".typ"));
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Exportar plantilla Typst (.typ)")
+        .set_file_name(&suggested)
+        .add_filter("Plantilla Typst", &["typ"])
+        .save_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(false);
+    };
+    let dest = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta destino inválida."))?;
+    crate::plugins::write_file_atomic(&dest, src.as_bytes())?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn import_typst_template_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Option<TypstTemplateInfo>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Importar plantilla Typst (.typ)")
+        .add_filter("Plantilla Typst", &["typ"])
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let path = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta de plantilla inválida."))?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("importada")
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let source = std::fs::read_to_string(&path)
+        .map_err(|_| HostError::backend("No se pudo leer el archivo .typ seleccionado."))?;
+    let saved = save_profile_template(&state.broker.paths, &module_id, &pid, &stem, &source)?;
+    Ok(Some(saved))
+}
+
+#[tauri::command]
+async fn export_private_files_zip_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<usize, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let suggested = format!(
+        "{}-{}-archivos.zip",
+        slugify_filename(&module_id),
+        slugify_filename(&pid)
+    );
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Exportar archivos privados (.zip)")
+        .set_file_name(&suggested)
+        .add_filter("Archivo ZIP", &["zip"])
+        .save_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(0);
+    };
+    let dest = file_path_to_pathbuf(fp)
+        .ok_or_else(|| HostError::invalid_params("Ruta destino inválida."))?;
+    let paths = state.broker.paths.clone();
+    let dest_c = dest.clone();
+    let count = tokio::task::spawn_blocking(move || {
+        export_private_files_zip_for_profile(&paths, &module_id, &pid, &dest_c)
+    })
+    .await
+    .map_err(|_| HostError::backend("Error al empaquetar archivos privados."))??;
+    state
+        .broker
+        .ui_sink
+        .emit_file_exported("host", "Archivos privados exportados (.zip)", &dest);
+    Ok(count)
+}
+
+#[tauri::command]
+fn read_private_image_preview(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    key: String,
+) -> Result<Value, HostError> {
+    let pid = profile_id.as_deref().unwrap_or(DEFAULT_PROFILE_ID);
+    read_private_image_preview_for_profile(&state.broker.paths, &module_id, pid, &key)
+}
+
+#[tauri::command]
+fn set_tray_unread_count(app: AppHandle, count: usize) -> Result<(), HostError> {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let tip = if count > 0 {
+            format!("paltaforma — {count} mensaje(s) sin leer")
+        } else {
+            "paltaforma".to_string()
+        };
+        let _ = tray.set_tooltip(Some(&tip));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn check_disk_space_mb(state: State<'_, HostState>) -> Value {
+    let free_bytes = get_disk_free_bytes(&state.broker.paths.root);
+    let free_mb = free_bytes.map(|b| b / (1024 * 1024));
+    let low_space_warning = free_mb.is_some_and(|mb| mb < 500);
+    json!({
+        "free_mb": free_mb,
+        "low_space_warning": low_space_warning,
+    })
+}
+
 // ===== QoL Category 9 & 10: Logs, Dev Hot Reload, Signed Registry, Sidecar Assistant, Host Update (#90, #92, #97-#99) =====
 
 #[tauri::command]
@@ -2459,6 +2680,16 @@ pub fn run() {
             paths.ensure_base_dirs()?;
             paths.clear_temp_files();
 
+            // Fase 4 #193: Periodic 6-hour cleanup of orphaned files in `temp/files/`
+            let cleanup_paths = paths.clone();
+            tauri::async_runtime::spawn(async move {
+                const SIX_HOURS_SECS: u64 = 6 * 3600;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(SIX_HOURS_SECS)).await;
+                    let _ = cleanup_stale_temp_files(&cleanup_paths, SIX_HOURS_SECS);
+                }
+            });
+
             // Register `paltaforma://` URI scheme at runtime (including AppImage on Linux)
             let _ = register_os_scheme_handler();
 
@@ -2718,6 +2949,16 @@ pub fn run() {
             exchange_revoke_link,
             exchange_get_audit,
             exchange_clear_audit,
+            set_profile_archived_cmd,
+            set_profile_offline_cmd,
+            list_template_history_cmd,
+            restore_template_version_cmd,
+            export_typst_template_dialog,
+            import_typst_template_dialog,
+            export_private_files_zip_dialog,
+            read_private_image_preview,
+            set_tray_unread_count,
+            check_disk_space_mb,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar paltaforma");

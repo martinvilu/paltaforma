@@ -54,9 +54,96 @@ pub struct BackupInspection {
     pub created_at: Option<String>,
     pub schema_versions: BTreeMap<String, u32>,
     pub db_files: Vec<String>,
+    #[serde(default)]
+    pub db_row_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub live_db_row_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub has_templates: bool,
+    #[serde(default)]
+    pub has_files: bool,
+    #[serde(default)]
+    pub has_settings: bool,
     pub file_count: usize,
     pub total_bytes: u64,
     pub matches_module: bool,
+}
+
+/// Fase 4 #173: Selective component flags when restoring a `.appbackup`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct RestoreSelection {
+    #[serde(default = "default_true_sel")]
+    pub restore_db: bool,
+    #[serde(default = "default_true_sel")]
+    pub restore_settings: bool,
+    #[serde(default = "default_true_sel")]
+    pub restore_files: bool,
+    #[serde(default = "default_true_sel")]
+    pub restore_templates: bool,
+}
+
+fn default_true_sel() -> bool {
+    true
+}
+
+impl Default for RestoreSelection {
+    fn default() -> Self {
+        Self {
+            restore_db: true,
+            restore_settings: true,
+            restore_files: true,
+            restore_templates: true,
+        }
+    }
+}
+
+fn count_db_file_rows(path: &Path) -> u64 {
+    let Ok(conn) = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return 0;
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    ) else {
+        return 0;
+    };
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    let mut total = 0u64;
+    for name in names {
+        let escaped = format!("\"{}\"", name.replace('"', "\"\""));
+        if let Ok(cnt) = conn.query_row(&format!("SELECT COUNT(*) FROM {escaped}"), [], |r| {
+            r.get::<_, i64>(0)
+        }) {
+            total = total.saturating_add(cnt.max(0) as u64);
+        }
+    }
+    total
+}
+
+/// Fase 4 #172: Writes a companion `.sha256` verification file next to the `.appbackup`.
+pub fn write_sha256_sidecar(backup_path: &Path) -> HostResult<PathBuf> {
+    let bytes = fs::read(backup_path).map_err(|_| {
+        HostError::not_found("No se encontró el archivo .appbackup para generar .sha256.")
+    })?;
+    let digest = sha256_hex(&bytes);
+    let fname = backup_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("backup.appbackup");
+    let mut sidecar = backup_path.as_os_str().to_os_string();
+    sidecar.push(".sha256");
+    let sidecar_path = PathBuf::from(sidecar);
+    let content = format!("{digest}  {fname}\n");
+    write_file_atomic(&sidecar_path, content.as_bytes())?;
+    Ok(sidecar_path)
 }
 
 /// Inspects a `.appbackup` container without modifying any profile data (QoL #45).
@@ -86,6 +173,11 @@ pub fn inspect_appbackup(
                     created_at: None,
                     schema_versions: BTreeMap::new(),
                     db_files: Vec::new(),
+                    db_row_counts: BTreeMap::new(),
+                    live_db_row_counts: BTreeMap::new(),
+                    has_templates: false,
+                    has_files: false,
+                    has_settings: false,
                     file_count: 0,
                     total_bytes,
                     matches_module: true,
@@ -156,6 +248,30 @@ pub fn inspect_appbackup(
         .keys()
         .filter_map(|k| k.strip_prefix("db/").map(String::from))
         .collect();
+    // Fase 4 #174: Count rows per staged DB in backup for pre-restore comparison
+    let mut db_row_counts = BTreeMap::new();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "paltaforma_insp_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    if !db_files.is_empty() && fs::create_dir_all(&tmp_dir).is_ok() {
+        for dbf in &db_files {
+            if let Some(bytes) = extracted.get(&format!("db/{dbf}")) {
+                let staged = tmp_dir.join(dbf);
+                if fs::write(&staged, bytes).is_ok() {
+                    db_row_counts.insert(dbf.clone(), count_db_file_rows(&staged));
+                    let _ = fs::remove_file(&staged);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    let has_templates = extracted.keys().any(|k| k.starts_with("templates/"));
+    let has_files = extracted
+        .keys()
+        .any(|k| k.starts_with("files/") || k.starts_with("assets/"));
+    let has_settings =
+        extracted.contains_key("app_settings.json") || extracted.contains_key("print_profile.json");
     let matches_module = meta.module_id == expected_module_id;
 
     Ok(BackupInspection {
@@ -169,10 +285,38 @@ pub fn inspect_appbackup(
         created_at: Some(meta.created_at),
         schema_versions: meta.schema_versions,
         db_files,
+        db_row_counts,
+        live_db_row_counts: BTreeMap::new(),
+        has_templates,
+        has_files,
+        has_settings,
         file_count: extracted.len().saturating_sub(1),
         total_bytes,
         matches_module,
     })
+}
+
+/// Fase 4 #174: Populates live DB row counts for side-by-side comparison before restore.
+pub fn attach_live_row_counts(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    insp: &mut BackupInspection,
+) {
+    let db_dir = paths.profile_db_dir(module_id, profile_id);
+    let mut live = BTreeMap::new();
+    for dbf in &insp.db_files {
+        let p = db_dir.join(dbf);
+        live.insert(
+            dbf.clone(),
+            if p.is_file() {
+                count_db_file_rows(&p)
+            } else {
+                0
+            },
+        );
+    }
+    insp.live_db_row_counts = live;
 }
 
 fn default_profile() -> String {
@@ -456,6 +600,25 @@ pub fn restore_appbackup_for_profile(
     src_zip: &Path,
     passphrase: Option<&str>,
 ) -> HostResult<BackupMetadata> {
+    restore_appbackup_selective(
+        paths,
+        expected_module_id,
+        target_profile_id,
+        src_zip,
+        passphrase,
+        RestoreSelection::default(),
+    )
+}
+
+/// Fase 4 #173: Selective `.appbackup` restore allowing DB, settings, files, or templates individually.
+pub fn restore_appbackup_selective(
+    paths: &AppPaths,
+    expected_module_id: &str,
+    target_profile_id: &str,
+    src_zip: &Path,
+    passphrase: Option<&str>,
+    selection: RestoreSelection,
+) -> HostResult<BackupMetadata> {
     let raw_bytes =
         fs::read(src_zip).map_err(|_| HostError::not_found("El archivo .appbackup no existe."))?;
 
@@ -552,85 +715,107 @@ pub fn restore_appbackup_for_profile(
         .map_err(|_| HostError::backend("No se pudo crear staging para restauración."))?;
 
     let mut staged_dbs: Vec<(String, PathBuf)> = Vec::new();
-    for (name, data) in &extracted {
-        if let Some(db_file) = name.strip_prefix("db/") {
-            if !db_file.ends_with(".db") || db_file.contains('/') {
-                continue;
-            }
-            let staged = staging_dir.join(db_file);
-            write_file_atomic(&staged, data)?;
-            let check_res: Result<String, _> =
-                Connection::open_with_flags(&staged, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .and_then(|c| c.query_row("PRAGMA integrity_check;", [], |r| r.get(0)));
-            match check_res {
-                Ok(ref s) if s.eq_ignore_ascii_case("ok") => {
-                    staged_dbs.push((db_file.to_string(), staged));
+    if selection.restore_db {
+        for (name, data) in &extracted {
+            if let Some(db_file) = name.strip_prefix("db/") {
+                if !db_file.ends_with(".db") || db_file.contains('/') {
+                    continue;
                 }
-                _ => {
-                    let _ = fs::remove_dir_all(&staging_dir);
-                    return Err(HostError::invalid_params(format!(
-                        "La base '{db_file}' del respaldo falló PRAGMA integrity_check."
-                    )));
+                let staged = staging_dir.join(db_file);
+                write_file_atomic(&staged, data)?;
+                let check_res: Result<String, _> =
+                    Connection::open_with_flags(&staged, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .and_then(|c| c.query_row("PRAGMA integrity_check;", [], |r| r.get(0)));
+                match check_res {
+                    Ok(ref s) if s.eq_ignore_ascii_case("ok") => {
+                        staged_dbs.push((db_file.to_string(), staged));
+                    }
+                    _ => {
+                        let _ = fs::remove_dir_all(&staging_dir);
+                        return Err(HostError::invalid_params(format!(
+                            "La base '{db_file}' del respaldo falló PRAGMA integrity_check."
+                        )));
+                    }
                 }
             }
         }
     }
 
     // Auto-backup live DBs before overwriting
-    let db_dir = paths.profile_db_dir(expected_module_id, target_profile_id);
-    let backups_dir = paths.profile_backups_dir(expected_module_id, target_profile_id);
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
-    if let Ok(entries) = fs::read_dir(&db_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("db") {
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    let dst = backups_dir.join(format!("{stem}_prerestore_{stamp}.db"));
-                    let _ = online_backup_file(&p, &dst);
+    if selection.restore_db {
+        let db_dir = paths.profile_db_dir(expected_module_id, target_profile_id);
+        let backups_dir = paths.profile_backups_dir(expected_module_id, target_profile_id);
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+        if let Ok(entries) = fs::read_dir(&db_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("db") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        let dst = backups_dir.join(format!("{stem}_prerestore_{stamp}.db"));
+                        let _ = online_backup_file(&p, &dst);
+                    }
+                }
+            }
+        }
+
+        for (db_file, staged) in staged_dbs {
+            let bytes = fs::read(&staged)
+                .map_err(|_| HostError::backend("Error al leer DB validada de staging."))?;
+            let live_db = db_dir.join(&db_file);
+            write_file_atomic(&live_db, &bytes)?;
+            let _ = fs::remove_file(format!("{}-wal", live_db.display()));
+            let _ = fs::remove_file(format!("{}-shm", live_db.display()));
+        }
+    }
+
+    if selection.restore_settings {
+        if let Some(settings_bytes) = extracted.get("app_settings.json") {
+            write_file_atomic(
+                &paths.profile_app_settings_path(expected_module_id, target_profile_id),
+                settings_bytes,
+            )?;
+        }
+        if let Some(print_bytes) = extracted.get("print_profile.json") {
+            write_file_atomic(
+                &paths.profile_print_profile_path(expected_module_id, target_profile_id),
+                print_bytes,
+            )?;
+        }
+    }
+    if selection.restore_files {
+        for (name, data) in &extracted {
+            if let Some(fname) = name.strip_prefix("files/") {
+                if !fname.contains('/') {
+                    write_file_atomic(
+                        &paths
+                            .profile_files_dir(expected_module_id, target_profile_id)
+                            .join(fname),
+                        data,
+                    )?;
+                }
+            } else if let Some(fname) = name.strip_prefix("assets/") {
+                if !fname.contains('/') {
+                    write_file_atomic(
+                        &paths
+                            .profile_assets_dir(expected_module_id, target_profile_id)
+                            .join(fname),
+                        data,
+                    )?;
                 }
             }
         }
     }
-
-    for (db_file, staged) in staged_dbs {
-        let bytes = fs::read(&staged)
-            .map_err(|_| HostError::backend("Error al leer DB validada de staging."))?;
-        let live_db = db_dir.join(&db_file);
-        write_file_atomic(&live_db, &bytes)?;
-        let _ = fs::remove_file(format!("{}-wal", live_db.display()));
-        let _ = fs::remove_file(format!("{}-shm", live_db.display()));
-    }
-
-    if let Some(settings_bytes) = extracted.get("app_settings.json") {
-        write_file_atomic(
-            &paths.profile_app_settings_path(expected_module_id, target_profile_id),
-            settings_bytes,
-        )?;
-    }
-    if let Some(print_bytes) = extracted.get("print_profile.json") {
-        write_file_atomic(
-            &paths.profile_print_profile_path(expected_module_id, target_profile_id),
-            print_bytes,
-        )?;
-    }
-    for (name, data) in &extracted {
-        if let Some(fname) = name.strip_prefix("files/") {
-            if !fname.contains('/') {
-                write_file_atomic(
-                    &paths
-                        .profile_files_dir(expected_module_id, target_profile_id)
-                        .join(fname),
-                    data,
-                )?;
-            }
-        } else if let Some(fname) = name.strip_prefix("assets/") {
-            if !fname.contains('/') {
-                write_file_atomic(
-                    &paths
-                        .profile_assets_dir(expected_module_id, target_profile_id)
-                        .join(fname),
-                    data,
-                )?;
+    if selection.restore_templates {
+        for (name, data) in &extracted {
+            if let Some(tname) = name.strip_prefix("templates/") {
+                if !tname.contains('/') && tname.ends_with(".typ") {
+                    write_file_atomic(
+                        &paths
+                            .profile_templates_dir(expected_module_id, target_profile_id)
+                            .join(tname),
+                        data,
+                    )?;
+                }
             }
         }
     }
@@ -779,5 +964,97 @@ mod tests {
         let mut tampered = enc.clone();
         tampered[22] ^= 0xFF;
         assert!(decrypt_backup_bytes(&tampered, "clave-secreta").is_err());
+    }
+
+    #[test]
+    fn fase4_sha256_sidecar_row_counts_and_selective_restore() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+        let mod_id = "org.test.sel";
+
+        let mut store = PermissionsStore::default();
+        store.modules.insert(
+            mod_id.into(),
+            InstalledModuleRecord {
+                module_id: mod_id.into(),
+                name: "Selectivo".into(),
+                summary: "Test".into(),
+                category: None,
+                keywords: vec![],
+                version: "1.0.0".into(),
+                entry: "main.py".into(),
+                ui_mode: "declarative".into(),
+                iframe_entry: None,
+                icon: None,
+                dependencies: vec![],
+                supports_profiles: true,
+                profiles: default_profiles_map(),
+                installed_at: "2026-12-23T00:00:00Z".into(),
+                granted_scopes: GrantedScopes::default(),
+                exchange_feeds: Default::default(),
+            },
+        );
+        store.save(&paths.permissions_path()).unwrap();
+
+        let db_path = paths
+            .profile_db_dir(mod_id, DEFAULT_PROFILE_ID)
+            .join("principal.db");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE mov (id INT); INSERT INTO mov VALUES (1), (2);")
+                .unwrap();
+        }
+        let settings_path = paths.profile_app_settings_path(mod_id, DEFAULT_PROFILE_ID);
+        fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        fs::write(&settings_path, r#"{"tema":"original"}"#).unwrap();
+
+        let backup_zip = dir.path().join("sel.appbackup");
+        create_appbackup(&paths, mod_id, &backup_zip).unwrap();
+
+        // #172: SHA-256 sidecar file
+        let sidecar = write_sha256_sidecar(&backup_zip).unwrap();
+        assert!(sidecar.is_file());
+        let sidecar_txt = fs::read_to_string(&sidecar).unwrap();
+        assert!(sidecar_txt.contains("sel.appbackup"));
+
+        // Mutate DB and settings
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("INSERT INTO mov VALUES (3)", []).unwrap();
+        }
+        fs::write(&settings_path, r#"{"tema":"modificado"}"#).unwrap();
+
+        // #174: Inspection reports backup vs live row counts
+        let mut insp = inspect_appbackup(mod_id, &backup_zip, None).unwrap();
+        attach_live_row_counts(&paths, mod_id, DEFAULT_PROFILE_ID, &mut insp);
+        assert_eq!(insp.db_row_counts.get("principal.db"), Some(&2));
+        assert_eq!(insp.live_db_row_counts.get("principal.db"), Some(&3));
+
+        // #173: Selective restore of ONLY settings leaves DB untouched (3 rows)
+        restore_appbackup_selective(
+            &paths,
+            mod_id,
+            DEFAULT_PROFILE_ID,
+            &backup_zip,
+            None,
+            RestoreSelection {
+                restore_db: false,
+                restore_settings: true,
+                restore_files: false,
+                restore_templates: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            r#"{"tema":"original"}"#
+        );
+        let conn = Connection::open(&db_path).unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM mov", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 3);
     }
 }

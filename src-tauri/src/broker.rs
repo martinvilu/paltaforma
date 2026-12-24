@@ -553,14 +553,39 @@ impl CapabilityBroker {
         })?;
         let mut scopes = record.granted_scopes.clone();
 
-        // Safe mode forces read-only SQLite across all aliases (SPEC.md §9.2)
-        if inst.safe_mode {
+        // Fase 4 #175 & #190: Per-profile archived (read-only) and always-offline flags
+        let profile_meta = record.profiles.get(&inst.profile_id);
+        let profile_archived = profile_meta.is_some_and(|p| p.archived);
+        let profile_offline = profile_meta.is_some_and(|p| p.always_offline);
+        let effective_safe_mode = inst.safe_mode || profile_archived;
+
+        // Safe mode or archived profile forces read-only SQLite across all aliases (SPEC.md §9.2 & #175)
+        if effective_safe_mode {
             for s in scopes.sqlite.values_mut() {
                 s.mode = SqliteMode::ReadOnly;
             }
         }
 
         let cap = NativeCapability::parse(&req.capability)?;
+
+        if profile_archived
+            && matches!(cap, NativeCapability::Files)
+            && matches!(
+                req.method.as_str(),
+                "pick_save"
+                    | "write_text"
+                    | "write_bytes"
+                    | "commit_save"
+                    | "private_put"
+                    | "private_delete"
+                    | "copy_to_profile_asset"
+                    | "folder_write_text"
+            )
+        {
+            return Err(HostError::permission_denied(
+                "Este perfil está archivado en modo solo lectura. Desarchivalo en «Gestionar perfiles» para modificar datos.",
+            ));
+        }
 
         // Runtime taint enforcement for external `paltaforma://` deep-link calls (SPEC.md Apéndice A — Fase 3)
         if inst.tainted {
@@ -639,8 +664,8 @@ impl CapabilityBroker {
                     inst.module_id,
                     inst.profile_id,
                     scopes.net,
-                    inst.safe_mode,
-                    self.is_offline_mode(),
+                    effective_safe_mode,
+                    self.is_offline_mode() || profile_offline,
                     self.net_limiter.clone(),
                     self.dialogs.clone(),
                     self.ui_sink.clone(),
@@ -1060,5 +1085,116 @@ mod tests {
         let data = resp.data.unwrap();
         assert_eq!(data["total_returned"], 1);
         assert_eq!(data["rows"][0][2], "Internet");
+    }
+
+    #[tokio::test]
+    async fn fase4_enforces_archived_profile_readonly_and_per_profile_offline() {
+        use crate::config::{set_profile_archived, set_profile_offline, NetScope};
+
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+
+        let mut sqlite = BTreeMap::new();
+        sqlite.insert(
+            "principal".into(),
+            SqliteScope {
+                mode: SqliteMode::ReadWrite,
+                max_size_mb: 10,
+            },
+        );
+        let mut store = PermissionsStore::default();
+        store.modules.insert(
+            "org.test.arch".into(),
+            InstalledModuleRecord {
+                module_id: "org.test.arch".into(),
+                name: "ArchTest".into(),
+                summary: "Test".into(),
+                category: None,
+                keywords: vec![],
+                version: "1.0.0".into(),
+                entry: "main.py".into(),
+                ui_mode: "declarative".into(),
+                iframe_entry: None,
+                icon: None,
+                dependencies: vec![],
+                supports_profiles: true,
+                profiles: default_profiles_map(),
+                installed_at: "2026-12-23T00:00:00Z".into(),
+                granted_scopes: GrantedScopes {
+                    sqlite,
+                    files: Some(FilesScope {
+                        read_extensions: vec![".txt".into()],
+                        write_extensions: vec![".txt".into()],
+                        max_file_size_mb: 5,
+                        private_storage_mb: 5,
+                    }),
+                    net: Some(NetScope {
+                        allowed_hosts: vec!["api.ejemplo.org".into()],
+                        allowed_methods: vec!["GET".into()],
+                        allow_user_urls: false,
+                        allow_cache: false,
+                        auth_profiles: BTreeMap::new(),
+                        approved_user_hosts: vec![],
+                        allowed_local_hosts: vec![],
+                        allow_local_http: false,
+                    }),
+                    ..Default::default()
+                },
+                exchange_feeds: Default::default(),
+            },
+        );
+        store.save(&paths.permissions_path()).unwrap();
+
+        set_profile_archived(&paths, "org.test.arch", "default", true).unwrap();
+        set_profile_offline(&paths, "org.test.arch", "default", true).unwrap();
+
+        let broker =
+            CapabilityBroker::new(paths.clone(), Arc::new(NoopDialogs), Arc::new(NoopUiSink));
+        let launch = broker
+            .launch_instance("org.test.arch", None, false)
+            .unwrap();
+
+        // #175: Archived profile rejects sqlite.execute and files.private_put
+        let w_db = broker
+            .handle_call(CapabilityRequest {
+                request_id: "arch_db".into(),
+                instance_token: launch.instance_token.clone(),
+                capability: "native.sqlite".into(),
+                method: "execute".into(),
+                params: json!({"db": "principal", "sql": "CREATE TABLE x (id INT)"}),
+            })
+            .await;
+        assert!(!w_db.ok);
+        assert_eq!(w_db.error.unwrap().code, crate::error::E_PERMISSION_DENIED);
+
+        let w_file = broker
+            .handle_call(CapabilityRequest {
+                request_id: "arch_file".into(),
+                instance_token: launch.instance_token.clone(),
+                capability: "native.files".into(),
+                method: "private_put".into(),
+                params: json!({"key": "a.txt", "data": "hola"}),
+            })
+            .await;
+        assert!(!w_file.ok);
+        assert_eq!(
+            w_file.error.unwrap().code,
+            crate::error::E_PERMISSION_DENIED
+        );
+
+        // #190: Per-profile always_offline rejects native.net even when global offline is false
+        assert!(!broker.is_offline_mode());
+        let net_call = broker
+            .handle_call(CapabilityRequest {
+                request_id: "prof_off".into(),
+                instance_token: launch.instance_token.clone(),
+                capability: "native.net".into(),
+                method: "request".into(),
+                params: json!({"method": "GET", "url": "https://api.ejemplo.org/ping"}),
+            })
+            .await;
+        assert!(!net_call.ok);
+        assert_eq!(net_call.error.unwrap().code, crate::error::E_OFFLINE);
     }
 }

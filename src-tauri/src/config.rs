@@ -223,6 +223,12 @@ pub struct GlobalSettings {
     pub high_contrast: bool,
     #[serde(default)]
     pub pinned_initial_views: BTreeMap<String, String>,
+    #[serde(default)]
+    pub app_collections: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub app_notes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub custom_shortcuts: BTreeMap<String, String>,
 }
 
 fn default_launcher_view_mode() -> String {
@@ -277,6 +283,9 @@ impl Default for GlobalSettings {
             open_last_app_on_start: false,
             high_contrast: false,
             pinned_initial_views: BTreeMap::new(),
+            app_collections: BTreeMap::new(),
+            app_notes: BTreeMap::new(),
+            custom_shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -393,6 +402,14 @@ pub struct PrintProfile {
     pub last_preset: Option<String>,
     #[serde(default)]
     pub presets: Vec<PrintPreset>,
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    #[serde(default)]
+    pub accent_color: Option<String>,
+}
+
+fn default_font_family() -> String {
+    "sans".to_string()
 }
 
 fn default_paper_a4() -> String {
@@ -416,6 +433,8 @@ impl Default for PrintProfile {
             pdf_standard: default_pdf_standard_17(),
             last_preset: None,
             presets: Vec::new(),
+            font_family: default_font_family(),
+            accent_color: None,
         }
     }
 }
@@ -819,6 +838,10 @@ pub struct ProfileRecord {
     pub notes: Option<String>,
     #[serde(default)]
     pub last_backup_at: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub always_offline: bool,
 }
 
 pub fn default_profiles_map() -> BTreeMap<String, ProfileRecord> {
@@ -833,6 +856,8 @@ pub fn default_profiles_map() -> BTreeMap<String, ProfileRecord> {
             emoji: None,
             notes: None,
             last_backup_at: None,
+            archived: false,
+            always_offline: false,
         },
     );
     map
@@ -903,6 +928,8 @@ impl InstalledModuleRecord {
                     emoji: None,
                     notes: None,
                     last_backup_at: None,
+                    archived: false,
+                    always_offline: false,
                 },
             );
         }
@@ -982,6 +1009,8 @@ pub fn create_profile(
         emoji: None,
         notes: None,
         last_backup_at: None,
+        archived: false,
+        always_offline: false,
     };
     rec.profiles.insert(profile_id.to_string(), profile.clone());
     store.save(&paths.permissions_path())?;
@@ -1061,6 +1090,7 @@ pub struct ProfileStorageStats {
     pub db_tables: usize,
     pub db_rows: u64,
     pub sqlite_quota_mb: u32,
+    pub private_storage_quota_mb: u32,
     pub schema_versions: BTreeMap<String, i64>,
     pub last_backup_at: Option<String>,
 }
@@ -1175,6 +1205,11 @@ pub fn compute_profile_storage_stats(
         db_tables,
         db_rows,
         sqlite_quota_mb,
+        private_storage_quota_mb: mod_rec
+            .as_ref()
+            .and_then(|m| m.granted_scopes.files.as_ref())
+            .map(|f| f.private_storage_mb)
+            .unwrap_or(0),
         schema_versions,
         last_backup_at,
     }
@@ -1315,6 +1350,108 @@ pub fn duplicate_profile(
     );
 
     Ok(profile)
+}
+
+/// Fase 4 #175: Marks a profile as archived (strictly read-only).
+pub fn set_profile_archived(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    archived: bool,
+) -> HostResult<ProfileRecord> {
+    let mut store = PermissionsStore::load(&paths.permissions_path())?;
+    let rec = store.modules.get_mut(module_id).ok_or_else(|| {
+        HostError::not_found(format!("La aplicación '{module_id}' no está instalada."))
+    })?;
+    let prof = rec
+        .profiles
+        .get_mut(profile_id)
+        .ok_or_else(|| HostError::not_found(format!("El perfil '{profile_id}' no existe.")))?;
+    prof.archived = archived;
+    let updated = prof.clone();
+    store.save(&paths.permissions_path())?;
+    Ok(updated)
+}
+
+/// Fase 4 #190: Marks a profile as always-offline regardless of global toggle.
+pub fn set_profile_offline(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    always_offline: bool,
+) -> HostResult<ProfileRecord> {
+    let mut store = PermissionsStore::load(&paths.permissions_path())?;
+    let rec = store.modules.get_mut(module_id).ok_or_else(|| {
+        HostError::not_found(format!("La aplicación '{module_id}' no está instalada."))
+    })?;
+    let prof = rec
+        .profiles
+        .get_mut(profile_id)
+        .ok_or_else(|| HostError::not_found(format!("El perfil '{profile_id}' no existe.")))?;
+    prof.always_offline = always_offline;
+    let updated = prof.clone();
+    store.save(&paths.permissions_path())?;
+    Ok(updated)
+}
+
+/// Fase 4 #192: Best-effort free disk space lookup (in bytes) for pre-backup/migration safety warning.
+pub fn get_disk_free_bytes(path: &Path) -> Option<u64> {
+    let target = if path.exists() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("df")
+            .arg("-kP")
+            .arg(target)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().nth(1)?;
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let kb: u64 = cols.get(3)?.parse().ok()?;
+        Some(kb.saturating_mul(1024))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+        None
+    }
+}
+
+/// Fase 4 #193: Cleans orphaned temporary files older than `max_age_secs` inside `temp/files/`.
+pub fn cleanup_stale_temp_files(paths: &AppPaths, max_age_secs: u64) -> usize {
+    let dir = paths.temp_files_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let cutoff = std::time::Duration::from_secs(max_age_secs);
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let is_old = fs::metadata(&p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age >= cutoff);
+        if is_old {
+            let ok = if p.is_dir() {
+                fs::remove_dir_all(&p).is_ok()
+            } else {
+                fs::remove_file(&p).is_ok()
+            };
+            if ok {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 pub fn delete_profile(paths: &AppPaths, module_id: &str, profile_id: &str) -> HostResult<()> {

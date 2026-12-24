@@ -63,8 +63,78 @@ pub struct NetAuditEntry {
     pub status: Option<u16>,
     pub from_cache: bool,
     pub cache_age_secs: Option<u64>,
+    pub cache_max_age_secs: Option<u64>,
+    pub cache_stale: Option<bool>,
     pub bytes: usize,
     pub error_code: Option<String>,
+}
+
+/// Fase 4 #188: Masks sensitive query parameter values (`token`, `key`, `secret`, etc.) before logging or showing errors.
+pub fn redact_sensitive_url_params(raw: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            let sensitive = matches!(
+                kl.as_str(),
+                "token"
+                    | "access_token"
+                    | "api_key"
+                    | "apikey"
+                    | "key"
+                    | "secret"
+                    | "password"
+                    | "passwd"
+                    | "auth"
+                    | "authorization"
+                    | "sig"
+                    | "signature"
+                    | "jwt"
+                    | "session"
+            ) || kl.contains("token")
+                || kl.contains("secret")
+                || kl.contains("key");
+            (
+                k.into_owned(),
+                if sensitive {
+                    "***".to_string()
+                } else {
+                    v.into_owned()
+                },
+            )
+        })
+        .collect();
+    if pairs.is_empty() {
+        return parsed.to_string();
+    }
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+/// Fase 4 #186: Parses `Cache-Control: max-age=<secs>` (defaulting to 3600 s when absent).
+pub fn parse_cache_max_age_secs(headers: &BTreeMap<String, String>) -> u64 {
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("cache-control") {
+            for part in v.split(',') {
+                let p = part.trim().to_ascii_lowercase();
+                if let Some(rest) = p.strip_prefix("max-age=") {
+                    if let Ok(secs) = rest.trim().parse::<u64>() {
+                        return secs;
+                    }
+                }
+            }
+        }
+    }
+    3600
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -557,28 +627,44 @@ pub fn check_auth_secret_configured(module_id: &str, profile_id: &str, auth_prof
         .is_ok()
 }
 
-/// Runs lightweight connectivity & system proxy diagnostics for Settings UI (QoL #79).
+/// Runs lightweight connectivity, system proxy & real latency diagnostics for Settings UI (QoL #79 & Fase 4 #189).
 pub async fn network_diagnostics(limiter: &NetLimiter, offline_mode: bool) -> Value {
     let proxy_env = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
         .iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
-    let dns_ok = if offline_mode {
-        false
-    } else {
-        tokio::time::timeout(
+    let mut dns_ok = false;
+    let mut dns_latency_ms: Option<u64> = None;
+    let mut https_latency_ms: Option<u64> = None;
+
+    if !offline_mode {
+        let t0 = Instant::now();
+        let resolved = tokio::time::timeout(
             Duration::from_secs(3),
             tokio::net::lookup_host(("cdn.jsdelivr.net", 443)),
         )
         .await
         .ok()
         .and_then(|r| r.ok())
-        .is_some_and(|mut it| it.next().is_some())
-    };
+        .and_then(|mut it| it.next());
+        if let Some(addr) = resolved {
+            dns_ok = true;
+            dns_latency_ms = Some(t0.elapsed().as_millis() as u64);
+            let t1 = Instant::now();
+            if tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                https_latency_ms = Some(t1.elapsed().as_millis() as u64);
+            }
+        }
+    }
     let audit_count = limiter.recent_audit(None).len();
     json!({
         "offline_mode": offline_mode,
         "https_proxy_configured": proxy_env.is_some(),
         "dns_ok": dns_ok,
+        "dns_latency_ms": dns_latency_ms,
+        "https_latency_ms": https_latency_ms,
         "audit_entries": audit_count,
     })
 }
@@ -1026,6 +1112,8 @@ async fn handle_request(
         if let Some((cmeta, cbody)) = cached {
             let data = parse_response_body(&p.response_type, &cbody)?;
             let age_secs = compute_cache_age_secs(&cmeta.stored_at);
+            let max_age = parse_cache_max_age_secs(&cmeta.headers);
+            let stale = age_secs.is_some_and(|a| a > max_age);
             limiter.record_audit(NetAuditEntry {
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 module_id,
@@ -1035,6 +1123,8 @@ async fn handle_request(
                 status: Some(cmeta.status),
                 from_cache: true,
                 cache_age_secs: age_secs,
+                cache_max_age_secs: Some(max_age),
+                cache_stale: Some(stale),
                 bytes: cbody.len(),
                 error_code: None,
             });
@@ -1042,9 +1132,11 @@ async fn handle_request(
                 "status": cmeta.status,
                 "headers": cmeta.headers,
                 "data": data,
-                "final_url": cmeta.final_url,
+                "final_url": redact_sensitive_url_params(&cmeta.final_url),
                 "from_cache": true,
                 "cache_age_secs": age_secs,
+                "cache_max_age_secs": max_age,
+                "cache_stale": stale,
             }));
         }
         limiter.record_audit(NetAuditEntry {
@@ -1056,6 +1148,8 @@ async fn handle_request(
             status: None,
             from_cache: false,
             cache_age_secs: None,
+            cache_max_age_secs: None,
+            cache_stale: None,
             bytes: 0,
             error_code: Some(E_OFFLINE.to_string()),
         });
@@ -1145,6 +1239,8 @@ async fn handle_request(
                 if let Some((cmeta, cbody)) = cached {
                     let data = parse_response_body(&p.response_type, &cbody)?;
                     let age_secs = compute_cache_age_secs(&cmeta.stored_at);
+                    let max_age = parse_cache_max_age_secs(&cmeta.headers);
+                    let stale = age_secs.is_some_and(|a| a > max_age);
                     limiter.record_audit(NetAuditEntry {
                         timestamp: chrono::Utc::now().to_rfc3339(),
                         module_id,
@@ -1154,6 +1250,8 @@ async fn handle_request(
                         status: Some(cmeta.status),
                         from_cache: true,
                         cache_age_secs: age_secs,
+                        cache_max_age_secs: Some(max_age),
+                        cache_stale: Some(stale),
                         bytes: cbody.len(),
                         error_code: None,
                     });
@@ -1161,9 +1259,11 @@ async fn handle_request(
                         "status": cmeta.status,
                         "headers": cmeta.headers,
                         "data": data,
-                        "final_url": cmeta.final_url,
+                        "final_url": redact_sensitive_url_params(&cmeta.final_url),
                         "from_cache": true,
                         "cache_age_secs": age_secs,
+                        "cache_max_age_secs": max_age,
+                        "cache_stale": stale,
                     }));
                 }
                 limiter.record_audit(NetAuditEntry {
@@ -1175,6 +1275,8 @@ async fn handle_request(
                     status: None,
                     from_cache: false,
                     cache_age_secs: None,
+                    cache_max_age_secs: None,
+                    cache_stale: None,
                     bytes: 0,
                     error_code: Some(e.code.to_string()),
                 });
@@ -1190,6 +1292,8 @@ async fn handle_request(
                     status: None,
                     from_cache: false,
                     cache_age_secs: None,
+                    cache_max_age_secs: None,
+                    cache_stale: None,
                     bytes: 0,
                     error_code: Some(e.code.to_string()),
                 });
@@ -1230,6 +1334,8 @@ async fn handle_request(
                         if let Some((cmeta, cbody)) = cached {
                             let data = parse_response_body(&p.response_type, &cbody)?;
                             let age_secs = compute_cache_age_secs(&cmeta.stored_at);
+                            let max_age = parse_cache_max_age_secs(&cmeta.headers);
+                            let stale = age_secs.is_some_and(|a| a > max_age);
                             limiter.record_audit(NetAuditEntry {
                                 timestamp: chrono::Utc::now().to_rfc3339(),
                                 module_id,
@@ -1239,6 +1345,8 @@ async fn handle_request(
                                 status: Some(cmeta.status),
                                 from_cache: true,
                                 cache_age_secs: age_secs,
+                                cache_max_age_secs: Some(max_age),
+                                cache_stale: Some(stale),
                                 bytes: cbody.len(),
                                 error_code: None,
                             });
@@ -1246,9 +1354,11 @@ async fn handle_request(
                                 "status": cmeta.status,
                                 "headers": cmeta.headers,
                                 "data": data,
-                                "final_url": cmeta.final_url,
+                                "final_url": redact_sensitive_url_params(&cmeta.final_url),
                                 "from_cache": true,
                                 "cache_age_secs": age_secs,
+                                "cache_max_age_secs": max_age,
+                                "cache_stale": stale,
                             }));
                         }
                     }
@@ -1261,6 +1371,8 @@ async fn handle_request(
                         status: None,
                         from_cache: false,
                         cache_age_secs: None,
+                        cache_max_age_secs: None,
+                        cache_stale: None,
                         bytes: 0,
                         error_code: Some(mapped.code.to_string()),
                     });
@@ -1274,6 +1386,8 @@ async fn handle_request(
             if let Some((cmeta, cbody)) = cached {
                 let data = parse_response_body(&p.response_type, &cbody)?;
                 let age_secs = compute_cache_age_secs(&cmeta.stored_at);
+                let max_age = parse_cache_max_age_secs(&cmeta.headers);
+                let stale = age_secs.is_some_and(|a| a > max_age);
                 limiter.record_audit(NetAuditEntry {
                     timestamp: chrono::Utc::now().to_rfc3339(),
                     module_id,
@@ -1283,6 +1397,8 @@ async fn handle_request(
                     status: Some(cmeta.status),
                     from_cache: true,
                     cache_age_secs: age_secs,
+                    cache_max_age_secs: Some(max_age),
+                    cache_stale: Some(stale),
                     bytes: cbody.len(),
                     error_code: None,
                 });
@@ -1290,9 +1406,11 @@ async fn handle_request(
                     "status": cmeta.status,
                     "headers": cmeta.headers,
                     "data": data,
-                    "final_url": cmeta.final_url,
+                    "final_url": redact_sensitive_url_params(&cmeta.final_url),
                     "from_cache": true,
                     "cache_age_secs": age_secs,
+                    "cache_max_age_secs": max_age,
+                    "cache_stale": stale,
                 }));
             }
         }
@@ -1403,6 +1521,8 @@ async fn handle_request(
             status: Some(status.as_u16()),
             from_cache: false,
             cache_age_secs: None,
+            cache_max_age_secs: Some(parse_cache_max_age_secs(&resp_headers)),
+            cache_stale: Some(false),
             bytes: buf.len(),
             error_code: None,
         });
@@ -1411,7 +1531,7 @@ async fn handle_request(
             "status": status.as_u16(),
             "headers": resp_headers,
             "data": data,
-            "final_url": current_url.as_str(),
+            "final_url": redact_sensitive_url_params(current_url.as_str()),
             "from_cache": false,
         }));
     }
@@ -1660,6 +1780,8 @@ async fn handle_download_and_save(
             status: Some(status.as_u16()),
             from_cache: false,
             cache_age_secs: None,
+            cache_max_age_secs: None,
+            cache_stale: None,
             bytes: total_bytes as usize,
             error_code: None,
         });
@@ -1834,5 +1956,26 @@ mod tests {
         let (loaded_meta, loaded_body) = read_net_cache(dir.path(), &key).unwrap();
         assert_eq!(loaded_meta.etag.as_deref(), Some("\"abc\""));
         assert_eq!(loaded_body, br#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn fase4_redacts_sensitive_url_params_and_parses_cache_max_age() {
+        // #188: Sensitive query parameters are masked before returning or logging
+        let raw = "https://api.ejemplo.org/v1/datos?page=2&api_key=SECRETO123&token=xyz&q=hola";
+        let safe = redact_sensitive_url_params(raw);
+        assert!(!safe.contains("SECRETO123"));
+        assert!(!safe.contains("xyz"));
+        assert!(safe.contains("page=2"));
+        assert!(safe.contains("q=hola"));
+
+        // #186: Cache-Control max-age parser
+        let mut h = BTreeMap::new();
+        h.insert(
+            "cache-control".into(),
+            "public, max-age=600, must-revalidate".into(),
+        );
+        assert_eq!(parse_cache_max_age_secs(&h), 600);
+        h.insert("cache-control".into(), "no-store".into());
+        assert_eq!(parse_cache_max_age_secs(&h), 3600);
     }
 }

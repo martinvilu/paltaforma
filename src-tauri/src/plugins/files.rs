@@ -962,6 +962,229 @@ pub fn read_private_file_preview_for_profile(
     }))
 }
 
+/// Fase 4 #182: Packs all private files of `(module_id, profile_id)` into a ZIP archive atomically.
+pub fn export_private_files_zip_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    dest_zip: &Path,
+) -> HostResult<usize> {
+    use std::io::Cursor;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    let items = list_private_files_for_profile(paths, module_id, profile_id);
+    if items.is_empty() {
+        return Err(HostError::not_found(
+            "No hay archivos privados en este perfil para exportar.",
+        ));
+    }
+    let mut buf = Cursor::new(Vec::new());
+    let mut count = 0usize;
+    {
+        let mut zw = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default();
+        for info in items {
+            let data = read_private_file_for_profile(paths, module_id, profile_id, &info.key)?;
+            zw.start_file(&info.key, opts)
+                .map_err(|_| HostError::backend("Error al añadir archivo privado al ZIP."))?;
+            zw.write_all(&data)
+                .map_err(|_| HostError::backend("Error al escribir archivo privado en ZIP."))?;
+            count += 1;
+        }
+        zw.finish()
+            .map_err(|_| HostError::backend("No se pudo finalizar el archivo ZIP."))?;
+    }
+    write_file_atomic(dest_zip, buf.get_ref())?;
+    Ok(count)
+}
+
+/// Fase 4 #183: Reads a validated private image (PNG/JPEG/WEBP, <= 5 MB) as base64 for safe `blob:` preview.
+pub fn read_private_image_preview_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    key: &str,
+) -> HostResult<Value> {
+    const MAX_IMG_BYTES: u64 = 5 * 1024 * 1024;
+    let rel = validate_private_key(key)?;
+    let target = paths.profile_files_dir(module_id, profile_id).join(rel);
+    if !target.is_file() {
+        return Err(HostError::not_found("La imagen privada no existe."));
+    }
+    let meta = fs::metadata(&target)
+        .map_err(|_| HostError::backend("No se pudo consultar la imagen privada."))?;
+    if meta.len() > MAX_IMG_BYTES {
+        return Err(HostError::quota_exceeded(
+            "La imagen supera el límite de 5 MB para vista previa.",
+        ));
+    }
+    let bytes =
+        fs::read(&target).map_err(|_| HostError::backend("No se pudo leer la imagen privada."))?;
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        return Err(HostError::new(
+            E_FILE_TYPE_NOT_ALLOWED,
+            "El archivo no es una imagen PNG, JPEG o WEBP válida.",
+            false,
+        ));
+    };
+    Ok(json!({
+        "key": key,
+        "mime": mime,
+        "data_base64": B64.encode(&bytes),
+        "size_bytes": bytes.len(),
+    }))
+}
+
+fn decode_xml_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')? + start;
+    Some(&tag[start..end])
+}
+
+/// Fase 4 #181: Pure-Rust bounded `.xlsx` preview reader returning sheet names and first 5 rows per sheet.
+pub fn parse_xlsx_preview(bytes: &[u8]) -> HostResult<Value> {
+    use std::io::Cursor;
+    use zip::ZipArchive;
+
+    const MAX_XLSX_UNCOMPRESSED: u64 = 15 * 1024 * 1024;
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|_| {
+        HostError::invalid_params("El archivo .xlsx no es un contenedor ZIP válido.")
+    })?;
+    if archive.len() > 300 {
+        return Err(HostError::quota_exceeded(
+            "El archivo .xlsx supera el límite de entradas permitidas.",
+        ));
+    }
+    let mut read_xml = |name: &str| -> Option<String> {
+        let entry = archive.by_name(name).ok()?;
+        let mut buf = Vec::new();
+        entry
+            .take(MAX_XLSX_UNCOMPRESSED)
+            .read_to_end(&mut buf)
+            .ok()?;
+        String::from_utf8(buf).ok()
+    };
+
+    // 1. Shared strings table (`xl/sharedStrings.xml`)
+    let mut shared_strings: Vec<String> = Vec::new();
+    if let Some(ss_xml) = read_xml("xl/sharedStrings.xml") {
+        for si_chunk in ss_xml.split("<si").skip(1) {
+            let end = si_chunk.find("</si>").unwrap_or(si_chunk.len());
+            let body = &si_chunk[..end];
+            let mut text = String::new();
+            for t_chunk in body.split("<t").skip(1) {
+                if let Some(gt) = t_chunk.find('>') {
+                    let rest = &t_chunk[gt + 1..];
+                    if let Some(close) = rest.find("</t>") {
+                        text.push_str(&decode_xml_entities(&rest[..close]));
+                    }
+                }
+            }
+            shared_strings.push(text);
+        }
+    }
+
+    // 2. Sheet names from `xl/workbook.xml`
+    let mut sheet_names: Vec<String> = Vec::new();
+    if let Some(wb_xml) = read_xml("xl/workbook.xml") {
+        for tag in wb_xml.split("<sheet ").skip(1) {
+            let end = tag.find('>').unwrap_or(tag.len());
+            if let Some(name) = extract_xml_attr(&tag[..end], "name") {
+                sheet_names.push(decode_xml_entities(name));
+            }
+        }
+    }
+
+    // 3. Parse up to 10 sheets (`xl/worksheets/sheet1.xml` ..)
+    let mut sheets_out = Vec::new();
+    let sheet_count = sheet_names.len().clamp(1, 10);
+    for idx in 1..=sheet_count {
+        let sheet_path = format!("xl/worksheets/sheet{idx}.xml");
+        let Some(sheet_xml) = read_xml(&sheet_path) else {
+            continue;
+        };
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for row_chunk in sheet_xml.split("<row").skip(1).take(6) {
+            let end = row_chunk.find("</row>").unwrap_or(row_chunk.len());
+            let rbody = &row_chunk[..end];
+            let mut cells: Vec<String> = Vec::new();
+            for c_chunk in rbody.split("<c ").skip(1).take(32) {
+                let c_end = c_chunk.find("</c>").unwrap_or(c_chunk.len());
+                let c_tag_end = c_chunk.find('>').unwrap_or(c_end);
+                let attrs = &c_chunk[..c_tag_end];
+                let c_type = extract_xml_attr(attrs, "t").unwrap_or("");
+                let inner = &c_chunk[c_tag_end..c_end];
+                let val = if c_type == "inlineStr" {
+                    if let Some(t_pos) = inner.find("<t") {
+                        let after = &inner[t_pos..];
+                        after
+                            .find('>')
+                            .and_then(|g| {
+                                after[g + 1..]
+                                    .find("</t>")
+                                    .map(|e| &after[g + 1..g + 1 + e])
+                            })
+                            .map(decode_xml_entities)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                } else if let Some(v_start) = inner.find("<v>") {
+                    let after = &inner[v_start + 3..];
+                    let raw = after.find("</v>").map(|e| &after[..e]).unwrap_or("");
+                    if c_type == "s" {
+                        raw.parse::<usize>()
+                            .ok()
+                            .and_then(|si| shared_strings.get(si))
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        decode_xml_entities(raw)
+                    }
+                } else {
+                    String::new()
+                };
+                cells.push(val);
+            }
+            if !cells.is_empty() {
+                rows.push(cells);
+            }
+        }
+        let name = sheet_names
+            .get(idx - 1)
+            .cloned()
+            .unwrap_or_else(|| format!("Hoja {idx}"));
+        let headers = rows.first().cloned().unwrap_or_default();
+        let data_rows: Vec<Vec<String>> = rows.into_iter().skip(1).take(5).collect();
+        sheets_out.push(json!({
+            "name": name,
+            "headers": headers,
+            "rows": data_rows,
+        }));
+    }
+
+    Ok(json!({
+        "sheet_count": sheets_out.len(),
+        "sheets": sheets_out,
+    }))
+}
+
 /// Fase 2 #82: Deletes multiple private files in a single batch operation.
 pub fn delete_private_files_batch_for_profile(
     paths: &AppPaths,
@@ -1865,6 +2088,30 @@ pub async fn dispatch(
                 "rows": rows,
             }))
         }
+        "preview_xlsx" => {
+            let p: HandleOnlyParams = serde_json::from_value(params).map_err(|_| {
+                HostError::invalid_params("Parámetros inválidos para files.preview_xlsx.")
+            })?;
+            let entry = store.get_and_renew(&module_id, &profile_id, &p.file_handle)?;
+            if entry.extension != ".xlsx" {
+                return Err(HostError::new(
+                    E_FILE_TYPE_NOT_ALLOWED,
+                    "preview_xlsx requiere un archivo .xlsx.",
+                    false,
+                ));
+            }
+            let f = open_nofollow(&entry.path)
+                .map_err(|_| HostError::backend("No se pudo abrir el archivo .xlsx."))?;
+            let mut buf = Vec::new();
+            f.take(15 * 1024 * 1024)
+                .read_to_end(&mut buf)
+                .map_err(|_| HostError::backend("No se pudo leer el archivo .xlsx."))?;
+            let mut preview = parse_xlsx_preview(&buf)?;
+            if let Some(obj) = preview.as_object_mut() {
+                obj.insert("display_name".into(), json!(entry.display_name));
+            }
+            Ok(preview)
+        }
         "read_bytes" => {
             let p: ReadBytesParams = serde_json::from_value(params).map_err(|_| {
                 HostError::invalid_params("Parámetros inválidos para files.read_bytes.")
@@ -2533,5 +2780,75 @@ mod tests {
         assert_eq!(headers, vec!["Cliente", "Importe"]);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0], "Café Sol");
+    }
+
+    #[test]
+    fn fase4_xlsx_preview_private_zip_export_and_image_preview() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+
+        // #181: Build minimal valid .xlsx ZIP and verify bounded preview
+        let xlsx_path = dir.path().join("planilla.xlsx");
+        {
+            use std::io::Write;
+            let f = fs::File::create(&xlsx_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(
+                br#"<workbook><sheets><sheet name="Ventas" sheetId="1"/></sheets></workbook>"#,
+            )
+            .unwrap();
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(
+                br#"<sst><si><t>Cliente</t></si><si><t>Total</t></si><si><t>Acosta &amp; Co</t></si></sst>"#,
+            )
+            .unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(
+                br#"<worksheet><sheetData>
+                    <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+                    <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>1500</v></c></row>
+                </sheetData></worksheet>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let xlsx_bytes = fs::read(&xlsx_path).unwrap();
+        let preview = parse_xlsx_preview(&xlsx_bytes).unwrap();
+        let sheets = preview["sheets"].as_array().unwrap();
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets[0]["name"], "Ventas");
+        assert_eq!(sheets[0]["headers"][0], "Cliente");
+        assert_eq!(sheets[0]["rows"][0][0], "Acosta & Co");
+        assert_eq!(sheets[0]["rows"][0][1], "1500");
+
+        // #182 & #183: Private ZIP export & PNG image preview
+        let files_dir = paths.profile_files_dir("org.test.app", "default");
+        fs::create_dir_all(&files_dir).unwrap();
+        fs::write(files_dir.join("nota.txt"), b"hola privado").unwrap();
+        let png_stub = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        fs::write(files_dir.join("ticket.png"), png_stub).unwrap();
+
+        let img =
+            read_private_image_preview_for_profile(&paths, "org.test.app", "default", "ticket.png")
+                .unwrap();
+        assert_eq!(img["mime"], "image/png");
+        assert!(img["data_base64"].as_str().unwrap().len() > 8);
+        assert!(read_private_image_preview_for_profile(
+            &paths,
+            "org.test.app",
+            "default",
+            "nota.txt"
+        )
+        .is_err());
+
+        let zip_out = dir.path().join("privados.zip");
+        let count =
+            export_private_files_zip_for_profile(&paths, "org.test.app", "default", &zip_out)
+                .unwrap();
+        assert_eq!(count, 2);
+        assert!(zip_out.is_file());
     }
 }
