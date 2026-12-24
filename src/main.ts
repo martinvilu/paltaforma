@@ -95,6 +95,10 @@ interface GlobalSettings {
   app_net_timeout_secs?: Record<string, number>;
   line_height_scale?: "normal" | "relaxed";
   font_family?: "sans" | "mono" | "readable";
+  // Fase 7 QoL (#304, #336, #340)
+  accent_theme?: "palta" | "azul" | "grafito" | "terracota";
+  trusted_mirrors?: Array<{ label: string; pyodide_url: string; registry_url?: string | null; pubkey?: string | null }>;
+  airgapped_registry_readonly?: boolean;
 }
 
 interface ProfileStorageStats {
@@ -139,6 +143,8 @@ interface BackupInspection {
   module_version?: string | null;
   host_version?: string | null;
   created_at?: string | null;
+  comment?: string | null;
+  newer_module_version_warning?: boolean;
   schema_versions: Record<string, number>;
   db_files: string[];
   db_row_counts?: Record<string, number>;
@@ -318,10 +324,21 @@ interface PrintProfile {
   last_preset?: string | null;
   presets?: PrintPreset[];
   font_family?: "sans" | "serif" | "mono";
+  font_size_pt?: number;
+  line_spacing?: number;
+  heading_scale?: number;
   accent_color?: string | null;
   watermark_opacity?: number;
   show_page_numbers?: boolean;
   signature_slot?: string | null;
+  header_left?: string;
+  header_center?: string;
+  header_right?: string;
+  footer_left?: string;
+  footer_center?: string;
+  footer_right?: string;
+  header_divider?: boolean;
+  footer_divider?: boolean;
 }
 
 interface VerifiedTypstPackageStatus {
@@ -396,7 +413,7 @@ const elAppBreadcrumb = document.getElementById("app-breadcrumb") as HTMLElement
 const elProfileColorDot = document.getElementById("profile-color-dot") as HTMLElement;
 const elProfileEmojiBadge = document.getElementById("profile-emoji-badge") as HTMLElement;
 const elProfileSelect = document.getElementById("profile-select") as HTMLSelectElement;
-const elBtnProfiles = document.getElementById("btn-profiles") as HTMLButtonElement;
+const elBtnProfiles = document.getElementById("btn-profiles") as HTMLButtonElement | null;
 const elBtnDevReload = document.getElementById("btn-dev-reload") as HTMLButtonElement;
 const elPrivacyBadge = document.getElementById("privacy-badge") as HTMLElement;
 const elSafeModeBadge = document.getElementById("safe-mode-badge") as HTMLElement;
@@ -591,6 +608,12 @@ function applyHostAppearance(s: GlobalSettings) {
     "data-font-family",
     s.font_family === "mono" || s.font_family === "readable" ? s.font_family : "sans"
   );
+  // Fase 7 #304: Host accent color theme
+  const accent =
+    s.accent_theme === "azul" || s.accent_theme === "grafito" || s.accent_theme === "terracota"
+      ? s.accent_theme
+      : "palta";
+  root.setAttribute("data-accent", accent);
   const scale = Math.min(125, Math.max(90, Number(s.font_scale) || 100));
   root.style.fontSize = `${scale}%`;
   updateOfflineToggleUi(Boolean(s.offline_mode));
@@ -866,11 +889,22 @@ function showToast(
   source?: string,
   action?: { label: string; onClick: () => void }
 ) {
-  messageHistory.add(level, message, source ?? activeSourceLabel());
+  // Fase 7 #345: Treat clean user cancellation (`E_CANCELLED`) as neutral info rather than alarming error
+  let effectiveLevel = level;
+  let effectiveMessage = message;
+  if (
+    level === "error" &&
+    (/\[?E_CANCELLED\]?/i.test(message) || /operaci[oó]n cancelada por el usuario/i.test(message))
+  ) {
+    effectiveLevel = "info";
+    effectiveMessage = "Operación cancelada limpiamente.";
+  }
+
+  messageHistory.add(effectiveLevel, effectiveMessage, source ?? activeSourceLabel());
   updateHistoryUi();
 
   // Fase 6 #260: In Do Not Disturb mode, suppress non-error floating toasts (still logged in history)
-  if (hostSettings.do_not_disturb && level !== "error" && !action) {
+  if (hostSettings.do_not_disturb && effectiveLevel !== "error" && !action) {
     return;
   }
 
@@ -879,8 +913,8 @@ function showToast(
   if (
     !effectiveAction &&
     activeModuleId &&
-    /credencial|auth_profile|llavero/i.test(message) &&
-    /falta|configurar|no existe/i.test(message)
+    /credencial|auth_profile|llavero/i.test(effectiveMessage) &&
+    /falta|configurar|no existe/i.test(effectiveMessage)
   ) {
     effectiveAction = {
       label: "Abrir credenciales",
@@ -893,11 +927,11 @@ function showToast(
   }
 
   const div = document.createElement("div");
-  div.className = `toast toast-${level}`;
+  div.className = `toast toast-${effectiveLevel}`;
   if (effectiveAction) {
     div.classList.add("toast-row");
     const span = document.createElement("span");
-    span.textContent = message;
+    span.textContent = effectiveMessage;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn btn-sm";
@@ -908,10 +942,10 @@ function showToast(
     });
     div.append(span, btn);
   } else {
-    div.textContent = message;
+    div.textContent = effectiveMessage;
   }
   // Fase 1 #42: aria-live="assertive" strictly for critical errors; polite for info/success/warning
-  const targetHost = level === "error" ? elToastContainerUrgent : elToastContainer;
+  const targetHost = effectiveLevel === "error" ? elToastContainerUrgent : elToastContainer;
   targetHost.appendChild(div);
   setTimeout(() => div.remove(), effectiveAction ? 7500 : 4500);
 }
@@ -961,6 +995,22 @@ const proxy = createWorkerProxyManager({
   },
   onWorkerCrash: (moduleId, profileId, reason) => {
     if (activeModuleId === moduleId && activeProfileId === profileId) {
+      // Fase 7 #341: Silent automatic retry once if Worker crashed right after OS wake/suspend
+      if (Date.now() - lastResumeWakeAt < 15_000 && !autoRetriedCrashKeys.has(`${moduleId}::${profileId}`)) {
+        autoRetriedCrashKeys.add(`${moduleId}::${profileId}`);
+        messageHistory.add(
+          "info",
+          "Se detectó reactivación tras suspensión del equipo; reiniciando Worker automáticamente…",
+          activeSourceLabel(moduleId)
+        );
+        updateHistoryUi();
+        const wasSafe =
+          proxy
+            .getActiveInstances()
+            .find((i) => i.moduleId === moduleId && i.profileId === profileId)?.safeMode ?? false;
+        void openApp(moduleId, profileId, wasSafe);
+        return;
+      }
       elRecoveryText.textContent = reason;
       elRecoveryBanner.hidden = false;
       messageHistory.add("error", reason, activeSourceLabel(moduleId));
@@ -1069,12 +1119,15 @@ function getActiveModuleRecord(): InstalledModule | undefined {
 
 function renderProfileSelector() {
   const mod = getActiveModuleRecord();
+  const tabProf = document.getElementById("tab-settings-profiles") as HTMLButtonElement | null;
   if (!mod || mod.supports_profiles === false) {
     elProfileSelect.hidden = true;
-    elBtnProfiles.hidden = true;
+    if (elBtnProfiles) elBtnProfiles.hidden = true;
+    if (tabProf) tabProf.hidden = true;
     elProfileColorDot.hidden = true;
     return;
   }
+  if (tabProf) tabProf.hidden = false;
   const profs = Object.values(mod.profiles ?? { default: { profile_id: "default", label: "Principal", created_at: "" } });
   elProfileSelect.replaceChildren();
   for (const p of profs) {
@@ -1099,7 +1152,7 @@ function renderProfileSelector() {
     elProfileEmojiBadge.hidden = true;
   }
   elProfileSelect.hidden = false;
-  elBtnProfiles.hidden = false;
+  if (elBtnProfiles) elBtnProfiles.hidden = true;
 }
 
 function updateAppBreadcrumb(viewTitle?: string) {
@@ -1493,6 +1546,26 @@ function renderLauncher() {
     h.textContent = mod.name;
     headLeft.append(icon, h);
 
+    // Fase 7 #301: Discreet amber dot when any profile of this app has overdue backups (> backup_reminder_days)
+    const reminderDays = Number(hostSettings.backup_reminder_days ?? 14);
+    if (reminderDays > 0) {
+      const profList = Object.values(mod.profiles ?? {});
+      const overdueProf = profList.find((p) => {
+        if (p.archived) return false;
+        if (!p.last_backup_at) return true;
+        const ms = Date.parse(p.last_backup_at);
+        if (Number.isNaN(ms)) return true;
+        return (Date.now() - ms) / (1000 * 60 * 60 * 24) >= reminderDays;
+      });
+      if (overdueProf) {
+        const dot = document.createElement("span");
+        dot.className = "backup-overdue-dot";
+        dot.title = `Respaldo pendiente en perfil «${overdueProf.label}» (hace más de ${reminderDays} días sin .appbackup)`;
+        dot.setAttribute("aria-label", "Respaldo vencido");
+        headLeft.appendChild(dot);
+      }
+    }
+
     const favBtn = document.createElement("button");
     favBtn.type = "button";
     favBtn.className = isFav ? "fav-btn is-fav" : "fav-btn";
@@ -1878,7 +1951,20 @@ function renderAppTabs() {
     btn.type = "button";
     btn.className = "btn tab-btn";
     const isPinned = pinnedId === String(view.id);
-    btn.textContent = isPinned ? `📌 ${String(view.title ?? view.id)}` : String(view.title ?? view.id);
+    const titleStr = isPinned ? `📌 ${String(view.title ?? view.id)}` : String(view.title ?? view.id);
+    btn.textContent = titleStr;
+    // Fase 7 #303: Optional declarative numeric badge counter on tab (`view.badge`)
+    const badgeVal = view.badge;
+    if (
+      (typeof badgeVal === "number" && badgeVal > 0) ||
+      (typeof badgeVal === "string" && badgeVal.trim() !== "")
+    ) {
+      const badgeEl = document.createElement("span");
+      badgeEl.className = "tab-badge";
+      badgeEl.textContent = String(badgeVal);
+      badgeEl.setAttribute("aria-label", `${badgeVal} elemento(s)`);
+      btn.appendChild(badgeEl);
+    }
     const shortcutTip = idx < 9 ? `Atajo: Alt+${idx + 1} · ` : "";
     btn.title = `${shortcutTip}Clic derecho para fijar como vista inicial`;
     btn.setAttribute("aria-selected", idx === 0 ? "true" : "false");
@@ -1929,10 +2015,12 @@ function setFocusMode(on: boolean) {
 function setSplitViewEnabled(on: boolean) {
   isSplitView = on && activeSchema.views.length > 1;
   const splitWrap = document.getElementById("app-content-split") as HTMLElement | null;
+  const splitResizer = document.getElementById("app-split-resizer") as HTMLElement | null;
   const secPane = document.getElementById("app-content-secondary") as HTMLElement | null;
   const splitCtrls = document.getElementById("split-view-controls") as HTMLElement | null;
   const btn = document.getElementById("btn-split-view") as HTMLButtonElement | null;
   if (splitWrap) splitWrap.classList.toggle("is-split", isSplitView);
+  if (splitResizer) splitResizer.hidden = !isSplitView;
   if (secPane) secPane.hidden = !isSplitView;
   if (splitCtrls) splitCtrls.hidden = !isSplitView;
   if (btn) btn.setAttribute("aria-pressed", isSplitView ? "true" : "false");
@@ -2264,6 +2352,16 @@ async function renderView(view: any, tablePage: number = 1) {
                 showToast("error", err?.message ?? String(err));
               }
             },
+            // Fase 7 #311: Inline editable cells dispatch declared action back to Python
+            onCellEdit: async (editPayload) => {
+              if (!editPayload.action) return;
+              try {
+                const actRes = await executeAction(modId, editPayload.action, editPayload);
+                await handleActionResponse(actRes);
+              } catch (err: any) {
+                showToast("error", err?.message ?? String(err));
+              }
+            },
             onBulkAction: async (actName, bulkPayload) => {
               try {
                 const actRes = await executeAction(modId, actName, bulkPayload);
@@ -2343,6 +2441,16 @@ async function renderView(view: any, tablePage: number = 1) {
             onRowAction: async (actName, rowPayload) => {
               try {
                 const actRes = await executeAction(modId, actName, rowPayload);
+                await handleActionResponse(actRes);
+              } catch (err: any) {
+                showToast("error", err?.message ?? String(err));
+              }
+            },
+            // Fase 7 #311: Inline editable cells dispatch declared action back to Python
+            onCellEdit: async (editPayload) => {
+              if (!editPayload.action) return;
+              try {
+                const actRes = await executeAction(modId, editPayload.action, editPayload);
                 await handleActionResponse(actRes);
               } catch (err: any) {
                 showToast("error", err?.message ?? String(err));
@@ -2523,7 +2631,33 @@ async function openPrintPreviewModal(job: ActivePrintJob | null) {
   (document.getElementById("brand-footer") as HTMLInputElement).value = pp.footer ?? "";
   (document.getElementById("brand-logo") as HTMLInputElement).value = pp.logo_slot ?? "";
   const brandFontEl = document.getElementById("brand-font-family") as HTMLSelectElement | null;
-  if (brandFontEl) brandFontEl.value = pp.font_family || "sans";
+  const fontFam = pp.font_family || "sans";
+  if (brandFontEl) brandFontEl.value = fontFam;
+  const prevFontEl = document.getElementById("preview-font-family") as HTMLSelectElement | null;
+  if (prevFontEl) prevFontEl.value = fontFam;
+  const fontSize = String(pp.font_size_pt ?? 10);
+  const brandSizeEl = document.getElementById("brand-font-size") as HTMLInputElement | null;
+  if (brandSizeEl) brandSizeEl.value = fontSize;
+  const prevSizeEl = document.getElementById("preview-font-size") as HTMLInputElement | null;
+  if (prevSizeEl) prevSizeEl.value = fontSize;
+  const brandLineEl = document.getElementById("brand-line-spacing") as HTMLInputElement | null;
+  if (brandLineEl) brandLineEl.value = String(pp.line_spacing ?? 0.65);
+  const brandHeadScaleEl = document.getElementById("brand-heading-scale") as HTMLInputElement | null;
+  if (brandHeadScaleEl) brandHeadScaleEl.value = String(pp.heading_scale ?? 1.2);
+  const setVal = (id: string, v: string) => {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    if (el) el.value = v;
+  };
+  setVal("brand-header-left", pp.header_left ?? "");
+  setVal("brand-header-center", pp.header_center ?? "");
+  setVal("brand-header-right", pp.header_right ?? "");
+  setVal("brand-footer-left", pp.footer_left ?? "");
+  setVal("brand-footer-center", pp.footer_center ?? "");
+  setVal("brand-footer-right", pp.footer_right ?? "");
+  const hDivEl = document.getElementById("brand-header-divider") as HTMLInputElement | null;
+  if (hDivEl) hDivEl.checked = pp.header_divider !== false;
+  const fDivEl = document.getElementById("brand-footer-divider") as HTMLInputElement | null;
+  if (fDivEl) fDivEl.checked = pp.footer_divider !== false;
   const brandAccentEl = document.getElementById("brand-accent-color") as HTMLInputElement | null;
   if (brandAccentEl) brandAccentEl.value = pp.accent_color || "#2d6a4f";
   (document.getElementById("preview-paper") as HTMLSelectElement).value = pp.paper || "a4";
@@ -2628,6 +2762,59 @@ async function refreshBrandSignaturePreview() {
   }
 }
 
+function getActiveDirectPrintStyleOptions() {
+  const fontFamily =
+    (document.getElementById("preview-font-family") as HTMLSelectElement | null)?.value ||
+    (document.getElementById("brand-font-family") as HTMLSelectElement | null)?.value ||
+    "sans";
+  const fontSizePt = Math.max(
+    7.5,
+    Math.min(
+      16,
+      Number(
+        (document.getElementById("preview-font-size") as HTMLInputElement | null)?.value ??
+          (document.getElementById("brand-font-size") as HTMLInputElement | null)?.value
+      ) || 10
+    )
+  );
+  const lineSpacing = Math.max(
+    0.45,
+    Math.min(
+      1.5,
+      Number((document.getElementById("brand-line-spacing") as HTMLInputElement | null)?.value) ||
+        0.65
+    )
+  );
+  const headingScale = Math.max(
+    1.0,
+    Math.min(
+      1.8,
+      Number((document.getElementById("brand-heading-scale") as HTMLInputElement | null)?.value) ||
+        1.2
+    )
+  );
+  const gv = (id: string) =>
+    (document.getElementById(id) as HTMLInputElement | null)?.value ?? "";
+  return {
+    font_family: fontFamily,
+    font_size_pt: fontSizePt,
+    line_spacing: lineSpacing,
+    heading_scale: headingScale,
+    header_left: gv("brand-header-left"),
+    header_center: gv("brand-header-center"),
+    header_right: gv("brand-header-right"),
+    footer_left: gv("brand-footer-left"),
+    footer_center: gv("brand-footer-center"),
+    footer_right: gv("brand-footer-right"),
+    header_divider:
+      (document.getElementById("brand-header-divider") as HTMLInputElement | null)?.checked !==
+      false,
+    footer_divider:
+      (document.getElementById("brand-footer-divider") as HTMLInputElement | null)?.checked !==
+      false,
+  };
+}
+
 async function refreshPrintPreview() {
   if (!activeModuleId || !activePrintJob) return;
   const paper = (document.getElementById("preview-paper") as HTMLSelectElement).value;
@@ -2639,6 +2826,7 @@ async function refreshPrintPreview() {
   const includeBranding = (document.getElementById("preview-branding") as HTMLInputElement).checked;
   const margins =
     (document.getElementById("preview-margins") as HTMLSelectElement | null)?.value || "normal";
+  const directStyle = getActiveDirectPrintStyleOptions();
   const start = activePrintJob.startPage;
   const end = start + 9;
 
@@ -2665,6 +2853,7 @@ async function refreshPrintPreview() {
           watermark_opacity: watermarkOpacity,
           show_page_numbers: showPageNumbers,
           margins,
+          ...directStyle,
         },
       },
       activeProfileId
@@ -2685,9 +2874,25 @@ async function refreshPrintPreview() {
     pdf_standard?: string;
     standard_compliant?: boolean;
     glyph_warnings?: string[];
+    page_width_mm?: number;
+    page_height_mm?: number;
   };
   activePrintJob.totalPages = data.page_count;
   previewRenderer.renderPages(data.pages, data.page_count);
+
+  // Fase 7 #327: Show thermal paper mm ruler & estimated total roll length for 58mm / 80mm tickets
+  const ticketRulerEl = document.getElementById("preview-ticket-ruler") as HTMLElement | null;
+  if (ticketRulerEl) {
+    if (paper === "ticket-58mm" || paper === "ticket-80mm") {
+      const wMm = data.page_width_mm ?? (paper === "ticket-58mm" ? 58 : 80);
+      const hMm = data.page_height_mm ?? 200;
+      const totalRollMm = Math.round(hMm * Math.max(1, data.page_count));
+      ticketRulerEl.textContent = `📏 Rollo térmico ${wMm.toFixed(0)} mm · Largo estimado: ${totalRollMm} mm (${(totalRollMm / 10).toFixed(1)} cm) · ${data.page_count} tramo(s) · 0 mm |----| ${Math.round(wMm / 2)} mm |----| ${wMm.toFixed(0)} mm`;
+      ticketRulerEl.hidden = false;
+    } else {
+      ticketRulerEl.hidden = true;
+    }
+  }
 
   // Fase 5 #230: Surface missing glyph/emoji warnings before exporting PDF
   const glyphWarnEl = document.getElementById("preview-glyph-warnings") as HTMLElement | null;
@@ -2807,6 +3012,24 @@ function renderProfilesModal() {
   if (!mod) return;
 
   const profs = Object.values(mod.profiles ?? {});
+  // Fase 7 #321: Populate merge source profile selector with sibling profiles
+  const mergeSrcSel = document.getElementById("merge-source-profile") as HTMLSelectElement | null;
+  if (mergeSrcSel) {
+    mergeSrcSel.replaceChildren();
+    for (const p of profs) {
+      if (p.profile_id === activeProfileId) continue;
+      const opt = document.createElement("option");
+      opt.value = p.profile_id;
+      opt.textContent = `${p.label} (${p.profile_id})`;
+      mergeSrcSel.appendChild(opt);
+    }
+    if (mergeSrcSel.options.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "(Creá otro perfil para fusionar)";
+      mergeSrcSel.appendChild(opt);
+    }
+  }
   for (const p of profs) {
     const li = document.createElement("li");
     li.className = "profile-row";
@@ -3061,7 +3284,7 @@ elBtnHome.addEventListener("click", async () => {
     clearInterval(devWatchInterval);
     devWatchInterval = null;
   }
-  elBtnProfiles.hidden = true;
+  if (elBtnProfiles) elBtnProfiles.hidden = true;
   elPrivacyBadge.hidden = true;
   elSafeModeBadge.hidden = true;
   elTaintBanner.hidden = true;
@@ -3077,13 +3300,13 @@ elProfileSelect.addEventListener("change", async () => {
   if (!activeModuleId) return;
   const nextProfile = elProfileSelect.value;
   if (nextProfile && nextProfile !== activeProfileId) {
+    if (dlgSettings.open) dlgSettings.close();
     await openApp(activeModuleId, nextProfile, false);
   }
 });
 
-elBtnProfiles.addEventListener("click", () => {
-  renderProfilesModal();
-  dlgProfiles.showModal();
+elBtnProfiles?.addEventListener("click", () => {
+  void openSettingsModal("profiles");
 });
 
 document.getElementById("btn-profile-create")?.addEventListener("click", async () => {
@@ -3368,6 +3591,7 @@ document.getElementById("btn-preview-print")?.addEventListener("click", async ()
         watermark_opacity: watermarkOpacity,
         show_page_numbers: showPageNumbers,
         margins,
+        ...getActiveDirectPrintStyleOptions(),
       },
       printerName,
       copies,
@@ -3417,6 +3641,7 @@ document.getElementById("btn-preview-export")?.addEventListener("click", async (
         show_page_numbers: showPageNumbers,
         margins,
         page_selection: pageSelection,
+        ...getActiveDirectPrintStyleOptions(),
       },
     },
     activeProfileId
@@ -3445,6 +3670,74 @@ document.getElementById("preview-watermark-opacity")?.addEventListener("change",
 });
 document.getElementById("preview-page-numbers")?.addEventListener("change", () => {
   if (activePrintJob) void refreshPrintPreview();
+});
+// Sync direct typography controls in preview toolbar & branding panel + live refresh
+document.getElementById("preview-font-family")?.addEventListener("change", (e) => {
+  const val = (e.target as HTMLSelectElement).value;
+  const bSel = document.getElementById("brand-font-family") as HTMLSelectElement | null;
+  if (bSel) bSel.value = val;
+  if (activePrintJob) void refreshPrintPreview();
+});
+document.getElementById("brand-font-family")?.addEventListener("change", (e) => {
+  const val = (e.target as HTMLSelectElement).value;
+  const pSel = document.getElementById("preview-font-family") as HTMLSelectElement | null;
+  if (pSel) pSel.value = val;
+  if (activePrintJob) void refreshPrintPreview();
+});
+document.getElementById("preview-font-size")?.addEventListener("change", (e) => {
+  const val = (e.target as HTMLInputElement).value;
+  const bIn = document.getElementById("brand-font-size") as HTMLInputElement | null;
+  if (bIn) bIn.value = val;
+  if (activePrintJob) void refreshPrintPreview();
+});
+document.getElementById("brand-font-size")?.addEventListener("change", (e) => {
+  const val = (e.target as HTMLInputElement).value;
+  const pIn = document.getElementById("preview-font-size") as HTMLInputElement | null;
+  if (pIn) pIn.value = val;
+  if (activePrintJob) void refreshPrintPreview();
+});
+for (const liveId of [
+  "brand-line-spacing",
+  "brand-heading-scale",
+  "brand-header-left",
+  "brand-header-center",
+  "brand-header-right",
+  "brand-footer-left",
+  "brand-footer-center",
+  "brand-footer-right",
+  "brand-header-divider",
+  "brand-footer-divider",
+]) {
+  document.getElementById(liveId)?.addEventListener("change", () => {
+    if (activePrintJob) void refreshPrintPreview();
+  });
+}
+let lastFocusedHfInput: HTMLInputElement | null = null;
+for (const hfId of [
+  "brand-header-left",
+  "brand-header-center",
+  "brand-header-right",
+  "brand-footer-left",
+  "brand-footer-center",
+  "brand-footer-right",
+]) {
+  document.getElementById(hfId)?.addEventListener("focus", (e) => {
+    lastFocusedHfInput = e.target as HTMLInputElement;
+  });
+}
+document.querySelectorAll<HTMLButtonElement>(".hf-token-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const token = btn.dataset.hfToken ?? "";
+    const target =
+      lastFocusedHfInput ??
+      (document.getElementById("brand-header-left") as HTMLInputElement | null);
+    if (!target || !token) return;
+    const start = target.selectionStart ?? target.value.length;
+    const end = target.selectionEnd ?? target.value.length;
+    target.value = `${target.value.slice(0, start)}${token}${target.value.slice(end)}`;
+    target.focus();
+    if (activePrintJob) void refreshPrintPreview();
+  });
 });
 document.getElementById("preview-grayscale")?.addEventListener("change", (e) => {
   elPreviewPagesContainer.classList.toggle("is-grayscale", (e.target as HTMLInputElement).checked);
@@ -3524,6 +3817,7 @@ document.getElementById("btn-save-branding")?.addEventListener("click", async ()
   const existingPresets = activePrintProfile?.presets ?? [];
   const chosenPreset =
     presetSel.value !== "" ? existingPresets[Number(presetSel.value)]?.name ?? null : null;
+  const directStyle = getActiveDirectPrintStyleOptions();
   const profile: PrintProfile = {
     organization: (document.getElementById("brand-org") as HTMLInputElement).value.trim(),
     subtitle: (document.getElementById("brand-sub") as HTMLInputElement).value.trim(),
@@ -3541,14 +3835,21 @@ document.getElementById("btn-save-branding")?.addEventListener("click", async ()
     pdf_standard: (document.getElementById("preview-standard") as HTMLSelectElement).value,
     last_preset: chosenPreset,
     presets: existingPresets,
-    font_family:
-      ((document.getElementById("brand-font-family") as HTMLSelectElement | null)?.value as
-        | "sans"
-        | "serif"
-        | "mono") || "sans",
+    font_family: directStyle.font_family as "sans" | "serif" | "mono",
+    font_size_pt: directStyle.font_size_pt,
+    line_spacing: directStyle.line_spacing,
+    heading_scale: directStyle.heading_scale,
     accent_color:
       (document.getElementById("brand-accent-color") as HTMLInputElement | null)?.value ||
       "#2d6a4f",
+    header_left: directStyle.header_left,
+    header_center: directStyle.header_center,
+    header_right: directStyle.header_right,
+    footer_left: directStyle.footer_left,
+    footer_center: directStyle.footer_center,
+    footer_right: directStyle.footer_right,
+    header_divider: directStyle.header_divider,
+    footer_divider: directStyle.footer_divider,
   };
   try {
     await invoke("save_print_profile", {
@@ -3649,11 +3950,13 @@ const activateSettingsTab = bindDialogTabs(
   [
     document.getElementById("tab-settings-config") as HTMLButtonElement,
     document.getElementById("tab-settings-data") as HTMLButtonElement,
+    document.getElementById("tab-settings-profiles") as HTMLButtonElement,
     document.getElementById("tab-settings-about") as HTMLButtonElement,
   ],
   [
     document.getElementById("panel-settings-config") as HTMLElement,
     document.getElementById("panel-settings-data") as HTMLElement,
+    document.getElementById("panel-settings-profiles") as HTMLElement,
     document.getElementById("panel-settings-about") as HTMLElement,
   ],
   (idx) => {
@@ -3661,6 +3964,9 @@ const activateSettingsTab = bindDialogTabs(
       void refreshDataModal();
       void refreshSqliteTableStats();
     } else if (idx === 2) {
+      renderProfileSelector();
+      renderProfilesModal();
+    } else if (idx === 3) {
       void refreshModuleAboutPanel();
     }
   }
@@ -4081,6 +4387,60 @@ function renderPrivateFilesList() {
       acts.appendChild(btnImg);
     }
 
+    // Fase 7 #335: Quick private PDF inspection & safe viewer launch
+    if (/\.pdf$/i.test(pf.key)) {
+      const btnPdf = document.createElement("button");
+      btnPdf.type = "button";
+      btnPdf.className = "btn btn-sm btn-ghost";
+      btnPdf.textContent = "PDF";
+      btnPdf.title = "Inspeccionar y abrir comprobante PDF privado de forma segura";
+      btnPdf.addEventListener("click", async () => {
+        try {
+          const info = await invoke<{
+            key: string;
+            size_bytes: number;
+            estimated_pages: number;
+            pdf_version: string;
+          }>("open_private_pdf_cmd", {
+            moduleId: modId,
+            profileId: pid,
+            key: pf.key,
+            openViewer: true,
+          });
+          showToast(
+            "info",
+            `PDF ${info.key}: ${info.pdf_version} · ~${info.estimated_pages} pág. · ${formatBytes(info.size_bytes)} (abierto en visor seguro).`
+          );
+        } catch (e: any) {
+          showToast("error", e?.message ?? String(e));
+        }
+      });
+      acts.appendChild(btnPdf);
+    }
+
+    // Fase 7 #334: Rename private file directly inside `files/`
+    const btnRen = document.createElement("button");
+    btnRen.type = "button";
+    btnRen.className = "btn btn-sm btn-ghost";
+    btnRen.textContent = "Renombrar";
+    btnRen.addEventListener("click", async () => {
+      const nextKey = window.prompt("Nuevo nombre/clave para el archivo privado:", pf.key);
+      if (!nextKey || nextKey.trim() === pf.key) return;
+      try {
+        await invoke<string>("rename_private_file_cmd", {
+          moduleId: modId,
+          profileId: pid,
+          oldKey: pf.key,
+          newKey: nextKey.trim(),
+        });
+        showToast("success", `Archivo renombrado a «${nextKey.trim()}».`);
+        await refreshDataModal();
+      } catch (e: any) {
+        showToast("error", e?.message ?? String(e));
+      }
+    });
+    acts.appendChild(btnRen);
+
     // Fase 5 #233: Compute and copy SHA-256 checksum of any private file
     const btnSha = document.createElement("button");
     btnSha.type = "button";
@@ -4444,6 +4804,31 @@ async function refreshDataModal() {
 
   // Fase 4 (SPEC.md §12.6): Mediated Read-Only Exchange Links
   await renderExchangeLinksSection();
+
+  // Fase 7 #338: Visual summary of net_cache/ by domain
+  const cacheBox = document.getElementById("net-cache-host-summary") as HTMLElement | null;
+  if (cacheBox) {
+    cacheBox.replaceChildren();
+    const cacheItems = await invoke<
+      Array<{ host: string; file_count: number; total_bytes: number }>
+    >("get_net_cache_summary_cmd", { moduleId: modId, profileId: pid }).catch(() => []);
+    if (cacheItems.length === 0) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "No hay archivos en caché de red (net_cache/) para este perfil.";
+      cacheBox.appendChild(p);
+    } else {
+      for (const ci of cacheItems) {
+        const row = document.createElement("div");
+        row.className = "profile-row";
+        row.textContent = `${ci.host} · ${ci.file_count} archivo(s) · ${formatBytes(ci.total_bytes)}`;
+        cacheBox.appendChild(row);
+      }
+    }
+  }
+
+  // Fase 7 #333: Session exported files history (last 10)
+  renderSessionExportsList();
 }
 
 async function openExchangePowerboxModal(opts: {
@@ -4916,6 +5301,7 @@ function renderBackupInspectionBox(path: string, insp: BackupInspection) {
   const lines = [
     `App: ${insp.module_id ?? "?"} v${insp.module_version ?? "?"} · Perfil original: ${insp.profile_id ?? "?"}`,
     `Fecha: ${insp.created_at ?? "?"} · Tamaño: ${formatBytes(insp.total_bytes)}`,
+    ...(insp.comment ? [`Nota del respaldo: «${insp.comment}»`] : []),
     `Bases SQLite: ${insp.db_files.join(", ") || "ninguna"} · Archivos totales: ${insp.file_count}`,
     `Integridad SHA-256: ${insp.integrity_ok ? "Verificada ✓" : "DAÑADO ⚠"} · Compatible: ${insp.matches_module ? "Sí ✓" : "No corresponde a esta app ⚠"}`,
   ];
@@ -4923,6 +5309,14 @@ function renderBackupInspectionBox(path: string, insp: BackupInspection) {
     const p = document.createElement("div");
     p.textContent = l;
     box.appendChild(p);
+  }
+  // Fase 7 #324: Warn if backup was created with a newer version of the module than installed
+  if (insp.newer_module_version_warning) {
+    const warn = document.createElement("div");
+    warn.className = "warning-box";
+    warn.style.marginTop = "0.45rem";
+    warn.textContent = `⚠ Este respaldo fue creado con una versión más nueva de la app (v${insp.module_version ?? "?"}). Conviene actualizar primero la aplicación antes de restaurarlo.`;
+    box.appendChild(warn);
   }
 
   // Fase 4 #174: Side-by-side DB row count comparison (Backup vs Live profile)
@@ -5175,6 +5569,9 @@ document.getElementById("btn-run-net-diag")?.addEventListener("click", async () 
     const diag = await invoke<{
       offline_mode: boolean;
       https_proxy_configured: boolean;
+      https_proxy_reachable?: boolean | null;
+      https_proxy_error?: string | null;
+      native_root_certs_enabled?: boolean;
       dns_ok: boolean;
       dns_latency_ms?: number | null;
       https_latency_ms?: number | null;
@@ -5182,7 +5579,19 @@ document.getElementById("btn-run-net-diag")?.addEventListener("click", async () 
     }>("get_network_diagnostics");
     const dnsLat = typeof diag.dns_latency_ms === "number" ? ` (${diag.dns_latency_ms} ms)` : "";
     const tlsLat = typeof diag.https_latency_ms === "number" ? ` · TCP 443: ${diag.https_latency_ms} ms` : "";
-    out.textContent = `Offline: ${diag.offline_mode ? "Sí" : "No"} · DNS: ${diag.dns_ok ? `OK ✓${dnsLat}` : "Inaccesible"}${tlsLat} · HTTPS_PROXY: ${diag.https_proxy_configured ? "Activo" : "No configurado"}`;
+    const proxyTxt = !diag.https_proxy_configured
+      ? "No configurado"
+      : diag.https_proxy_reachable === false
+        ? `⚠ NO RESPONDE (${diag.https_proxy_error ?? "falla de proxy"})`
+        : "Activo ✓";
+    const caTxt = diag.native_root_certs_enabled ? " · CA del SO: ✓" : "";
+    out.textContent = `Offline: ${diag.offline_mode ? "Sí" : "No"} · DNS: ${diag.dns_ok ? `OK ✓${dnsLat}` : "Inaccesible"}${tlsLat} · HTTPS_PROXY: ${proxyTxt}${caTxt}`;
+    if (diag.https_proxy_configured && diag.https_proxy_reachable === false) {
+      showToast(
+        "warning",
+        "HTTPS_PROXY está configurado pero no responde. Revisá tu proxy corporativo antes de asumir caída de internet."
+      );
+    }
 
     // Fase 3 #140: Also test reachability of allowed_local_hosts for active app
     const localHosts = getActiveModuleRecord()?.granted_scopes.net?.allowed_local_hosts ?? [];
@@ -5203,7 +5612,9 @@ document.getElementById("btn-run-net-diag")?.addEventListener("click", async () 
   }
 });
 
-async function openSettingsModal(initialTab: "config" | "data" = "config") {
+async function openSettingsModal(
+  initialTab: "config" | "data" | "profiles" | "about" = "config"
+) {
   if (!activeModuleId) return;
   const modId = activeModuleId;
   const mod = getActiveModuleRecord();
@@ -5586,9 +5997,16 @@ async function openSettingsModal(initialTab: "config" | "data" = "config") {
   filterEl.value = "";
   renderAuditEntries("");
 
-  activateSettingsTab(initialTab === "data" ? 1 : 0);
+  const tabIdx =
+    initialTab === "data" ? 1 : initialTab === "profiles" ? 2 : initialTab === "about" ? 3 : 0;
+  activateSettingsTab(tabIdx);
   if (initialTab === "data") {
     await refreshDataModal();
+  } else if (initialTab === "profiles") {
+    renderProfileSelector();
+    renderProfilesModal();
+  } else if (initialTab === "about") {
+    await refreshModuleAboutPanel();
   }
   if (!dlgSettings.open) dlgSettings.showModal();
 }
@@ -5653,14 +6071,22 @@ document.getElementById("btn-create-backup")?.addEventListener("click", async ()
     // non-fatal
   }
   try {
+    const comment =
+      (document.getElementById("backup-comment") as HTMLInputElement | null)?.value.trim() || null;
+    const compression =
+      (document.getElementById("backup-compression") as HTMLSelectElement | null)?.value || "fast";
     const res = await invoke("create_backup_dialog", {
       moduleId: activeModuleId,
       profileId: activeProfileId,
       passphrase,
       writeSha256,
+      comment,
+      compression,
     });
     passEl.value = "";
     confirmEl.value = "";
+    const commentEl = document.getElementById("backup-comment") as HTMLInputElement | null;
+    if (commentEl) commentEl.value = "";
     syncBackupStrengthMeter();
     if (res) {
       await refreshModules();
@@ -6125,6 +6551,58 @@ const commandPalette = bindCommandPalette(
             .getElementById("exchange-links-section")
             ?.scrollIntoView({ behavior: "smooth", block: "start" });
         },
+      },
+      {
+        id: "diag:optimize-all-sqlite",
+        label: "Optimizar todas las bases SQLite del perfil (VACUUM)",
+        category: "Diagnóstico",
+        subtitle: "Compactar espacio y refrescar índices",
+        keywords: ["sqlite", "vacuum", "optimizar", "compactar", "base"],
+        run: async () => {
+          if (!activeModuleId) {
+            showToast("info", "Abrí una aplicación primero para optimizar sus bases SQLite.");
+            return;
+          }
+          try {
+            const res = await invoke<{ optimized: number; bytes_saved: number }>(
+              "optimize_profile_db",
+              { moduleId: activeModuleId, profileId: activeProfileId }
+            );
+            showToast(
+              "success",
+              `${res.optimized} base(s) SQLite optimizada(s) · Ahorrado: ${formatBytes(res.bytes_saved ?? 0)}.`
+            );
+          } catch (e: any) {
+            showToast("error", e?.message ?? String(e));
+          }
+        },
+      },
+      {
+        id: "diag:reveal-last-export",
+        label: "Abrir última exportación en el explorador",
+        category: "Diagnóstico",
+        subtitle: sessionExportsHistory[0]?.label ?? "Sin exportaciones en esta sesión",
+        keywords: ["exportacion", "ultima", "explorador", "carpeta", "pdf", "csv"],
+        run: async () => {
+          const last = sessionExportsHistory[0];
+          if (!last) {
+            showToast("info", "Todavía no exportaste ningún archivo en esta sesión.");
+            return;
+          }
+          try {
+            await invoke("reveal_in_explorer", { path: last.path });
+          } catch (e: any) {
+            showToast("error", e?.message ?? String(e));
+          }
+        },
+      },
+      {
+        id: "diag:export-zip",
+        label: "Exportar paquete de diagnóstico sanitizado (.zip)",
+        category: "Diagnóstico",
+        subtitle: "host.log + manifiestos sin DBs ni secretos",
+        keywords: ["diagnostico", "zip", "soporte", "logs"],
+        run: () => void exportDiagnosticZipFlow(),
       },
       {
         id: "diag:copy",
@@ -6635,6 +7113,10 @@ function openHostPrefsModal() {
   if (prefLh) prefLh.value = hostSettings.line_height_scale ?? "normal";
   const prefFf = document.getElementById("pref-font-family") as HTMLSelectElement | null;
   if (prefFf) prefFf.value = hostSettings.font_family ?? "sans";
+  const prefAccent = document.getElementById("pref-accent-theme") as HTMLSelectElement | null;
+  if (prefAccent) prefAccent.value = hostSettings.accent_theme ?? "palta";
+  const prefAir = document.getElementById("pref-airgapped-registry") as HTMLInputElement | null;
+  if (prefAir) prefAir.checked = Boolean(hostSettings.airgapped_registry_readonly);
   const prefRet = document.getElementById("pref-autobackup-retention") as HTMLInputElement | null;
   if (prefRet) prefRet.value = String(hostSettings.auto_backup_retention ?? 5);
   const prefSchedEn = document.getElementById(
@@ -6776,6 +7258,15 @@ document.getElementById("btn-save-host-prefs")?.addEventListener("click", async 
         | "sans"
         | "mono"
         | "readable") || "sans",
+    accent_theme:
+      ((document.getElementById("pref-accent-theme") as HTMLSelectElement | null)?.value as
+        | "palta"
+        | "azul"
+        | "grafito"
+        | "terracota") || "palta",
+    airgapped_registry_readonly: Boolean(
+      (document.getElementById("pref-airgapped-registry") as HTMLInputElement | null)?.checked
+    ),
     auto_backup_retention: Math.max(
       2,
       Math.min(
@@ -7467,10 +7958,18 @@ async function initShell() {
       showToast(e.payload.level, e.payload.message, activeSourceLabel(e.payload.module_id));
     }
   );
-  // QoL #67 + Fase 1 #33: Toast with short folder name and "Mostrar en el explorador"
+  // QoL #67 + Fase 1 #33 + Fase 7 #309/#333: Track last 10 exported files + toast with reveal button
   await listen<{ module_id?: string; label: string; path: string; folder_name?: string }>(
     "paltaforma://file-exported",
     (e) => {
+      sessionExportsHistory.unshift({
+        label: e.payload.label,
+        path: e.payload.path,
+        folder_name: e.payload.folder_name,
+        at: new Date().toLocaleTimeString("es-AR", { hour12: false }),
+      });
+      if (sessionExportsHistory.length > 10) sessionExportsHistory.length = 10;
+      renderSessionExportsList();
       const folderSuffix = e.payload.folder_name ? ` (en ${e.payload.folder_name})` : "";
       showToast(
         "success",
@@ -7598,6 +8097,21 @@ async function initShell() {
     );
     updateHistoryUi();
   });
+  // Fase 7 #310: Sync offline toggle emitted from System Tray
+  await listen<{ offline: boolean }>("paltaforma://offline-changed", (e) => {
+    hostSettings.offline_mode = Boolean(e.payload?.offline);
+    updateOfflineToggleUi(hostSettings.offline_mode);
+    showToast(
+      "info",
+      hostSettings.offline_mode
+        ? "Modo sin conexión activado desde la bandeja."
+        : "Conexión de red reactivada desde la bandeja."
+    );
+  });
+  // Fase 7 #306 & #307: Handle `.palta` or `.appbackup` double-clicked in OS file explorer
+  await listen<{ path: string }>("paltaforma://open-file-intent", (e) => {
+    if (e.payload?.path) void handleExternalFileOpenIntent(e.payload.path);
+  });
   // QoL #16: Jump to active instance from System Tray menu
   await listen<{ module_id: string; profile_id: string }>(
     "paltaforma://tray-open-app",
@@ -7689,8 +8203,11 @@ async function initShell() {
     if (hostSettings.prewarm_worker) {
       proxy.prewarmIdleWorker();
     }
+    const pendingOpenFile = await invoke<string | null>("take_pending_open_file").catch(() => null);
     const pendingDl = await invoke<ParsedDeepLink | null>("take_pending_deeplink");
-    if (pendingDl) {
+    if (pendingOpenFile) {
+      await handleExternalFileOpenIntent(pendingOpenFile);
+    } else if (pendingDl) {
       await handleDeepLink(pendingDl);
     } else if (
       !crashedSessionHint &&
@@ -8170,3 +8687,386 @@ if (typeof (navigator as any).getBattery === "function") {
     })
     .catch(() => {});
 }
+
+// ── Fase 7 QoL UI wiring (#305, #306, #307, #321, #325, #326, #330, #331, #332, #333, #336, #341, #342) ──
+
+// #333: Session exports history (last 10)
+interface SessionExportRecord {
+  label: string;
+  path: string;
+  folder_name?: string;
+  at: string;
+}
+const sessionExportsHistory: SessionExportRecord[] = [];
+function renderSessionExportsList() {
+  const ul = document.getElementById("session-exports-list") as HTMLElement | null;
+  if (!ul) return;
+  ul.replaceChildren();
+  if (sessionExportsHistory.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "Todavía no exportaste archivos en esta sesión.";
+    ul.appendChild(li);
+    return;
+  }
+  for (const item of sessionExportsHistory) {
+    const li = document.createElement("li");
+    li.className = "profile-row";
+    const span = document.createElement("span");
+    span.textContent = `${item.at} · ${item.label}${item.folder_name ? ` (${item.folder_name})` : ""}`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-sm btn-ghost";
+    btn.textContent = "Mostrar en explorador";
+    btn.addEventListener("click", () => {
+      void invoke("reveal_in_explorer", { path: item.path }).catch((e: any) =>
+        showToast("error", e?.message ?? String(e))
+      );
+    });
+    li.append(span, btn);
+    ul.appendChild(li);
+  }
+}
+
+// #341: Detect OS resume from suspend (heartbeat jump > 30s or visibility restored) for silent OOM Worker retry
+let lastHeartbeatAt = Date.now();
+let lastResumeWakeAt = 0;
+const autoRetriedCrashKeys = new Set<string>();
+setInterval(() => {
+  const now = Date.now();
+  if (now - lastHeartbeatAt > 30_000) {
+    lastResumeWakeAt = now;
+    autoRetriedCrashKeys.clear();
+  }
+  lastHeartbeatAt = now;
+}, 5000);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    const now = Date.now();
+    if (now - lastHeartbeatAt > 30_000) {
+      lastResumeWakeAt = now;
+      autoRetriedCrashKeys.clear();
+    }
+    lastHeartbeatAt = now;
+  }
+});
+
+// #305: Draggable split divider in App Split View persisted to localStorage
+(() => {
+  const APP_SPLIT_KEY = "palta_app_split_ratio";
+  const splitWrap = document.getElementById("app-content-split") as HTMLElement | null;
+  const resizer = document.getElementById("app-split-resizer") as HTMLElement | null;
+  if (!splitWrap || !resizer) return;
+  const applyRatio = (ratio: number, persist: boolean) => {
+    const c = Math.max(0.25, Math.min(0.75, ratio));
+    splitWrap.style.setProperty("--app-split-left", `${(c * 100).toFixed(1)}%`);
+    splitWrap.style.setProperty("--app-split-right", `${((1 - c) * 100).toFixed(1)}%`);
+    if (persist) {
+      try {
+        localStorage.setItem(APP_SPLIT_KEY, c.toFixed(3));
+      } catch {
+        // ignore
+      }
+    }
+  };
+  try {
+    const saved = Number(localStorage.getItem(APP_SPLIT_KEY));
+    if (Number.isFinite(saved) && saved >= 0.25 && saved <= 0.75) applyRatio(saved, false);
+  } catch {
+    // ignore
+  }
+  resizer.addEventListener("mousedown", (ev: MouseEvent) => {
+    ev.preventDefault();
+    const rect = splitWrap.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const onMove = (m: MouseEvent) => applyRatio((m.clientX - rect.left) / rect.width, true);
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
+  resizer.addEventListener("keydown", (e: KeyboardEvent) => {
+    const cur = parseFloat(splitWrap.style.getPropertyValue("--app-split-left")) / 100 || 0.5;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      applyRatio(cur - 0.05, true);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      applyRatio(cur + 0.05, true);
+    }
+  });
+})();
+
+// #306 & #307: Handle `.palta` or `.appbackup` file opened from OS file explorer
+async function handleExternalFileOpenIntent(filePath: string) {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".palta")) {
+    try {
+      const [zipPath, insp] = await invoke<[string, InstallInspection]>("inspect_zip_path", {
+        zipPath: filePath,
+      });
+      openInstallConsentModal(zipPath, insp);
+    } catch (e: any) {
+      showToast("error", e?.message ?? String(e));
+    }
+    return;
+  }
+  if (lower.endsWith(".appbackup")) {
+    try {
+      const insp = await invoke<BackupInspection>("inspect_backup_any_path", {
+        backupPath: filePath,
+        passphrase: null,
+      });
+      if (insp.module_id && modules.some((m) => m.module_id === insp.module_id)) {
+        await openApp(insp.module_id, insp.profile_id || "default", false);
+        await openSettingsModal("data");
+        renderBackupInspectionBox(filePath, insp);
+        showToast("info", `Respaldo .appbackup inspeccionado para ${activeSourceLabel(insp.module_id)}.`);
+      } else {
+        showToast(
+          "info",
+          `Respaldo .appbackup (${insp.encrypted ? "cifrado" : `app '${insp.module_id ?? "?"}'`}, integridad: ${insp.integrity_ok ? "OK ✓" : "verificar"})${insp.comment ? ` · Nota: «${insp.comment}»` : ""}.`
+        );
+      }
+    } catch (e: any) {
+      showToast("error", e?.message ?? String(e));
+    }
+  }
+}
+
+// #325: Export all profiles of active app into a folder
+document.getElementById("btn-export-all-profiles")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const pass = (document.getElementById("backup-passphrase") as HTMLInputElement).value || null;
+  const comment =
+    (document.getElementById("backup-comment") as HTMLInputElement | null)?.value.trim() || null;
+  const compression =
+    (document.getElementById("backup-compression") as HTMLSelectElement | null)?.value || "fast";
+  try {
+    const res = await invoke<{ exported: number; skipped: number } | null>(
+      "export_all_profiles_backups_dialog",
+      {
+        moduleId: activeModuleId,
+        passphrase: pass,
+        comment,
+        compression,
+      }
+    );
+    if (res) {
+      showToast("success", `Se exportaron ${res.exported} perfil(es) de esta app.`);
+      await refreshModules();
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #321: Controlled merge of SQLite tables from another profile into active profile
+document.getElementById("btn-merge-profiles")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const sourceProfile = (
+    document.getElementById("merge-source-profile") as HTMLSelectElement | null
+  )?.value;
+  const dbName =
+    (document.getElementById("merge-db-name") as HTMLInputElement | null)?.value.trim() ||
+    "principal";
+  const tablesRaw =
+    (document.getElementById("merge-tables-input") as HTMLInputElement | null)?.value.trim() || "";
+  if (!sourceProfile) {
+    showToast("warning", "Elegí primero un perfil origen distinto al activo.");
+    return;
+  }
+  const tables = tablesRaw
+    ? tablesRaw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  try {
+    const res = await invoke<{ total_inserted: number; tables: Record<string, number> }>(
+      "merge_profile_tables_cmd",
+      {
+        moduleId: activeModuleId,
+        sourceProfile,
+        targetProfile: activeProfileId,
+        dbName,
+        tables,
+      }
+    );
+    showToast(
+      "success",
+      `Fusión completada: ${res.total_inserted} registro(s) copiados desde «${sourceProfile}» hacia «${activeProfileId}».`
+    );
+    await refreshDataModal();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #326: Import community Typst templates pack (.zip verified by SHA-256)
+document.getElementById("btn-tpl-import-pack")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const res = await invoke<{ imported_count: number; templates: string[] } | null>(
+      "import_community_templates_pack_dialog",
+      { moduleId: activeModuleId, profileId: activeProfileId }
+    );
+    if (res) {
+      showToast(
+        "success",
+        `Paquete comunitario verificado: ${res.imported_count} plantilla(s) importada(s) (${res.templates.join(", ")}).`
+      );
+      await openTemplatesModal();
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// #330: Compare before/after template source against last saved version
+document.getElementById("btn-tpl-compare")?.addEventListener("click", async () => {
+  const box = document.getElementById("tpl-compare-box") as HTMLElement | null;
+  if (!box || !activeModuleId) return;
+  const name = (document.getElementById("tpl-name-input") as HTMLInputElement).value.trim();
+  const draft = (document.getElementById("tpl-source-input") as HTMLTextAreaElement).value;
+  if (!name) {
+    showToast("warning", "Elegí una plantilla guardada para comparar.");
+    return;
+  }
+  try {
+    const saved = await invoke<string>("read_typst_template", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+      name,
+    });
+    box.replaceChildren();
+    box.appendChild(
+      renderVisualizationBlock(document, {
+        type: "diff",
+        before: saved,
+        after: draft,
+        before_label: "Última guardada",
+        after_label: "Borrador en vivo",
+      })
+    );
+    box.hidden = false;
+  } catch (e: any) {
+    showToast("warning", e?.message ?? "Guardá primero la plantilla para poder compararla.");
+  }
+});
+
+// #331 & #332: Export & import offline Pyodide bundle (Preferences + Bootstrap modal)
+document.getElementById("btn-export-pyodide-bundle")?.addEventListener("click", async () => {
+  try {
+    const res = await invoke<{ exported_files: number; total_bytes: number } | null>(
+      "export_offline_pyodide_bundle_dialog"
+    );
+    if (res) {
+      showToast(
+        "success",
+        `Bundle offline de Pyodide exportado: ${res.exported_files} archivo(s) (${formatBytes(res.total_bytes)}).`
+      );
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+async function runImportOfflinePyodideBundle() {
+  try {
+    const status = await invoke<BootstrapStatus | null>("import_offline_pyodide_bundle_dialog");
+    if (!status) return;
+    if (status.ready) {
+      if (dlgBootstrap.open) dlgBootstrap.close();
+      showToast("success", "Bundle offline de Pyodide importado y verificado por SHA-256.");
+    } else {
+      showToast(
+        "warning",
+        `Se importó parcialmente; faltan ${status.missing_artifacts.length} artefacto(s).`
+      );
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+}
+document.getElementById("btn-import-pyodide-bundle")?.addEventListener("click", () => {
+  void runImportOfflinePyodideBundle();
+});
+document.getElementById("btn-bootstrap-import-offline")?.addEventListener("click", () => {
+  void runImportOfflinePyodideBundle();
+});
+
+// #336: Export & Import corporate trusted mirrors JSON
+document.getElementById("btn-export-mirrors")?.addEventListener("click", () => {
+  const payload = JSON.stringify(
+    {
+      format: "paltaforma-mirrors-v1",
+      bootstrap_mirror_url: hostSettings.bootstrap_mirror_url ?? null,
+      airgapped_registry_readonly: Boolean(hostSettings.airgapped_registry_readonly),
+      trusted_mirrors: hostSettings.trusted_mirrors ?? [],
+    },
+    null,
+    2
+  );
+  downloadTextFile("paltaforma-espejos.json", "application/json;charset=utf-8", payload);
+  showToast("success", "Lista de espejos confiables exportada en JSON.");
+});
+
+document.getElementById("btn-import-mirrors")?.addEventListener("click", () => {
+  const raw = window.prompt(
+    "Pegá el contenido JSON de espejos confiables (paltaforma-espejos.json):",
+    JSON.stringify({ bootstrap_mirror_url: hostSettings.bootstrap_mirror_url ?? "", trusted_mirrors: [] })
+  );
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw);
+    const nextMirrors = Array.isArray(parsed.trusted_mirrors) ? parsed.trusted_mirrors : [];
+    const nextUrl =
+      typeof parsed.bootstrap_mirror_url === "string" && parsed.bootstrap_mirror_url.trim()
+        ? parsed.bootstrap_mirror_url.trim()
+        : hostSettings.bootstrap_mirror_url ?? null;
+    void invoke<GlobalSettings>("save_global_settings", {
+      settings: {
+        ...hostSettings,
+        bootstrap_mirror_url: nextUrl,
+        trusted_mirrors: nextMirrors,
+        airgapped_registry_readonly:
+          typeof parsed.airgapped_registry_readonly === "boolean"
+            ? parsed.airgapped_registry_readonly
+            : hostSettings.airgapped_registry_readonly,
+      },
+    }).then((saved) => {
+      hostSettings = saved;
+      const mirrorIn = document.getElementById("pref-mirror-url") as HTMLInputElement | null;
+      if (mirrorIn) mirrorIn.value = saved.bootstrap_mirror_url ?? "";
+      showToast("success", `Configuración de espejos importada (${nextMirrors.length} espejo(s)).`);
+    });
+  } catch {
+    showToast("error", "El JSON de espejos no es válido.");
+  }
+});
+
+// #342: Export sanitized diagnostic ZIP (Preferences + Messages modal)
+async function exportDiagnosticZipFlow() {
+  try {
+    const res = await invoke<{ files_included: number; total_bytes: number } | null>(
+      "export_diagnostic_zip_dialog"
+    );
+    if (res) {
+      showToast(
+        "success",
+        `Paquete de diagnóstico sanitizado exportado (${res.files_included} archivo(s), ${formatBytes(res.total_bytes)}).`
+      );
+    }
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+}
+document.getElementById("btn-export-diag-zip")?.addEventListener("click", () => {
+  void exportDiagnosticZipFlow();
+});
+document.getElementById("btn-history-diag-zip")?.addEventListener("click", () => {
+  void exportDiagnosticZipFlow();
+});

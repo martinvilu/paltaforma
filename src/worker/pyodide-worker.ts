@@ -456,6 +456,7 @@ async function bootModule(payload: {
   ephemeralPrefix: string;
   entryFile: string;
   dependencies?: string[];
+  extraFiles?: string[];
   cachedBytecodeB64?: string | null;
 }) {
   installRuntimeFetchShim(payload.runtimeBaseUrl);
@@ -504,6 +505,29 @@ async function bootModule(payload: {
   );
   const source = new TextDecoder("utf-8").decode(entryBytes);
   pyodide.FS.writeFile("/app_main.py", source);
+
+  // Fase 7 #349: Mount optional multi-file Python submodules (`src/*.py`) into Pyodide FS
+  const extraFiles = Array.isArray(payload.extraFiles) ? payload.extraFiles : [];
+  for (const rel of extraFiles) {
+    const clean = rel.replace(/^\/+/, "");
+    if (!clean.endsWith(".py") || clean.includes("..")) continue;
+    try {
+      const fBytes = await requestRuntimeAsset(`/inst/${payload.ephemeralPrefix}/${clean}`);
+      const parts = clean.split("/");
+      let dirAcc = "";
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        dirAcc += `/${parts[i]}`;
+        try {
+          pyodide.FS.mkdir(dirAcc);
+        } catch {
+          // directory already exists
+        }
+      }
+      pyodide.FS.writeFile(`/${clean}`, new Uint8Array(fBytes));
+    } catch {
+      // ignore missing optional helper file
+    }
+  }
 
   // Fase 6 #292: Optional bytecode (.pyc/marshal) cache passed by host when available
   let pycCacheHit = false;

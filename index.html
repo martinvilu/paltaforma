@@ -15,15 +15,6 @@
           <button id="btn-home" type="button" class="btn btn-sm btn-ghost">Apps</button>
           <span id="active-app-title" class="app-title">paltaforma</span>
           <span id="app-breadcrumb" class="app-breadcrumb muted" hidden></span>
-          <span id="profile-color-dot" class="profile-dot" hidden></span>
-          <span id="profile-emoji-badge" class="profile-emoji" hidden></span>
-          <select
-            id="profile-select"
-            class="profile-select"
-            aria-label="Perfil activo"
-            hidden
-          ></select>
-          <button id="btn-profiles" type="button" class="btn btn-sm btn-ghost" hidden>Perfiles</button>
           <button id="btn-dev-reload" type="button" class="btn btn-sm badge-dev" title="Recargar carpeta local (Ctrl+R)" hidden>
             DEV · Recargar
           </button>
@@ -179,6 +170,15 @@
           </div>
           <div id="app-content-split" class="app-content-split">
             <div id="app-content" class="app-content"></div>
+            <div
+              id="app-split-resizer"
+              class="app-split-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Ajustar proporción de vista dividida"
+              tabindex="0"
+              hidden
+            ></div>
             <div id="app-content-secondary" class="app-content app-content-secondary" hidden></div>
           </div>
         </section>
@@ -262,6 +262,9 @@
       <progress id="bootstrap-meter" max="100" value="0"></progress>
       <p id="bootstrap-status-text" class="muted">Pendiente...</p>
       <div class="dialog-actions">
+        <button id="btn-bootstrap-import-offline" type="button" class="btn">
+          Importar bundle offline…
+        </button>
         <button id="btn-bootstrap-cancel" type="button" class="btn">Cancelar</button>
         <button id="btn-bootstrap-start" type="button" class="btn btn-primary" autofocus>
           Descargar ahora
@@ -287,35 +290,9 @@
       </form>
     </dialog>
 
-    <!-- Profiles management modal (Phase 2) -->
-    <dialog id="profiles-dialog" aria-labelledby="profiles-title">
-      <h1 id="profiles-title">Gestionar perfiles</h1>
-      <p class="muted">
-        Cada perfil aísla su propia base SQLite, archivos privados, caché de red y configuración de impresión.
-      </p>
-      <ul id="profiles-list" class="profiles-list"></ul>
-      <hr />
-      <h2>Crear nuevo perfil</h2>
-      <div class="stack">
-        <label class="form-field">
-          <span>Nombre visible</span>
-          <input id="new-profile-label" type="text" placeholder="Ej.: Estudio Contable" />
-        </label>
-        <label class="form-field">
-          <span>Identificador (a-z, 0-9, -)</span>
-          <input id="new-profile-id" type="text" placeholder="Ej.: estudio" />
-        </label>
-        <div class="inline-actions">
-          <button id="btn-profile-create" type="button" class="btn btn-primary">Crear perfil vacío</button>
-          <button id="btn-profile-duplicate" type="button" class="btn">Duplicar perfil activo</button>
-          <button id="btn-profile-duplicate-schema" type="button" class="btn" title="Copiar estructura SQLite vacía, ajustes y plantillas sin filas">
-            Clonar solo estructura (sin datos)
-          </button>
-        </div>
-      </div>
-      <form method="dialog" class="dialog-actions">
-        <button value="close" class="btn" autofocus>Cerrar</button>
-      </form>
+    <!-- Legacy dialog kept empty for backward compatibility; profiles now live in Settings → Perfiles -->
+    <dialog id="profiles-dialog" aria-labelledby="profiles-title" hidden>
+      <h1 id="profiles-title">Perfiles</h1>
     </dialog>
 
     <!-- Print Preview & Branding modal (Phase 2 + QoL #51–#59) -->
@@ -383,6 +360,19 @@
             <option value="wide">Amplio</option>
           </select>
         </label>
+        <label class="inline-option" title="Ajustar familia tipográfica directamente sin tocar la plantilla Typst">
+          <span>Tipografía</span>
+          <select id="preview-font-family">
+            <option value="sans">Sans</option>
+            <option value="serif">Serif</option>
+            <option value="mono">Mono</option>
+          </select>
+        </label>
+        <label class="inline-option" title="Tamaño de letra base del documento (pt)">
+          <span>Tamaño</span>
+          <input id="preview-font-size" type="number" min="7.5" max="16" step="0.5" value="10" style="width: 58px" />
+          <span class="muted">pt</span>
+        </label>
         <label class="inline-option">
           <span>Páginas PDF</span>
           <input id="preview-page-range" type="text" placeholder="Ej.: 1-3, 5" style="width: 92px" title="Dejá vacío para exportar todas las páginas" />
@@ -427,8 +417,76 @@
       </div>
 
       <details class="branding-details">
-        <summary>Ajustes de membrete del perfil (print_profile.json)</summary>
+        <summary>Tipografía, encabezados, pies de página y membrete (sin editar .typ)</summary>
         <div class="stack branding-form">
+          <p class="muted" style="margin: 0; font-size: 0.84rem">
+            Ajustá la tipografía, encabezados y pies directamente acá sin tocar código Typst. Si editás una plantilla <code>.typ</code> personalizada, cualquier regla <code>#set text(...)</code> o <code>#set page(header: ..., footer: ...)</code> que definas adentro sobrescribe estos valores.
+          </p>
+          <div class="inline-actions" style="flex-wrap: wrap">
+            <label class="form-field" style="flex: 1; min-width: 150px">
+              <span>Familia tipográfica</span>
+              <select id="brand-font-family">
+                <option value="sans">Sans-serif (moderna)</option>
+                <option value="serif">Serif (clásica / legal)</option>
+                <option value="mono">Monospace (técnica / tickets)</option>
+              </select>
+            </label>
+            <label class="form-field" style="width: 115px">
+              <span>Tamaño base (pt)</span>
+              <input id="brand-font-size" type="number" min="7.5" max="16" step="0.5" value="10" />
+            </label>
+            <label class="form-field" style="width: 125px">
+              <span>Interlineado (em)</span>
+              <input id="brand-line-spacing" type="number" min="0.45" max="1.5" step="0.05" value="0.65" />
+            </label>
+            <label class="form-field" style="width: 125px">
+              <span>Escala títulos</span>
+              <input id="brand-heading-scale" type="number" min="1.0" max="1.8" step="0.05" value="1.2" />
+            </label>
+            <label class="form-field">
+              <span>Color de acento</span>
+              <input id="brand-accent-color" type="color" value="#2d6a4f" />
+            </label>
+          </div>
+
+          <div class="stack" style="gap: 0.45rem">
+            <div class="inline-actions" style="justify-content: space-between; flex-wrap: wrap">
+              <strong>Encabezado de página (3 columnas)</strong>
+              <label class="inline-option">
+                <input id="brand-header-divider" type="checkbox" checked />
+                <span>Línea divisoria</span>
+              </label>
+            </div>
+            <div class="inline-actions" style="flex-wrap: wrap">
+              <input id="brand-header-left" type="text" placeholder="Izquierda (ej.: {org})" style="flex: 1; min-width: 140px" />
+              <input id="brand-header-center" type="text" placeholder="Centro (ej.: {title})" style="flex: 1; min-width: 140px" />
+              <input id="brand-header-right" type="text" placeholder="Derecha (ej.: {date})" style="flex: 1; min-width: 140px" />
+            </div>
+
+            <div class="inline-actions" style="justify-content: space-between; flex-wrap: wrap">
+              <strong>Pie de página (3 columnas)</strong>
+              <label class="inline-option">
+                <input id="brand-footer-divider" type="checkbox" checked />
+                <span>Línea divisoria</span>
+              </label>
+            </div>
+            <div class="inline-actions" style="flex-wrap: wrap">
+              <input id="brand-footer-left" type="text" placeholder="Izquierda (ej.: Documento interno)" style="flex: 1; min-width: 140px" />
+              <input id="brand-footer-center" type="text" placeholder="Centro (ej.: Perfil {profile})" style="flex: 1; min-width: 140px" />
+              <input id="brand-footer-right" type="text" placeholder="Derecha (ej.: Pág. {page} de {pages})" style="flex: 1; min-width: 140px" />
+            </div>
+            <div class="inline-actions" style="flex-wrap: wrap">
+              <span class="muted" style="font-size: 0.8rem">Variables disponibles:</span>
+              <button type="button" class="btn btn-sm btn-ghost hf-token-btn" data-hf-token="{org}">{org}</button>
+              <button type="button" class="btn btn-sm btn-ghost hf-token-btn" data-hf-token="{title}">{title}</button>
+              <button type="button" class="btn btn-sm btn-ghost hf-token-btn" data-hf-token="{date}">{date}</button>
+              <button type="button" class="btn btn-sm btn-ghost hf-token-btn" data-hf-token="{profile}">{profile}</button>
+              <button type="button" class="btn btn-sm btn-ghost hf-token-btn" data-hf-token="{page}">{page}</button>
+              <button type="button" class="btn btn-sm btn-ghost hf-token-btn" data-hf-token="{pages}">{pages}</button>
+            </div>
+          </div>
+
+          <hr />
           <label class="form-field">
             <span>Organización / Titular</span>
             <input id="brand-org" type="text" placeholder="Ej.: Estudio Pérez & Asoc." />
@@ -438,23 +496,9 @@
             <input id="brand-sub" type="text" placeholder="Ej.: CUIT 20-00000000-0 · Buenos Aires" />
           </label>
           <label class="form-field">
-            <span>Pie de página</span>
+            <span>Pie de página simple (usado si las 3 columnas de pie están vacías)</span>
             <input id="brand-footer" type="text" placeholder="Ej.: Documento interno" />
           </label>
-          <div class="inline-actions">
-            <label class="form-field" style="flex: 1">
-              <span>Tipografía del PDF</span>
-              <select id="brand-font-family">
-                <option value="sans">Sans-serif (moderna)</option>
-                <option value="serif">Serif (clásica / legal)</option>
-                <option value="mono">Monospace (técnica / tickets)</option>
-              </select>
-            </label>
-            <label class="form-field">
-              <span>Color de acento</span>
-              <input id="brand-accent-color" type="color" value="#2d6a4f" />
-            </label>
-          </div>
           <div class="form-field">
             <label for="brand-logo">Logo del membrete (assets del perfil)</label>
             <div class="inline-actions">
@@ -485,6 +529,7 @@
       </details>
 
       <div id="preview-glyph-warnings" class="warning-box" hidden></div>
+      <div id="preview-ticket-ruler" class="ticket-ruler-bar" hidden></div>
       <div id="preview-pages-container" class="preview-pages"></div>
       <div class="dialog-actions">
         <button id="btn-preview-prev" type="button" class="btn btn-sm" hidden>← Páginas anteriores</button>
@@ -516,6 +561,15 @@
           aria-selected="false"
         >
           Mis datos y respaldos
+        </button>
+        <button
+          id="tab-settings-profiles"
+          type="button"
+          role="tab"
+          class="dialog-tab"
+          aria-selected="false"
+        >
+          Perfiles
         </button>
         <button
           id="tab-settings-about"
@@ -696,9 +750,37 @@
             </div>
           </details>
 
+          <details class="branding-details">
+            <summary>Resumen de caché de red por dominio (net_cache/)</summary>
+            <div id="net-cache-host-summary" class="stack" style="margin-top: 0.5rem"></div>
+          </details>
+
+          <details class="branding-details">
+            <summary>Historial de archivos exportados en esta sesión (últimos 10)</summary>
+            <ul id="session-exports-list" class="profiles-list" style="margin-top: 0.5rem"></ul>
+          </details>
+
           <hr />
           <h2>Copia de seguridad completa (.appbackup)</h2>
           <div class="stack">
+            <div class="inline-actions" style="flex-wrap: wrap">
+              <label class="form-field" style="flex: 2; min-width: 200px">
+                <span>Comentario / etiqueta del respaldo (opcional)</span>
+                <input
+                  id="backup-comment"
+                  type="text"
+                  maxlength="200"
+                  placeholder="Ej.: Antes de cierre anual 2026"
+                />
+              </label>
+              <label class="form-field" style="flex: 1; min-width: 140px">
+                <span>Compresión</span>
+                <select id="backup-compression">
+                  <option value="fast">Rápida (recomendada)</option>
+                  <option value="max">Máxima (menor tamaño)</option>
+                </select>
+              </label>
+            </div>
             <label class="form-field">
               <span>Contraseña de cifrado opcional (XChaCha20-Poly1305)</span>
               <div class="inline-actions">
@@ -731,9 +813,12 @@
                 placeholder="Volvé a escribir la contraseña"
               />
             </label>
-            <div class="inline-actions">
+            <div class="inline-actions" style="flex-wrap: wrap">
               <button id="btn-create-backup" type="button" class="btn btn-primary">
                 Guardar copia de seguridad (.appbackup)
+              </button>
+              <button id="btn-export-all-profiles" type="button" class="btn btn-sm" title="Exportar todos los perfiles de esta app en una carpeta destino">
+                Exportar todos los perfiles
               </button>
               <button id="btn-inspect-backup" type="button" class="btn">
                 Inspeccionar y restaurar respaldo (.appbackup)
@@ -842,6 +927,73 @@
         </div>
       </div>
 
+      <div id="panel-settings-profiles" role="tabpanel" aria-labelledby="tab-settings-profiles" hidden>
+        <div class="dialog-tabpanel-body stack">
+          <h2>Perfil activo</h2>
+          <p class="muted" style="margin: 0">
+            Cada perfil aísla su propia base SQLite, archivos privados, caché de red y configuración de impresión.
+          </p>
+          <div class="inline-actions">
+            <span id="profile-color-dot" class="profile-dot" hidden></span>
+            <span id="profile-emoji-badge" class="profile-emoji" hidden></span>
+            <select id="profile-select" class="profile-select" aria-label="Perfil activo"></select>
+          </div>
+
+          <hr />
+          <h2>Gestionar perfiles de esta aplicación</h2>
+          <ul id="profiles-list" class="profiles-list"></ul>
+
+          <hr />
+          <h2>Crear nuevo perfil</h2>
+          <div class="stack">
+            <label class="form-field">
+              <span>Nombre visible</span>
+              <input id="new-profile-label" type="text" placeholder="Ej.: Estudio Contable" />
+            </label>
+            <label class="form-field">
+              <span>Identificador (a-z, 0-9, -)</span>
+              <input id="new-profile-id" type="text" placeholder="Ej.: estudio" />
+            </label>
+            <div class="inline-actions" style="flex-wrap: wrap">
+              <button id="btn-profile-create" type="button" class="btn btn-primary">Crear perfil vacío</button>
+              <button id="btn-profile-duplicate" type="button" class="btn">Duplicar perfil activo</button>
+              <button id="btn-profile-duplicate-schema" type="button" class="btn" title="Copiar estructura SQLite vacía, ajustes y plantillas sin filas">
+                Clonar solo estructura (sin datos)
+              </button>
+            </div>
+          </div>
+
+          <hr />
+          <details class="branding-details">
+            <summary>Fusionar datos desde otro perfil (asistente controlado)</summary>
+            <div class="stack" style="margin-top: 0.5rem">
+              <p class="muted" style="margin: 0; font-size: 0.84rem">
+                Copiá registros de tablas compatibles (<code>INSERT OR IGNORE</code>) desde otro perfil de esta aplicación hacia el perfil activo, sin sobrescribir filas existentes.
+              </p>
+              <div class="inline-actions" style="flex-wrap: wrap">
+                <label class="form-field" style="flex: 1; min-width: 140px">
+                  <span>Perfil origen</span>
+                  <select id="merge-source-profile"></select>
+                </label>
+                <label class="form-field" style="width: 140px">
+                  <span>Base SQLite</span>
+                  <input id="merge-db-name" type="text" value="principal" />
+                </label>
+                <label class="form-field" style="flex: 1; min-width: 160px">
+                  <span>Tablas (vacío = todas)</span>
+                  <input id="merge-tables-input" type="text" placeholder="Ej.: clientes, facturas" />
+                </label>
+              </div>
+              <div>
+                <button id="btn-merge-profiles" type="button" class="btn btn-sm btn-primary">
+                  Fusionar hacia el perfil activo
+                </button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+
       <div id="panel-settings-about" role="tabpanel" aria-labelledby="tab-settings-about" hidden>
         <div class="dialog-tabpanel-body stack">
           <h2>Acerca de esta aplicación</h2>
@@ -875,9 +1027,14 @@
       </p>
       <div class="templates-grid">
         <div class="stack">
-          <div class="inline-actions" style="justify-content: space-between">
+          <div class="inline-actions" style="justify-content: space-between; flex-wrap: wrap">
             <h2 style="margin: 0">Plantillas del perfil</h2>
-            <button id="btn-tpl-import" type="button" class="btn btn-sm">Importar (.typ)</button>
+            <div class="inline-actions">
+              <button id="btn-tpl-import" type="button" class="btn btn-sm">Importar (.typ)</button>
+              <button id="btn-tpl-import-pack" type="button" class="btn btn-sm" title="Importar colección comunitaria de plantillas verificada por SHA-256 (.zip)">
+                Importar paquete (.zip)
+              </button>
+            </div>
           </div>
           <ul id="templates-list" class="profiles-list"></ul>
           <div class="inline-actions">
@@ -921,11 +1078,15 @@
           </details>
           <p id="tpl-live-error" class="field-error" role="alert" hidden></p>
           <div id="tpl-live-preview" class="tpl-live-preview"></div>
-          <div class="inline-actions">
+          <div class="inline-actions" style="flex-wrap: wrap">
             <button id="btn-tpl-save" type="button" class="btn btn-primary">Guardar plantilla</button>
+            <button id="btn-tpl-compare" type="button" class="btn btn-sm" title="Comparar vista previa antes/después respecto a la última versión guardada">
+              Comparar con guardada
+            </button>
             <button id="btn-tpl-export" type="button" class="btn btn-sm">Exportar (.typ)</button>
             <button id="btn-tpl-preview" type="button" class="btn">Abrir en visor completo</button>
           </div>
+          <div id="tpl-compare-box" class="inspect-box" hidden></div>
           <div id="tpl-history-bar" class="inline-actions" hidden>
             <span class="muted">Historial (últimas 5):</span>
             <select id="tpl-history-select" aria-label="Versiones guardadas de la plantilla"></select>
@@ -1017,6 +1178,7 @@
 
       <form method="dialog" class="dialog-actions">
         <button id="btn-history-diag" type="button" class="btn">Copiar diagnóstico</button>
+        <button id="btn-history-diag-zip" type="button" class="btn">Exportar diagnóstico (.zip)</button>
         <button id="btn-history-logs" type="button" class="btn">Abrir carpeta de logs</button>
         <button id="btn-history-clear" type="button" class="btn">Limpiar mensajes</button>
         <button value="close" class="btn btn-primary" autofocus>Cerrar</button>
@@ -1035,6 +1197,15 @@
               <option value="system">Seguir al sistema</option>
               <option value="light">Claro</option>
               <option value="dark">Oscuro</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>Acento de color del host</span>
+            <select id="pref-accent-theme">
+              <option value="palta">Palta (verde predeterminado)</option>
+              <option value="azul">Azul profesional</option>
+              <option value="grafito">Grafito neutro</option>
+              <option value="terracota">Terracota cálido</option>
             </select>
           </label>
           <label class="form-field">
@@ -1159,6 +1330,14 @@
             <span>Espejo alternativo para bootstrap de Pyodide (opcional)</span>
             <input id="pref-mirror-url" type="url" placeholder="https://mirror.miempresa.ar/static" />
           </label>
+          <label class="inline-option">
+            <input id="pref-airgapped-registry" type="checkbox" />
+            <span>Política solo lectura estricta para <code>registry.json</code> local (sin descargas automáticas)</span>
+          </label>
+          <div class="inline-actions" style="flex-wrap: wrap">
+            <button id="btn-export-mirrors" type="button" class="btn btn-sm">Exportar espejos JSON</button>
+            <button id="btn-import-mirrors" type="button" class="btn btn-sm">Importar espejos JSON</button>
+          </div>
         </div>
 
         <div class="stack">
@@ -1174,12 +1353,21 @@
           <ul id="active-instances-list" class="profiles-list"></ul>
 
           <h2>Entorno Pyodide y logs del host</h2>
-          <div class="inline-actions">
+          <div class="inline-actions" style="flex-wrap: wrap">
             <button id="btn-verify-pyodide" type="button" class="btn btn-sm">
               Verificar archivos de Pyodide (SHA-256)
             </button>
             <button id="btn-repair-pyodide" type="button" class="btn btn-sm btn-primary" hidden>
               Reparar archivos dañados
+            </button>
+            <button id="btn-export-pyodide-bundle" type="button" class="btn btn-sm" title="Empaquetar runtime Pyodide verificado para instalar en PCs sin internet">
+              Exportar bundle offline
+            </button>
+            <button id="btn-import-pyodide-bundle" type="button" class="btn btn-sm" title="Importar runtime Pyodide desde carpeta local o pendrive verificando SHA-256">
+              Importar bundle offline
+            </button>
+            <button id="btn-export-diag-zip" type="button" class="btn btn-sm" title="Empaquetar host.log, versión y manifiestos sanitizados (sin DBs ni secretos)">
+              Exportar diagnóstico (.zip)
             </button>
           </div>
           <p id="pyodide-verify-out" class="muted" hidden></p>

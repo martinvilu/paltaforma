@@ -3110,3 +3110,236 @@ textarea.typewriter-active {
   cursor: pointer;
   color: var(--primary);
 }
+
+/* ── Fase 7 QoL styles (#301-#305, #311-#320, #327) ── */
+
+/* #304 Accent theme palettes with WCAG AA/AAA contrast in light & dark modes */
+:root[data-accent="azul"] {
+  --primary: #1d4ed8;
+  --primary-hover: #1e40af;
+}
+:root[data-accent="grafito"] {
+  --primary: #374151;
+  --primary-hover: #1f2937;
+}
+:root[data-accent="terracota"] {
+  --primary: #b45309;
+  --primary-hover: #92400e;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"])[data-accent="azul"] {
+    --primary: #60a5fa;
+    --primary-hover: #3b82f6;
+  }
+  :root:not([data-theme="light"])[data-accent="grafito"] {
+    --primary: #9ca3af;
+    --primary-hover: #6b7280;
+  }
+  :root:not([data-theme="light"])[data-accent="terracota"] {
+    --primary: #f59e0b;
+    --primary-hover: #d97706;
+  }
+}
+:root[data-theme="dark"][data-accent="azul"] {
+  --primary: #60a5fa;
+  --primary-hover: #3b82f6;
+}
+:root[data-theme="dark"][data-accent="grafito"] {
+  --primary: #9ca3af;
+  --primary-hover: #6b7280;
+}
+:root[data-theme="dark"][data-accent="terracota"] {
+  --primary: #f59e0b;
+  --primary-hover: #d97706;
+}
+
+/* #301 Discreet amber dot on launcher cards with overdue backups */
+.backup-overdue-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #f59e0b;
+  box-shadow: 0 0 0 2px color-mix(in srgb, #f59e0b 25%, transparent);
+  flex-shrink: 0;
+}
+
+/* #302 Sticky header_actions toolbar on long scrollable views */
+.action-bar,
+.view-action-bar,
+.view-actions-bar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: var(--surface);
+  padding: 0.45rem 0;
+  border-bottom: 1px solid var(--border);
+}
+
+/* #303 Declarative numeric badge counter on view tabs */
+.tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 0.35rem;
+  min-width: 1.25rem;
+  padding: 0 0.35rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: color-mix(in srgb, var(--primary) 18%, transparent);
+  color: var(--primary);
+}
+.tab-btn[aria-selected="true"] .tab-badge {
+  background: rgba(255, 255, 255, 0.25);
+  color: #ffffff;
+}
+
+/* #305 Draggable split resizers (app split view + markdown split editor) */
+.app-content-split.is-split {
+  display: grid;
+  grid-template-columns: var(--app-split-left, 1fr) 8px var(--app-split-right, 1fr);
+  gap: 0.35rem;
+  align-items: stretch;
+}
+.app-split-resizer,
+.md-split-resizer {
+  width: 8px;
+  cursor: col-resize;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--border) 75%, transparent);
+  transition: background 0.15s ease;
+}
+.app-split-resizer:hover,
+.app-split-resizer:focus-visible,
+.md-split-resizer:hover,
+.md-split-resizer:focus-visible {
+  background: var(--primary);
+}
+.md-workspace.mode-split {
+  grid-template-columns: var(--md-split-left, 50%) 8px var(--md-split-right, 50%);
+}
+.md-workspace:not(.mode-split) .md-split-resizer {
+  display: none;
+}
+
+/* #311 Inline editable data_table cells */
+td.cell-editable {
+  cursor: text;
+  border-bottom: 1px dashed color-mix(in srgb, var(--primary) 40%, transparent);
+}
+input.cell-inline-editor {
+  width: 100%;
+  min-width: 80px;
+  padding: 0.2rem 0.35rem;
+  font: inherit;
+  border: 1px solid var(--primary);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* #312 Star rating control */
+.rating-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+.rating-star-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  font-size: 1.35rem;
+  line-height: 1;
+  padding: 0.15rem 0.2rem;
+  cursor: pointer;
+  color: var(--muted);
+}
+.rating-star-btn.is-filled {
+  color: #d97706;
+}
+.rating-star-btn:focus-visible {
+  outline: 2px solid var(--primary);
+}
+
+/* #313 Duration HH:MM control */
+.duration-control input {
+  width: 68px;
+  text-align: center;
+}
+
+/* #314 Paste TSV table helper */
+.tsv-paste-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-top: 0.45rem;
+  padding: 0.55rem;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+/* #315 Pagination controls */
+.table-pagination-bar {
+  margin-top: 0.5rem;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  font-size: 0.85rem;
+}
+.table-page-jump {
+  width: 64px;
+  padding: 0.2rem 0.35rem;
+}
+
+/* #316 & #318 Markdown slash snippets menu & Find/Replace bar */
+.md-slash-menu {
+  padding: 0.45rem;
+  border: 1px solid var(--primary);
+  border-radius: var(--radius);
+  background: var(--surface);
+  margin-bottom: 0.45rem;
+}
+.editor-find-bar {
+  flex-wrap: wrap;
+  padding: 0.4rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  margin-bottom: 0.45rem;
+}
+.editor-find-bar input[type="text"] {
+  min-width: 130px;
+  flex: 1;
+}
+.textarea-tools-row {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-top: 0.25rem;
+}
+
+/* #320 Sticky pinned summary block in dashboard */
+.viz-block-pinned {
+  position: sticky;
+  top: 0.25rem;
+  z-index: 5;
+  background: var(--surface);
+  border: 1px solid var(--primary);
+  border-radius: var(--radius);
+  padding: 0.65rem;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);
+}
+.viz-pin-btn {
+  float: right;
+  margin-bottom: 0.25rem;
+}
+
+/* #327 Thermal ticket mm ruler in print preview */
+.ticket-ruler-bar {
+  padding: 0.45rem 0.7rem;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--primary) 10%, var(--bg));
+  border: 1px solid var(--border);
+  font-size: 0.84rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
