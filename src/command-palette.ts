@@ -12,6 +12,7 @@ export interface PaletteCommand {
   id: string;
   label: string;
   category: string;
+  subtitle?: string;
   shortcut?: string;
   keywords?: string[];
   run: () => void | Promise<void>;
@@ -23,11 +24,51 @@ export interface PaletteUsageTracker {
   counts: Map<string, number>;
   recent: string[];
   record(id: string): void;
+  reset(): void;
 }
 
-export function createPaletteUsageTracker(): PaletteUsageTracker {
+const PALETTE_USAGE_STORAGE_KEY = "palta_palette_usage_v1";
+
+export function createPaletteUsageTracker(persist = false): PaletteUsageTracker {
   const counts = new Map<string, number>();
   const recent: string[] = [];
+
+  if (persist) {
+    try {
+      const raw = globalThis.localStorage?.getItem(PALETTE_USAGE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.counts && typeof parsed.counts === "object") {
+          for (const [k, v] of Object.entries(parsed.counts)) {
+            if (typeof v === "number" && v > 0) counts.set(k, v);
+          }
+        }
+        if (Array.isArray(parsed?.recent)) {
+          for (const id of parsed.recent.slice(0, 5)) {
+            if (typeof id === "string") recent.push(id);
+          }
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  const save = () => {
+    if (!persist) return;
+    try {
+      globalThis.localStorage?.setItem(
+        PALETTE_USAGE_STORAGE_KEY,
+        JSON.stringify({
+          counts: Object.fromEntries(counts.entries()),
+          recent,
+        })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   return {
     counts,
     recent,
@@ -37,6 +78,19 @@ export function createPaletteUsageTracker(): PaletteUsageTracker {
       if (idx !== -1) recent.splice(idx, 1);
       recent.unshift(id);
       if (recent.length > 5) recent.length = 5;
+      save();
+    },
+    // Fase 3 #108: Reset usage stats & recents
+    reset() {
+      counts.clear();
+      recent.length = 0;
+      if (persist) {
+        try {
+          globalThis.localStorage?.removeItem(PALETTE_USAGE_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+      }
     },
   };
 }
@@ -55,9 +109,9 @@ export function filterPaletteCommands(
   tracker?: PaletteUsageTracker
 ): PaletteCommand[] {
   let raw = query.trim();
-  let scopeFilter: "all" | "actions" | "profiles" | "views" = "all";
+  let scopeFilter: "all" | "actions" | "profiles" | "views" | "settings" | "diagnostics" = "all";
 
-  // #14 Prefix filtering
+  // #14 + Fase 2 #56 (`?` settings/prefs) & #57 (`!` diagnostics/recovery) prefix filtering
   if (raw.startsWith(">")) {
     scopeFilter = "actions";
     raw = raw.slice(1).trim();
@@ -67,12 +121,24 @@ export function filterPaletteCommands(
   } else if (raw.startsWith("#")) {
     scopeFilter = "views";
     raw = raw.slice(1).trim();
+  } else if (raw.startsWith("?")) {
+    scopeFilter = "settings";
+    raw = raw.slice(1).trim();
+  } else if (raw.startsWith("!")) {
+    scopeFilter = "diagnostics";
+    raw = raw.slice(1).trim();
   }
 
   let pool = commands.filter((cmd) => {
     const cat = normalizeForSearch(cmd.category);
     if (scopeFilter === "profiles") return cat === "perfil";
     if (scopeFilter === "views") return cat === "vista";
+    if (scopeFilter === "settings") {
+      return cat === "preferencias" || cat === "ajustes" || cat === "red" || cat === "host";
+    }
+    if (scopeFilter === "diagnostics") {
+      return cat === "diagnostico" || cat === "seguridad" || cat === "dev";
+    }
     if (scopeFilter === "actions") return cat !== "app" && cat !== "perfil" && cat !== "vista";
     return true;
   });
@@ -81,7 +147,7 @@ export function filterPaletteCommands(
     const terms = normalizeForSearch(raw).split(/\s+/).filter(Boolean);
     pool = pool.filter((cmd) => {
       const haystack = normalizeForSearch(
-        [cmd.label, cmd.category, ...(cmd.keywords ?? [])].join(" ")
+        [cmd.label, cmd.subtitle ?? "", cmd.category, ...(cmd.keywords ?? [])].join(" ")
       );
       return terms.every((t) => haystack.includes(t));
     });
@@ -132,15 +198,48 @@ export function bindCommandPalette(
       return;
     }
 
+    // Fase 3 #106: Group visual sections when rendering results
+    const sectionNameFor = (cmd: PaletteCommand): string => {
+      if (!input.value.trim() && tracker.recent.includes(cmd.id)) return "Recientes";
+      const cat = normalizeForSearch(cmd.category);
+      if (cat === "vista") return "Vistas";
+      if (cat === "perfil") return "Perfiles";
+      if (cat === "app") return "Aplicaciones";
+      if (cat === "modulo") return "Acciones de la aplicación";
+      return "Acciones del Host";
+    };
+
+    let lastSection = "";
     filtered.forEach((cmd, idx) => {
+      const secTitle = sectionNameFor(cmd);
+      if (secTitle !== lastSection) {
+        lastSection = secTitle;
+        const hdr = doc.createElement("div");
+        hdr.className = "palette-section-header";
+        hdr.setAttribute("role", "presentation");
+        hdr.textContent = secTitle;
+        listEl.appendChild(hdr);
+      }
+
       const li = doc.createElement("li");
       li.className = idx === selectedIdx ? "palette-item is-selected" : "palette-item";
       li.setAttribute("role", "option");
       li.setAttribute("aria-selected", idx === selectedIdx ? "true" : "false");
 
+      const leftCol = doc.createElement("span");
+      leftCol.className = "palette-left";
       const lbl = doc.createElement("span");
       lbl.className = "palette-label";
       lbl.textContent = cmd.label;
+      leftCol.appendChild(lbl);
+
+      // Fase 2 #58: Optional subtitle showing category & profile context
+      if (cmd.subtitle) {
+        const sub = doc.createElement("span");
+        sub.className = "palette-subtitle muted";
+        sub.textContent = cmd.subtitle;
+        leftCol.appendChild(sub);
+      }
 
       const right = doc.createElement("span");
       right.className = "palette-right";
@@ -167,7 +266,7 @@ export function bindCommandPalette(
         right.appendChild(sec);
       }
 
-      li.append(lbl, right);
+      li.append(leftCol, right);
       li.addEventListener("mouseenter", () => {
         selectedIdx = idx;
         render();
@@ -191,8 +290,8 @@ export function bindCommandPalette(
     }
   }
 
-  function open() {
-    input.value = "";
+  function open(initialQuery = "") {
+    input.value = initialQuery;
     selectedIdx = 0;
     render();
     if (!dialog.open) {

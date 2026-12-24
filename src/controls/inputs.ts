@@ -21,14 +21,57 @@ export interface PickedFilePayload {
   extension: string;
   size_bytes: number;
   mime_guess: string;
+  picked_at_ms?: number;
 }
 
 export interface CsvPreviewData {
   display_name: string;
   delimiter: string;
   detected_encoding: string;
+  detected_date_format?: string | null;
   headers: string[];
   rows: string[][];
+}
+
+// Fase 2 #65: Keep last successfully submitted payload per form draftKey
+const lastSubmittedPayloads = new Map<string, Record<string, unknown>>();
+
+export function clearLastSubmittedPayloads(): void {
+  lastSubmittedPayloads.clear();
+}
+
+/** Fase 3 #113: Parses an es-AR formatted currency string (`$ 1.234,50` or `1234.50`) into a clean number. */
+export function parseCurrencyAr(raw: string): number | "" {
+  const cleaned = raw.replace(/[^\d,.-]/g, "").trim();
+  if (!cleaned) return "";
+  // If both '.' and ',' appear, '.' is thousands separator and ',' is decimal
+  if (cleaned.includes(",") && cleaned.includes(".")) {
+    const normalized = cleaned.replace(/\./g, "").replace(",", ".");
+    const n = Number(normalized);
+    return Number.isFinite(n) ? n : "";
+  }
+  if (cleaned.includes(",")) {
+    const normalized = cleaned.replace(",", ".");
+    const n = Number(normalized);
+    return Number.isFinite(n) ? n : "";
+  }
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : "";
+}
+
+export function formatCurrencyAr(val: number, currency = "ARS"): string {
+  return new Intl.NumberFormat("es-AR", {
+    style: "currency",
+    currency,
+    maximumFractionDigits: 2,
+  }).format(val);
+}
+
+function normalizeSearchStr(s: string): string {
+  return s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
 }
 
 export interface FilePickerHost {
@@ -255,10 +298,58 @@ export function renderDeclarativeForm(
   const properties: Record<string, any> = schema?.properties ?? {};
   const required = new Set<string>(schema?.required ?? []);
   const activeFileHandles = new Map<string, PickedFilePayload[]>();
+  const csvColumnMaps = new Map<string, Record<string, string>>();
   const valueReaders = new Map<string, () => unknown>();
+  const valueSetters = new Map<string, (val: unknown) => void>();
   const valueResetters = new Map<string, () => void>();
   const fieldErrorEls = new Map<string, HTMLElement>();
   const fieldInputEls = new Map<string, HTMLElement>();
+  const fieldContainers = new Map<string, { el: HTMLElement; cond?: any }>();
+  const sectionContainers = new Map<string, HTMLElement>();
+
+  // Fase 3 #112: Support 2-column grid layout when schema["x-grid"] === 2
+  const fieldsRoot = doc.createElement("div");
+  fieldsRoot.className = schema?.["x-grid"] === 2 ? "form-fields-grid cols-2" : "form-fields-stack";
+
+  const getSectionTarget = (prop: Record<string, any>): HTMLElement => {
+    const secName = typeof prop["x-section"] === "string" ? prop["x-section"].trim() : "";
+    if (!secName) return fieldsRoot;
+    let body = sectionContainers.get(secName);
+    if (!body) {
+      const det = doc.createElement("details");
+      det.className = "form-section";
+      det.open = prop["x-section-collapsed"] !== true;
+      const sum = doc.createElement("summary");
+      sum.textContent = secName;
+      body = doc.createElement("div");
+      body.className = schema?.["x-grid"] === 2 ? "form-fields-grid cols-2" : "form-fields-stack";
+      det.append(sum, body);
+      fieldsRoot.appendChild(det);
+      sectionContainers.set(secName, body);
+    }
+    return body;
+  };
+
+  // Fase 3 #111: Evaluate conditional visibility (`x-visible-when`)
+  const evaluateCondition = (cond: any): boolean => {
+    if (!cond || typeof cond !== "object" || typeof cond.field !== "string") return true;
+    const reader = valueReaders.get(cond.field);
+    if (!reader) return true;
+    const current = reader();
+    if ("equals" in cond) return current === cond.equals;
+    if ("not_equals" in cond) return current !== cond.not_equals;
+    if (Array.isArray(cond.in)) return cond.in.includes(current);
+    return Boolean(current);
+  };
+
+  const syncConditionalFields = () => {
+    for (const [k, entry] of fieldContainers) {
+      if (!entry.cond) continue;
+      const visible = evaluateCondition(entry.cond);
+      entry.el.hidden = !visible;
+      if (!visible) setFieldError(k, null);
+    }
+  };
 
   const draftKey = formOpts?.draftKey;
   const restoredDraft = draftKey ? loadFormDraft(draftKey) : null;
@@ -268,6 +359,7 @@ export function renderDeclarativeForm(
   draftNotice.textContent = "Borrador restaurado automáticamente de esta sesión.";
   draftNotice.hidden = !restoredDraft;
   form.appendChild(draftNotice);
+  form.appendChild(fieldsRoot);
 
   const persistDraft = () => {
     if (!draftKey) return;
@@ -295,6 +387,7 @@ export function renderDeclarativeForm(
 
   const onFieldInteraction = (key: string) => {
     setFieldError(key, null);
+    syncConditionalFields();
     persistDraft();
     formOpts?.onDirtyChange?.(true);
   };
@@ -340,12 +433,17 @@ export function renderDeclarativeForm(
         group.appendChild(lbl);
       }
       fieldset.append(group, errEl);
-      form.appendChild(fieldset);
+      getSectionTarget(prop).appendChild(fieldset);
+      fieldContainers.set(key, { el: fieldset, cond: prop["x-visible-when"] });
       fieldInputEls.set(key, fieldset);
 
       valueReaders.set(key, () => {
         const checked = radios.find((r) => r.checked);
         return checked ? checked.value : "";
+      });
+      valueSetters.set(key, (val) => {
+        const target = String(val ?? "");
+        for (const r of radios) r.checked = r.value === target;
       });
       valueResetters.set(key, () => {
         for (const r of radios) r.checked = r.value === schemaDefault;
@@ -387,10 +485,15 @@ export function renderDeclarativeForm(
         group.appendChild(lbl);
       }
       fieldset.append(group, errEl);
-      form.appendChild(fieldset);
+      getSectionTarget(prop).appendChild(fieldset);
+      fieldContainers.set(key, { el: fieldset, cond: prop["x-visible-when"] });
       fieldInputEls.set(key, fieldset);
 
       valueReaders.set(key, () => boxes.filter((b) => b.checked).map((b) => b.value));
+      valueSetters.set(key, (val) => {
+        const set = new Set(Array.isArray(val) ? val.map(String) : []);
+        for (const b of boxes) b.checked = set.has(b.value);
+      });
       valueResetters.set(key, () => {
         for (const b of boxes) b.checked = schemaDefaults.has(b.value);
       });
@@ -398,7 +501,7 @@ export function renderDeclarativeForm(
     }
 
     const field = doc.createElement("div");
-    field.className = "form-field";
+    field.className = prop["x-col-span"] === 2 ? "form-field span-2" : "form-field";
 
     const label = doc.createElement("label");
     label.htmlFor = inputId;
@@ -452,6 +555,7 @@ export function renderDeclarativeForm(
       const renderCsvPreview = async (file: PickedFilePayload | undefined) => {
         csvPreviewBox.replaceChildren();
         csvPreviewBox.hidden = true;
+        csvColumnMaps.delete(key);
         if (!file || file.extension !== ".csv" || !fileHost.previewCsv) return;
         try {
           const prev = await fileHost.previewCsv(file.file_handle);
@@ -459,7 +563,11 @@ export function renderDeclarativeForm(
           const cap = doc.createElement("div");
           cap.className = "csv-preview-meta muted";
           const delimLabel = prev.delimiter === ";" ? "punto y coma (;)" : prev.delimiter === "\t" ? "tabulación" : "coma (,)";
-          cap.textContent = `Vista previa (${prev.rows.length} filas) · Separador: ${delimLabel} · Codificación: ${prev.detected_encoding}`;
+          // Fase 3 #132: Show detected date format alongside delimiter & encoding
+          const dateSuffix = prev.detected_date_format
+            ? ` · Fechas: ${prev.detected_date_format}`
+            : "";
+          cap.textContent = `Vista previa (${prev.rows.length} filas) · Separador: ${delimLabel} · Codificación: ${prev.detected_encoding}${dateSuffix}`;
           const tbl = doc.createElement("table");
           tbl.className = "data-table csv-preview-table";
           const thead = doc.createElement("thead");
@@ -482,15 +590,100 @@ export function renderDeclarativeForm(
           }
           tbl.append(thead, tbody);
           csvPreviewBox.append(cap, tbl);
+
+          // Fase 3 #131: Visual column mapping assistant when schema declares x-csv-target-fields
+          const targetFields: string[] = Array.isArray(prop["x-csv-target-fields"])
+            ? prop["x-csv-target-fields"].map(String)
+            : [];
+          if (targetFields.length > 0) {
+            const mapBox = doc.createElement("div");
+            mapBox.className = "csv-mapping-box";
+            const mapTitle = doc.createElement("strong");
+            mapTitle.textContent = "Mapeo de columnas CSV:";
+            mapBox.appendChild(mapTitle);
+
+            const mapping: Record<string, string> = {};
+            const grid = doc.createElement("div");
+            grid.className = "csv-mapping-grid";
+            for (const tf of targetFields) {
+              const row = doc.createElement("label");
+              row.className = "csv-mapping-row";
+              const span = doc.createElement("span");
+              span.textContent = tf;
+              const sel = doc.createElement("select");
+              sel.setAttribute("aria-label", `Columna CSV para ${tf}`);
+              const emptyOpt = doc.createElement("option");
+              emptyOpt.value = "";
+              emptyOpt.textContent = "(Sin mapear)";
+              sel.appendChild(emptyOpt);
+
+              const normTf = normalizeSearchStr(tf);
+              let bestMatch = "";
+              for (const h of prev.headers) {
+                const opt = doc.createElement("option");
+                opt.value = h;
+                opt.textContent = h;
+                if (!bestMatch && normalizeSearchStr(h).includes(normTf)) {
+                  bestMatch = h;
+                }
+                sel.appendChild(opt);
+              }
+              if (bestMatch) {
+                sel.value = bestMatch;
+                mapping[tf] = bestMatch;
+              }
+              sel.addEventListener("change", () => {
+                if (sel.value) mapping[tf] = sel.value;
+                else delete mapping[tf];
+                csvColumnMaps.set(key, { ...mapping });
+              });
+              row.append(span, sel);
+              grid.appendChild(row);
+            }
+            csvColumnMaps.set(key, mapping);
+            mapBox.appendChild(grid);
+            csvPreviewBox.appendChild(mapBox);
+          }
+
           csvPreviewBox.hidden = false;
         } catch {
           // ignore preview errors
         }
       };
 
+      // Fase 2 #85: Handle expiration warning (>25 min) with refresh action
+      const expiryWarn = doc.createElement("div");
+      expiryWarn.className = "file-expiry-warn muted";
+      expiryWarn.hidden = true;
+
+      const checkHandleExpiry = () => {
+        const items = activeFileHandles.get(key) ?? [];
+        const oldest = items.reduce<number | null>(
+          (min, f) => (f.picked_at_ms ? (min === null ? f.picked_at_ms : Math.min(min, f.picked_at_ms)) : min),
+          null
+        );
+        if (oldest !== null && Date.now() - oldest >= 25 * 60 * 1000) {
+          expiryWarn.replaceChildren();
+          expiryWarn.appendChild(
+            doc.createTextNode("⚠ Este archivo lleva > 25 min abierto y el permiso temporal puede vencer. ")
+          );
+          const btnRef = doc.createElement("button");
+          btnRef.type = "button";
+          btnRef.className = "btn btn-sm";
+          btnRef.textContent = "Refrescar";
+          btnRef.addEventListener("click", () => btnPick.click());
+          expiryWarn.appendChild(btnRef);
+          expiryWarn.hidden = false;
+        } else {
+          expiryWarn.hidden = true;
+        }
+      };
+      const expiryTimer = setInterval(checkHandleExpiry, 60_000);
+
       const renderFileList = () => {
         const items = activeFileHandles.get(key) ?? [];
         listEl.replaceChildren();
+        checkHandleExpiry();
         if (items.length === 0) {
           info.textContent = "Ningún archivo elegido";
           btnClear.hidden = true;
@@ -536,19 +729,23 @@ export function renderDeclarativeForm(
       btnPick.addEventListener("click", async () => {
         const picked = await fileHost.pickOpen(accept, isMultiple);
         if (!picked) return;
-        const incoming = Array.isArray(picked) ? picked : [picked];
+        const incoming = (Array.isArray(picked) ? picked : [picked]).map((f) => ({
+          ...f,
+          picked_at_ms: f.picked_at_ms ?? Date.now(),
+        }));
         await acceptIncomingFiles(incoming);
       });
 
       const acceptIncomingFiles = async (incoming: PickedFilePayload[]) => {
         if (incoming.length === 0) return;
+        const stamped = incoming.map((f) => ({ ...f, picked_at_ms: f.picked_at_ms ?? Date.now() }));
         if (isMultiple) {
           const cur = activeFileHandles.get(key) ?? [];
-          activeFileHandles.set(key, [...cur, ...incoming]);
+          activeFileHandles.set(key, [...cur, ...stamped]);
         } else {
           const prev = activeFileHandles.get(key) ?? [];
           await Promise.all(prev.map((p) => fileHost.release(p.file_handle)));
-          activeFileHandles.set(key, [incoming[0]]);
+          activeFileHandles.set(key, [stamped[0]]);
         }
         renderFileList();
         setFieldError(key, null);
@@ -566,6 +763,7 @@ export function renderDeclarativeForm(
       const clearPicked = () => {
         const prev = activeFileHandles.get(key) ?? [];
         activeFileHandles.delete(key);
+        csvColumnMaps.delete(key);
         for (const p of prev) {
           void fileHost.release(p.file_handle);
         }
@@ -576,7 +774,7 @@ export function renderDeclarativeForm(
 
       actions.append(btnPick, btnClear);
       card.append(info, actions);
-      wrap.append(card, listEl, csvPreviewBox);
+      wrap.append(card, expiryWarn, listEl, csvPreviewBox);
       field.appendChild(wrap);
       fieldInputEls.set(key, btnPick);
 
@@ -584,7 +782,10 @@ export function renderDeclarativeForm(
         const items = activeFileHandles.get(key) ?? [];
         return isMultiple ? items : (items[0] ?? null);
       });
-      valueResetters.set(key, clearPicked);
+      valueResetters.set(key, () => {
+        clearInterval(expiryTimer);
+        clearPicked();
+      });
     } else if (xui === "markdown-editor") {
       const schemaDefault = prop.default !== undefined ? String(prop.default) : "";
       const ctrl = createMarkdownEditorControl(doc, inputId, key, {
@@ -597,6 +798,7 @@ export function renderDeclarativeForm(
       field.appendChild(ctrl.element);
       fieldInputEls.set(key, ctrl.element);
       valueReaders.set(key, ctrl.getValue);
+      valueSetters.set(key, (v) => ctrl.setValue(String(v ?? "")));
       valueResetters.set(key, () => ctrl.setValue(schemaDefault));
     } else if (xui === "textarea") {
       const schemaDefault = prop.default !== undefined ? String(prop.default) : "";
@@ -611,6 +813,7 @@ export function renderDeclarativeForm(
       field.appendChild(ctrl.element);
       fieldInputEls.set(key, ctrl.element);
       valueReaders.set(key, ctrl.getValue);
+      valueSetters.set(key, (v) => ctrl.setValue(String(v ?? "")));
       valueResetters.set(key, () => ctrl.setValue(schemaDefault));
     } else if (xui === "code") {
       const schemaDefault = prop.default !== undefined ? String(prop.default) : "";
@@ -624,6 +827,7 @@ export function renderDeclarativeForm(
       field.appendChild(ctrl.element);
       fieldInputEls.set(key, ctrl.element);
       valueReaders.set(key, ctrl.getValue);
+      valueSetters.set(key, (v) => ctrl.setValue(String(v ?? "")));
       valueResetters.set(key, () => ctrl.setValue(schemaDefault));
     } else if (xui === "tags") {
       const schemaDefault = Array.isArray(prop.default) ? prop.default.map(String) : [];
@@ -634,7 +838,147 @@ export function renderDeclarativeForm(
       field.appendChild(ctrl.element);
       fieldInputEls.set(key, ctrl.element);
       valueReaders.set(key, ctrl.getValue);
+      valueSetters.set(key, (v) => ctrl.setValue(Array.isArray(v) ? v.map(String) : []));
       valueResetters.set(key, () => ctrl.setValue(schemaDefault));
+    } else if (xui === "currency") {
+      // Fase 3 #113: Live es-AR currency input returning a clean numeric value
+      const currencyCode = typeof prop["x-currency"] === "string" ? prop["x-currency"] : "ARS";
+      const input = doc.createElement("input");
+      input.type = "text";
+      input.inputMode = "decimal";
+      input.id = inputId;
+      input.name = key;
+      input.className = "currency-input";
+      input.placeholder = prop["x-placeholder"] ? String(prop["x-placeholder"]) : "$ 0,00";
+      const schemaDefaultNum =
+        typeof prop.default === "number" && Number.isFinite(prop.default) ? prop.default : "";
+      const startNum =
+        typeof initialOverride === "number" && Number.isFinite(initialOverride)
+          ? initialOverride
+          : schemaDefaultNum;
+      input.value = typeof startNum === "number" ? formatCurrencyAr(startNum, currencyCode) : "";
+      if (required.has(key)) input.required = true;
+
+      input.addEventListener("focus", () => {
+        const parsed = parseCurrencyAr(input.value);
+        if (typeof parsed === "number") {
+          input.value = String(parsed).replace(".", ",");
+        }
+      });
+      input.addEventListener("blur", () => {
+        const parsed = parseCurrencyAr(input.value);
+        if (typeof parsed === "number") {
+          input.value = formatCurrencyAr(parsed, currencyCode);
+        }
+      });
+      input.addEventListener("input", () => onFieldInteraction(key));
+      field.appendChild(input);
+      fieldInputEls.set(key, input);
+      valueReaders.set(key, () => parseCurrencyAr(input.value));
+      valueSetters.set(key, (v) => {
+        const num = typeof v === "number" ? v : parseCurrencyAr(String(v ?? ""));
+        input.value = typeof num === "number" ? formatCurrencyAr(num, currencyCode) : "";
+      });
+      valueResetters.set(key, () => {
+        input.value =
+          typeof schemaDefaultNum === "number"
+            ? formatCurrencyAr(schemaDefaultNum, currencyCode)
+            : "";
+      });
+    } else if (xui === "combobox" && Array.isArray(prop.enum)) {
+      // Fase 3 #114: Searchable accent-insensitive combobox for long option lists
+      const allOpts: string[] = prop.enum.map(String);
+      const wrap = doc.createElement("div");
+      wrap.className = "combobox-wrap";
+      const input = doc.createElement("input");
+      input.type = "text";
+      input.id = inputId;
+      input.name = key;
+      input.className = "combobox-input";
+      input.setAttribute("role", "combobox");
+      input.setAttribute("aria-autocomplete", "list");
+      input.setAttribute("aria-expanded", "false");
+      input.placeholder = prop["x-placeholder"] ? String(prop["x-placeholder"]) : "Escribí para filtrar...";
+      const schemaDefault = prop.default !== undefined ? String(prop.default) : "";
+      input.value = initialOverride !== undefined ? String(initialOverride) : schemaDefault;
+
+      const listEl = doc.createElement("ul");
+      listEl.className = "combobox-list";
+      listEl.setAttribute("role", "listbox");
+      listEl.hidden = true;
+
+      let matches: string[] = [...allOpts];
+      let activeIdx = 0;
+
+      const renderList = () => {
+        const q = normalizeSearchStr(input.value.trim());
+        matches = q ? allOpts.filter((o) => normalizeSearchStr(o).includes(q)) : [...allOpts];
+        activeIdx = Math.min(activeIdx, Math.max(0, matches.length - 1));
+        listEl.replaceChildren();
+        for (let i = 0; i < Math.min(matches.length, 30); i++) {
+          const opt = matches[i];
+          const li = doc.createElement("li");
+          li.className = i === activeIdx ? "combobox-opt is-active" : "combobox-opt";
+          li.setAttribute("role", "option");
+          li.setAttribute("aria-selected", i === activeIdx ? "true" : "false");
+          li.textContent = opt;
+          li.addEventListener("mousedown", (ev) => {
+            ev.preventDefault();
+            input.value = opt;
+            listEl.hidden = true;
+            input.setAttribute("aria-expanded", "false");
+            onFieldInteraction(key);
+          });
+          listEl.appendChild(li);
+        }
+        listEl.hidden = matches.length === 0;
+        input.setAttribute("aria-expanded", listEl.hidden ? "false" : "true");
+      };
+
+      input.addEventListener("focus", renderList);
+      input.addEventListener("input", () => {
+        activeIdx = 0;
+        renderList();
+        onFieldInteraction(key);
+      });
+      input.addEventListener("keydown", (e: KeyboardEvent) => {
+        if (listEl.hidden) return;
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          activeIdx = (activeIdx + 1) % Math.max(1, matches.length);
+          renderList();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          activeIdx = (activeIdx - 1 + matches.length) % Math.max(1, matches.length);
+          renderList();
+        } else if (e.key === "Enter" && matches[activeIdx]) {
+          e.preventDefault();
+          input.value = matches[activeIdx];
+          listEl.hidden = true;
+          input.setAttribute("aria-expanded", "false");
+          onFieldInteraction(key);
+        } else if (e.key === "Escape") {
+          listEl.hidden = true;
+          input.setAttribute("aria-expanded", "false");
+        }
+      });
+      input.addEventListener("blur", () => {
+        setTimeout(() => {
+          listEl.hidden = true;
+          input.setAttribute("aria-expanded", "false");
+        }, 120);
+      });
+
+      wrap.append(input, listEl);
+      field.appendChild(wrap);
+      fieldInputEls.set(key, input);
+      valueReaders.set(key, () => input.value);
+      valueSetters.set(key, (v) => {
+        input.value = String(v ?? "");
+      });
+      valueResetters.set(key, () => {
+        input.value = schemaDefault;
+      });
     } else if (xui === "range") {
       const row = doc.createElement("div");
       row.className = "range-row";
@@ -665,6 +1009,10 @@ export function renderDeclarativeForm(
       field.appendChild(row);
       fieldInputEls.set(key, input);
       valueReaders.set(key, () => Number(input.value));
+      valueSetters.set(key, (v) => {
+        input.value = String(v ?? schemaDefault);
+        sync();
+      });
       valueResetters.set(key, () => {
         input.value = schemaDefault;
         sync();
@@ -695,6 +1043,10 @@ export function renderDeclarativeForm(
       field.appendChild(row);
       fieldInputEls.set(key, input);
       valueReaders.set(key, () => input.value);
+      valueSetters.set(key, (v) => {
+        input.value = typeof v === "string" ? v : schemaDefault;
+        sync();
+      });
       valueResetters.set(key, () => {
         input.value = schemaDefault;
         sync();
@@ -714,6 +1066,9 @@ export function renderDeclarativeForm(
       field.appendChild(lbl);
       fieldInputEls.set(key, input);
       valueReaders.set(key, () => input.checked);
+      valueSetters.set(key, (v) => {
+        input.checked = Boolean(v);
+      });
       valueResetters.set(key, () => {
         input.checked = schemaDefault;
       });
@@ -735,6 +1090,9 @@ export function renderDeclarativeForm(
       field.appendChild(select);
       fieldInputEls.set(key, select);
       valueReaders.set(key, () => select.value);
+      valueSetters.set(key, (v) => {
+        select.value = String(v ?? schemaDefault);
+      });
       valueResetters.set(key, () => {
         select.value = schemaDefault;
       });
@@ -779,16 +1137,22 @@ export function renderDeclarativeForm(
         }
         return input.value;
       });
+      valueSetters.set(key, (v) => {
+        input.value = v !== undefined && v !== null ? String(v) : "";
+      });
       valueResetters.set(key, () => {
         input.value = schemaDefault;
       });
     }
 
     field.appendChild(errEl);
-    form.appendChild(field);
+    getSectionTarget(prop).appendChild(field);
+    fieldContainers.set(key, { el: field, cond: prop["x-visible-when"] });
   }
 
-  // Action buttons row: Submit (Ctrl+Enter hint) + Reset with two-step confirmation (#23, #24)
+  syncConditionalFields();
+
+  // Action buttons row: Submit (Ctrl+Enter), Duplicate last submission (#65), Reset (#23)
   const actionsRow = doc.createElement("div");
   actionsRow.className = "form-actions-row";
 
@@ -797,6 +1161,24 @@ export function renderDeclarativeForm(
   submitBtn.className = "btn btn-primary";
   submitBtn.title = "Atajo: Ctrl+Enter";
   submitBtn.textContent = submitLabel || "Enviar";
+
+  // Fase 2 #65: Duplicate last submitted record button
+  const dupBtn = doc.createElement("button");
+  dupBtn.type = "button";
+  dupBtn.className = "btn btn-sm";
+  dupBtn.textContent = "Duplicar último enviado";
+  const lastKey = draftKey ?? "__default_form__";
+  dupBtn.hidden = !lastSubmittedPayloads.has(lastKey);
+  dupBtn.addEventListener("click", () => {
+    const prev = lastSubmittedPayloads.get(lastKey);
+    if (!prev) return;
+    for (const [k, setter] of valueSetters) {
+      if (k in prev) setter(prev[k]);
+    }
+    syncConditionalFields();
+    persistDraft();
+    formOpts?.onDirtyChange?.(true);
+  });
 
   const resetBtn = doc.createElement("button");
   resetBtn.type = "button";
@@ -833,7 +1215,7 @@ export function renderDeclarativeForm(
     formOpts?.onDirtyChange?.(false);
   });
 
-  actionsRow.append(submitBtn, resetBtn);
+  actionsRow.append(submitBtn, dupBtn, resetBtn);
   form.appendChild(actionsRow);
 
   // Ctrl+Enter / Cmd+Enter submits form from any input/textarea/editor (#24)
@@ -855,6 +1237,10 @@ export function renderDeclarativeForm(
     let firstInvalidKey: string | null = null;
 
     for (const [key, prop] of Object.entries(properties)) {
+      const container = fieldContainers.get(key);
+      if (container && container.el.hidden) {
+        continue;
+      }
       const reader = valueReaders.get(key);
       const val = reader ? reader() : null;
       const errMsg = validateFieldValue(key, prop, val, required.has(key));
@@ -863,12 +1249,25 @@ export function renderDeclarativeForm(
         firstInvalidKey = key;
       }
       payload[key] = val;
+      if (csvColumnMaps.has(key)) {
+        payload[`${key}_column_map`] = { ...csvColumnMaps.get(key)! };
+      }
     }
 
     if (firstInvalidKey) {
       fieldInputEls.get(firstInvalidKey)?.focus();
       return;
     }
+
+    // Fase 2 #65: Save submitted record (excluding ephemeral file handles) for 1-click duplication
+    const reusableSnap: Record<string, unknown> = {};
+    for (const [k, prop] of Object.entries(properties)) {
+      if (prop["x-ui"] !== "file-picker" && k in payload) {
+        reusableSnap[k] = payload[k];
+      }
+    }
+    lastSubmittedPayloads.set(lastKey, reusableSnap);
+    dupBtn.hidden = false;
 
     if (draftKey) clearFormDraft(draftKey);
     draftNotice.hidden = true;

@@ -13,10 +13,12 @@ export interface PreviewPage {
 }
 
 export type PreviewZoom = "fit" | "75" | "100" | "150";
+export type PreviewLayoutMode = "single" | "two-up";
 
 export interface PreviewRendererHandle {
   renderPages(pages: PreviewPage[], totalCount: number): void;
   setZoom(zoom: PreviewZoom): void;
+  setLayoutMode(mode: PreviewLayoutMode): void;
   clear(): void;
 }
 
@@ -27,6 +29,19 @@ export function createSafeSvgPreviewHost(
 ): PreviewRendererHandle {
   let activeUrls: string[] = [];
   let currentZoom: PreviewZoom = "fit";
+  let layoutMode: PreviewLayoutMode = "single";
+
+  function applyLayoutMode() {
+    const col = container.querySelector<HTMLElement>(".preview-pages-col");
+    if (col) {
+      col.classList.toggle("is-two-up", layoutMode === "two-up");
+    }
+  }
+
+  function setLayoutMode(mode: PreviewLayoutMode) {
+    layoutMode = mode;
+    applyLayoutMode();
+  }
 
   function revokeAll() {
     for (const u of activeUrls) {
@@ -131,7 +146,8 @@ export function createSafeSvgPreviewHost(
     }
     container.appendChild(layout);
     applyZoomToImages();
+    applyLayoutMode();
   }
 
-  return { renderPages, setZoom, clear };
+  return { renderPages, setZoom, setLayoutMode, clear };
 }

@@ -46,9 +46,26 @@ export function renderKpiCards(doc: Document, items: KpiCardItem[]): HTMLElement
     lbl.className = "kpi-label";
     lbl.textContent = String(item.label);
 
-    const val = doc.createElement("strong");
-    val.className = "kpi-value";
-    val.textContent = String(item.value);
+    // Fase 2 #70: Click KPI value to copy with micro-confirmation
+    const val = doc.createElement("button");
+    val.type = "button";
+    val.className = "kpi-value kpi-value-copy";
+    val.title = "Hacé clic para copiar este valor";
+    const originalText = String(item.value);
+    val.textContent = originalText;
+    val.addEventListener("click", async () => {
+      try {
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(originalText);
+        }
+      } catch {
+        // ignore clipboard errors
+      }
+      val.textContent = "Copiado ✓";
+      setTimeout(() => {
+        val.textContent = originalText;
+      }, 1200);
+    });
 
     card.append(lbl, val);
     // #38 Trend arrow + variation badge
@@ -109,15 +126,23 @@ export interface ChartDatum {
   color?: string;
 }
 
+export interface StackedSeries {
+  name: string;
+  values: number[];
+  color?: string;
+}
+
 export interface ChartSpec {
-  chart_type: "bar" | "bar-horizontal" | "line" | "donut";
+  chart_type: "bar" | "bar-horizontal" | "line" | "donut" | "stacked_bar" | "stacked_area";
   title?: string;
   unit?: string;
   target?: number;
   target_label?: string;
+  show_values?: boolean;
   data?: ChartDatum[];
   labels?: string[];
   values?: number[];
+  series?: StackedSeries[];
 }
 
 export interface ChartRenderOptions {
@@ -183,7 +208,14 @@ export function renderChart(
   }
   card.appendChild(headBar);
 
-  if (data.length === 0) {
+  const hasStackedSeries =
+    (spec.chart_type === "stacked_bar" || spec.chart_type === "stacked_area") &&
+    Array.isArray(spec.series) &&
+    spec.series.length > 0 &&
+    Array.isArray(spec.labels) &&
+    spec.labels.length > 0;
+
+  if (data.length === 0 && !hasStackedSeries) {
     // Fase 1 #19: Friendly empty-state visual for charts with no data
     const emptyBox = doc.createElement("div");
     emptyBox.className = "chart-empty-state";
@@ -209,18 +241,20 @@ export function renderChart(
 
   const attachDownloadBtn = (svgNode: SVGSVGElement) => {
     exportSvgRef = svgNode;
+    const btnGroup = doc.createElement("div");
+    btnGroup.className = "inline-actions";
     const btnDl = doc.createElement("button");
     btnDl.type = "button";
     btnDl.className = "btn btn-sm btn-ghost";
     btnDl.textContent = "Descargar SVG";
+    const slug =
+      (spec.title ?? "grafico")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") || "grafico";
     btnDl.addEventListener("click", () => {
       if (!exportSvgRef) return;
       const markup = serializeChartSvg(exportSvgRef);
-      const slug =
-        (spec.title ?? "grafico")
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "-")
-          .replace(/^-|-$/g, "") || "grafico";
       const fileName = `${slug}.svg`;
       if (opts?.onDownloadSvg) {
         opts.onDownloadSvg(markup, fileName);
@@ -234,8 +268,216 @@ export function renderChart(
         URL.revokeObjectURL(url);
       }
     });
-    headBar.appendChild(btnDl);
+
+    // Fase 3 #119: Export SVG chart to 2x high-resolution PNG via local canvas
+    const btnPng = doc.createElement("button");
+    btnPng.type = "button";
+    btnPng.className = "btn btn-sm btn-ghost";
+    btnPng.textContent = "PNG (2×)";
+    btnPng.addEventListener("click", () => {
+      if (!exportSvgRef || typeof URL.createObjectURL !== "function") return;
+      const markup = serializeChartSvg(exportSvgRef);
+      const vb = exportSvgRef.getAttribute("viewBox")?.split(/\s+/).map(Number);
+      const w = vb && vb.length === 4 ? vb[2] : 520;
+      const h = vb && vb.length === 4 ? vb[3] : 220;
+      const svgBlob = new Blob([markup], { type: "image/svg+xml;charset=utf-8" });
+      const svgUrl = URL.createObjectURL(svgBlob);
+      const img = new Image();
+      img.onload = () => {
+        const canvas = doc.createElement("canvas");
+        canvas.width = Math.round(w * 2);
+        canvas.height = Math.round(h * 2);
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.scale(2, 2);
+          ctx.drawImage(img, 0, 0, w, h);
+          const pngUrl = canvas.toDataURL("image/png");
+          const a = doc.createElement("a");
+          a.href = pngUrl;
+          a.download = `${slug}-2x.png`;
+          a.click();
+        }
+        URL.revokeObjectURL(svgUrl);
+      };
+      img.onerror = () => URL.revokeObjectURL(svgUrl);
+      img.src = svgUrl;
+    });
+
+    btnGroup.append(btnDl, btnPng);
+    headBar.appendChild(btnGroup);
   };
+
+  // Fase 3 #118: Stacked Bar & Stacked Area charts
+  if (hasStackedSeries && spec.series && spec.labels) {
+    const labels = spec.labels;
+    const series = spec.series;
+    const hiddenSeries = new Set<number>();
+    const width = 520;
+    const height = 220;
+    const padL = 44;
+    const padR = 16;
+    const padT = 18;
+    const padB = 34;
+    const plotW = width - padL - padR;
+    const plotH = height - padT - padB;
+
+    const svg = svgEl(doc, "svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      class: "chart-svg",
+      role: "img",
+      "aria-label": spec.title ?? "Gráfico apilado",
+    });
+    const legendUl = doc.createElement("ul");
+    legendUl.className = "chart-legend";
+    legendUl.style.display = "flex";
+    legendUl.style.flexWrap = "wrap";
+    legendUl.style.gap = "6px 10px";
+
+    const drawStacked = () => {
+      svg.replaceChildren();
+      legendUl.replaceChildren();
+      const activeSeries = series
+        .map((s, idx) => ({ s, idx }))
+        .filter(({ idx }) => !hiddenSeries.has(idx));
+
+      const totals = labels.map((_, colIdx) =>
+        activeSeries.reduce((acc, { s }) => acc + Math.max(0, Number(s.values[colIdx] ?? 0)), 0)
+      );
+      const maxVal = Math.max(...totals, 1);
+
+      for (let step = 0; step <= 4; step++) {
+        const y = padT + (plotH * step) / 4;
+        svg.appendChild(
+          svgEl(doc, "line", { x1: padL, y1: y, x2: width - padR, y2: y, class: "chart-grid" })
+        );
+        const txt = svgEl(doc, "text", {
+          x: padL - 6,
+          y: y + 4,
+          "text-anchor": "end",
+          class: "chart-axis-label",
+        });
+        txt.textContent = String(Math.round(maxVal * (1 - step / 4)));
+        svg.appendChild(txt);
+      }
+
+      if (spec.chart_type === "stacked_bar") {
+        const slotW = plotW / labels.length;
+        const barW = Math.max(12, Math.min(48, slotW * 0.62));
+        labels.forEach((lbl, colIdx) => {
+          const x = padL + colIdx * slotW + (slotW - barW) / 2;
+          let cum = 0;
+          for (const { s, idx } of activeSeries) {
+            const v = Math.max(0, Number(s.values[colIdx] ?? 0));
+            const segH = (v / maxVal) * plotH;
+            const y = padT + plotH - ((cum + v) / maxVal) * plotH;
+            const rect = svgEl(doc, "rect", {
+              x,
+              y,
+              width: barW,
+              height: Math.max(0.5, segH),
+              fill: s.color ?? CHART_PALETTE[idx % CHART_PALETTE.length],
+              class: "chart-bar",
+            });
+            const tip = `${lbl} · ${s.name}: ${v}${unit}`;
+            rect.addEventListener("mouseenter", () => showTip(tip));
+            rect.addEventListener("mouseleave", hideTip);
+            svg.appendChild(rect);
+            cum += v;
+          }
+          if (spec.show_values && cum > 0) {
+            const valLbl = svgEl(doc, "text", {
+              x: x + barW / 2,
+              y: Math.max(padT + 10, padT + plotH - (cum / maxVal) * plotH - 4),
+              "text-anchor": "middle",
+              class: "chart-axis-label",
+            });
+            valLbl.textContent = `${cum}${unit}`;
+            svg.appendChild(valLbl);
+          }
+          const xLbl = svgEl(doc, "text", {
+            x: x + barW / 2,
+            y: height - 10,
+            "text-anchor": "middle",
+            class: "chart-axis-label",
+          });
+          xLbl.textContent = lbl;
+          svg.appendChild(xLbl);
+        });
+      } else {
+        // stacked_area
+        const cumPrev = new Array<number>(labels.length).fill(0);
+        for (const { s, idx } of activeSeries) {
+          const upperPts: string[] = [];
+          const lowerPts: string[] = [];
+          labels.forEach((_, colIdx) => {
+            const x =
+              labels.length <= 1
+                ? padL + plotW / 2
+                : padL + (plotW * colIdx) / (labels.length - 1);
+            const v = Math.max(0, Number(s.values[colIdx] ?? 0));
+            const nextCum = cumPrev[colIdx] + v;
+            const yTop = padT + plotH - (nextCum / maxVal) * plotH;
+            const yBot = padT + plotH - (cumPrev[colIdx] / maxVal) * plotH;
+            upperPts.push(`${x},${yTop}`);
+            lowerPts.unshift(`${x},${yBot}`);
+            cumPrev[colIdx] = nextCum;
+          });
+          const color = s.color ?? CHART_PALETTE[idx % CHART_PALETTE.length];
+          const poly = svgEl(doc, "polygon", {
+            points: [...upperPts, ...lowerPts].join(" "),
+            fill: color,
+            "fill-opacity": "0.65",
+            stroke: color,
+            "stroke-width": 1.5,
+          });
+          poly.addEventListener("mouseenter", () => showTip(s.name));
+          poly.addEventListener("mouseleave", hideTip);
+          svg.appendChild(poly);
+        }
+        labels.forEach((lbl, colIdx) => {
+          const x =
+            labels.length <= 1
+              ? padL + plotW / 2
+              : padL + (plotW * colIdx) / (labels.length - 1);
+          const xLbl = svgEl(doc, "text", {
+            x,
+            y: height - 10,
+            "text-anchor": "middle",
+            class: "chart-axis-label",
+          });
+          xLbl.textContent = lbl;
+          svg.appendChild(xLbl);
+        });
+      }
+
+      series.forEach((s, idx) => {
+        const isHidden = hiddenSeries.has(idx);
+        const li = doc.createElement("li");
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = isHidden ? "legend-toggle is-muted" : "legend-toggle";
+        btn.setAttribute("aria-pressed", isHidden ? "false" : "true");
+        const dot = doc.createElement("span");
+        dot.className = "legend-dot";
+        dot.style.backgroundColor = s.color ?? CHART_PALETTE[idx % CHART_PALETTE.length];
+        btn.append(dot, doc.createTextNode(s.name));
+        btn.addEventListener("click", () => {
+          if (hiddenSeries.has(idx)) hiddenSeries.delete(idx);
+          else hiddenSeries.add(idx);
+          drawStacked();
+        });
+        li.appendChild(btn);
+        legendUl.appendChild(li);
+      });
+    };
+
+    drawStacked();
+    attachDownloadBtn(svg);
+    card.append(svg, legendUl, tooltip);
+    return card;
+  }
 
   if (spec.chart_type === "bar-horizontal") {
     const max = Math.max(
@@ -494,6 +736,18 @@ export function renderChart(
         dot.appendChild(t);
         svg.appendChild(dot);
 
+        // Fase 3 #120: Optional data value label directly above points
+        if (spec.show_values) {
+          const valLbl = svgEl(doc, "text", {
+            x: p.x,
+            y: Math.max(padT + 10, p.y - 8),
+            "text-anchor": "middle",
+            class: "chart-value-label chart-axis-label",
+          });
+          valLbl.textContent = `${p.d.value}${unit}`;
+          svg.appendChild(valLbl);
+        }
+
         const xLbl = svgEl(doc, "text", {
           x: p.x,
           y: height - 10,
@@ -528,6 +782,18 @@ export function renderChart(
         t.textContent = tipText;
         rect.appendChild(t);
         svg.appendChild(rect);
+
+        // Fase 3 #120: Optional data value label directly above bars
+        if (spec.show_values) {
+          const valLbl = svgEl(doc, "text", {
+            x: x + barW / 2,
+            y: Math.max(padT + 10, y - 4),
+            "text-anchor": "middle",
+            class: "chart-value-label chart-axis-label",
+          });
+          valLbl.textContent = `${d.value}${unit}`;
+          svg.appendChild(valLbl);
+        }
 
         const xLbl = svgEl(doc, "text", {
           x: x + barW / 2,
@@ -639,12 +905,32 @@ export interface TimelineItem {
 }
 
 export function renderTimeline(doc: Document, items: TimelineItem[]): HTMLElement {
-  const ol = doc.createElement("ol");
-  ol.className = "timeline";
+  const wrap = doc.createElement("div");
+  wrap.className = "timeline-wrap";
 
-  for (const item of items) {
+  // Fase 2 #69: Compact view toggle & monthly grouping toggle
+  let compact = false;
+  let groupByMonth = false;
+  const controls = doc.createElement("div");
+  controls.className = "timeline-controls inline-actions";
+
+  const btnCompact = doc.createElement("button");
+  btnCompact.type = "button";
+  btnCompact.className = "btn btn-sm btn-ghost";
+  btnCompact.textContent = "Vista compacta";
+  btnCompact.setAttribute("aria-pressed", "false");
+
+  const btnGroup = doc.createElement("button");
+  btnGroup.type = "button";
+  btnGroup.className = "btn btn-sm btn-ghost";
+  btnGroup.textContent = "Agrupar por mes";
+  btnGroup.setAttribute("aria-pressed", "false");
+
+  const listHost = doc.createElement("div");
+
+  const buildItem = (item: TimelineItem): HTMLLIElement => {
     const li = doc.createElement("li");
-    li.className = "timeline-item";
+    li.className = compact ? "timeline-item is-compact" : "timeline-item";
 
     const head = doc.createElement("div");
     head.className = "timeline-head";
@@ -664,15 +950,60 @@ export function renderTimeline(doc: Document, items: TimelineItem[]): HTMLElemen
     }
 
     li.appendChild(head);
-    if (item.detail) {
+    if (item.detail && !compact) {
       const p = doc.createElement("p");
       p.className = "muted timeline-detail";
       p.textContent = item.detail;
       li.appendChild(p);
     }
-    ol.appendChild(li);
+    return li;
+  };
+
+  const renderItems = () => {
+    listHost.replaceChildren();
+    if (!groupByMonth) {
+      const ol = doc.createElement("ol");
+      ol.className = compact ? "timeline is-compact" : "timeline";
+      for (const it of items) ol.appendChild(buildItem(it));
+      listHost.appendChild(ol);
+      return;
+    }
+    const groups = new Map<string, TimelineItem[]>();
+    for (const it of items) {
+      const m = (it.date.match(/^(\d{4}-\d{2})/)?.[1] ?? it.date.slice(0, 7)) || "Sin fecha";
+      const arr = groups.get(m) ?? [];
+      arr.push(it);
+      groups.set(m, arr);
+    }
+    for (const [monthKey, grpItems] of groups) {
+      const h = doc.createElement("h4");
+      h.className = "timeline-month-heading";
+      h.textContent = `${monthKey} (${grpItems.length})`;
+      const ol = doc.createElement("ol");
+      ol.className = compact ? "timeline is-compact" : "timeline";
+      for (const it of grpItems) ol.appendChild(buildItem(it));
+      listHost.append(h, ol);
+    }
+  };
+
+  btnCompact.addEventListener("click", () => {
+    compact = !compact;
+    btnCompact.setAttribute("aria-pressed", compact ? "true" : "false");
+    renderItems();
+  });
+  btnGroup.addEventListener("click", () => {
+    groupByMonth = !groupByMonth;
+    btnGroup.setAttribute("aria-pressed", groupByMonth ? "true" : "false");
+    renderItems();
+  });
+
+  if (items.length > 1) {
+    controls.append(btnCompact, btnGroup);
+    wrap.appendChild(controls);
   }
-  return ol;
+  renderItems();
+  wrap.appendChild(listHost);
+  return wrap;
 }
 
 export interface TableColumnDef {
@@ -681,6 +1012,7 @@ export interface TableColumnDef {
   format?: "currency" | "date" | "percent" | "number";
   currency?: string;
   align?: "left" | "right" | "center";
+  summary?: "sum" | "avg";
 }
 
 export type TableColumnSpec = string | TableColumnDef;
@@ -696,7 +1028,12 @@ export interface SortableTableOptions {
   searchable?: boolean;
   storageKey?: string;
   rowActions?: RowActionSpec[];
+  bulkActions?: RowActionSpec[];
   onRowAction?: (action: string, payload: Record<string, unknown>) => void | Promise<void>;
+  onBulkAction?: (
+    action: string,
+    payload: { ids: unknown[]; rows: Array<Record<string, unknown>> }
+  ) => void | Promise<void>;
   onCopy?: (text: string) => void | Promise<void>;
   onExportCsv?: (csv: string, suggestedName: string) => void | Promise<void>;
 }
@@ -824,6 +1161,10 @@ export function renderSortableTable(
 ): HTMLElement {
   const colDefs = columns.map(normalizeColumn);
   const hiddenCols = loadHiddenCols(opts?.storageKey);
+  const bulkActions = opts?.bulkActions ?? [];
+  const hasBulk = bulkActions.length > 0;
+  const colOffset = hasBulk ? 1 : 0;
+
   const wrapper = doc.createElement("div");
   wrapper.className = "table-wrapper";
 
@@ -834,6 +1175,167 @@ export function renderSortableTable(
 
   const toolbar = doc.createElement("div");
   toolbar.className = "table-toolbar";
+
+  const colTypes = colDefs.map((col, colIdx) => {
+    if (col.format === "currency" || col.format === "number" || col.format === "percent") {
+      return "number";
+    }
+    if (col.format === "date") return "date";
+    const sample = rows.find((r) => r[colIdx] !== null && r[colIdx] !== undefined)?.[colIdx];
+    return typeof sample === "number" ? "number" : "string";
+  });
+
+  // Fase 3 #115: Per-column filters state
+  const colFilterState = new Map<
+    number,
+    { min?: string; max?: string; exact?: string }
+  >();
+  let globalSearchText = "";
+  const selectedRowIndices = new Set<number>();
+
+  // Fase 3 #141: Row virtualization window when dataset exceeds 200 rows
+  const VIRTUAL_THRESHOLD = 200;
+  const VIRTUAL_PAGE_SIZE = 100;
+  const isVirtualized = rows.length > VIRTUAL_THRESHOLD;
+  let virtualLimit = VIRTUAL_PAGE_SIZE;
+
+  const rowRecords: Array<{ rowIdx: number; row: unknown[]; tr: HTMLTableRowElement; cb?: HTMLInputElement }> = [];
+  let visibleRowIndices: number[] = rows.map((_, i) => i);
+
+  // Fase 2 #63: Bulk actions toolbar
+  const bulkBar = doc.createElement("div");
+  bulkBar.className = "table-bulk-bar";
+  bulkBar.hidden = true;
+  const bulkCountLbl = doc.createElement("strong");
+  bulkBar.appendChild(bulkCountLbl);
+  for (const bact of bulkActions) {
+    const b = doc.createElement("button");
+    b.type = "button";
+    b.className =
+      bact.tone === "danger"
+        ? "btn btn-sm btn-danger"
+        : bact.tone === "primary"
+          ? "btn btn-sm btn-primary"
+          : "btn btn-sm";
+    b.textContent = bact.label;
+    b.addEventListener("click", () => {
+      const idCol = bact.id_column ?? 0;
+      const chosenRows: Array<Record<string, unknown>> = [];
+      const chosenIds: unknown[] = [];
+      for (const rIdx of selectedRowIndices) {
+        const rawRow = rows[rIdx];
+        if (!rawRow) continue;
+        chosenIds.push(rawRow[idCol]);
+        const rowMap: Record<string, unknown> = {};
+        colDefs.forEach((c, cIdx) => {
+          rowMap[c.key ?? c.label] = rawRow[cIdx];
+        });
+        chosenRows.push(rowMap);
+      }
+      void opts?.onBulkAction?.(bact.action, { ids: chosenIds, rows: chosenRows });
+    });
+    bulkBar.appendChild(b);
+  }
+
+  const syncBulkBar = () => {
+    if (!hasBulk) return;
+    bulkCountLbl.textContent = `${selectedRowIndices.size} seleccionada(s)`;
+    bulkBar.hidden = selectedRowIndices.size === 0;
+  };
+
+  let tfootRow: HTMLTableRowElement | null = null;
+  const hasSummary = colDefs.some((c) => c.summary === "sum" || c.summary === "avg");
+
+  // Fase 2 #64: Recompute footer sum/avg strictly on currently filtered visible rows
+  const updateSummaryFooter = () => {
+    if (!hasSummary || !tfootRow) return;
+    for (let i = 0; i < colDefs.length; i++) {
+      const cell = tfootRow.cells[i + colOffset];
+      if (!cell) continue;
+      const col = colDefs[i];
+      if (!col.summary) {
+        cell.textContent = i === 0 ? "Totales" : "";
+        continue;
+      }
+      let sum = 0;
+      let cnt = 0;
+      for (const rIdx of visibleRowIndices) {
+        const v = Number(rows[rIdx]?.[i]);
+        if (Number.isFinite(v)) {
+          sum += v;
+          cnt += 1;
+        }
+      }
+      const val = col.summary === "avg" ? (cnt > 0 ? sum / cnt : 0) : sum;
+      const prefix = col.summary === "avg" ? "Prom.: " : "";
+      cell.textContent = `${prefix}${formatCellValue(val, col)}`;
+    }
+  };
+
+  let virtualInfoBar: HTMLElement | null = null;
+
+  const rowMatchesFilters = (row: unknown[], trText: string): boolean => {
+    if (globalSearchText && !trText.includes(globalSearchText)) return false;
+    for (const [cIdx, flt] of colFilterState) {
+      const raw = row[cIdx];
+      const type = colTypes[cIdx];
+      if (type === "number") {
+        const num = Number(raw);
+        if (flt.min !== undefined && flt.min !== "" && (!Number.isFinite(num) || num < Number(flt.min))) {
+          return false;
+        }
+        if (flt.max !== undefined && flt.max !== "" && (!Number.isFinite(num) || num > Number(flt.max))) {
+          return false;
+        }
+      } else if (type === "date") {
+        const s = String(raw ?? "");
+        if (flt.min && s < flt.min) return false;
+        if (flt.max && s > flt.max) return false;
+      } else if (flt.exact) {
+        if (String(raw ?? "") !== flt.exact) return false;
+      }
+    }
+    return true;
+  };
+
+  const applyAllFilters = () => {
+    const matchedIndices: number[] = [];
+    let renderedCount = 0;
+    for (const rec of rowRecords) {
+      const hit = rowMatchesFilters(rec.row, (rec.tr.textContent ?? "").toLowerCase());
+      if (hit) {
+        matchedIndices.push(rec.rowIdx);
+        const withinWindow = !isVirtualized || renderedCount < virtualLimit;
+        rec.tr.hidden = !withinWindow;
+        if (withinWindow) renderedCount += 1;
+      } else {
+        rec.tr.hidden = true;
+      }
+    }
+    visibleRowIndices = matchedIndices;
+    status.textContent = `${matchedIndices.length} fila(s) visible(s)`;
+    updateSummaryFooter();
+    if (virtualInfoBar) {
+      virtualInfoBar.replaceChildren();
+      if (isVirtualized && matchedIndices.length > renderedCount) {
+        const txt = doc.createElement("span");
+        txt.className = "muted";
+        txt.textContent = `Mostrando ${renderedCount} de ${matchedIndices.length} filas (virtualización activa)`;
+        const btnMore = doc.createElement("button");
+        btnMore.type = "button";
+        btnMore.className = "btn btn-sm";
+        btnMore.textContent = `Mostrar +${VIRTUAL_PAGE_SIZE} filas`;
+        btnMore.addEventListener("click", () => {
+          virtualLimit += VIRTUAL_PAGE_SIZE;
+          applyAllFilters();
+        });
+        virtualInfoBar.append(txt, btnMore);
+        virtualInfoBar.hidden = false;
+      } else {
+        virtualInfoBar.hidden = true;
+      }
+    }
+  };
 
   if (opts?.searchable !== false && rows.length > 0) {
     // Fase 1 #13: Filter input with quick clear button (×) and Escape shortcut
@@ -853,29 +1355,23 @@ export function renderSortableTable(
     clearBtn.setAttribute("aria-label", "Limpiar búsqueda");
     clearBtn.hidden = true;
 
-    const applyFilter = () => {
-      const q = filterInput.value.trim().toLowerCase();
-      clearBtn.hidden = !q;
-      let visible = 0;
-      for (const tr of Array.from(tbody.rows)) {
-        const match = !q || (tr.textContent ?? "").toLowerCase().includes(q);
-        tr.hidden = !match;
-        if (match) visible += 1;
-      }
-      status.textContent = `${visible} fila(s) visible(s)`;
+    const onSearch = () => {
+      globalSearchText = filterInput.value.trim().toLowerCase();
+      clearBtn.hidden = !globalSearchText;
+      applyAllFilters();
     };
 
-    filterInput.addEventListener("input", applyFilter);
+    filterInput.addEventListener("input", onSearch);
     filterInput.addEventListener("keydown", (e: KeyboardEvent) => {
       if (e.key === "Escape" && filterInput.value) {
         e.preventDefault();
         filterInput.value = "";
-        applyFilter();
+        onSearch();
       }
     });
     clearBtn.addEventListener("click", () => {
       filterInput.value = "";
-      applyFilter();
+      onSearch();
       filterInput.focus();
     });
 
@@ -885,6 +1381,75 @@ export function renderSortableTable(
 
   const toolsRight = doc.createElement("div");
   toolsRight.className = "table-tools-right";
+
+  // Fase 3 #115: Per-column filter dropdown (numeric range, date range, category select)
+  if (rows.length > 0 && colDefs.length > 0) {
+    const filterDetails = doc.createElement("details");
+    filterDetails.className = "column-picker col-filter-picker";
+    const fSum = doc.createElement("summary");
+    fSum.className = "btn btn-sm";
+    fSum.textContent = "Filtros";
+    filterDetails.appendChild(fSum);
+
+    const fMenu = doc.createElement("div");
+    fMenu.className = "column-picker-menu col-filter-menu";
+    colDefs.forEach((col, cIdx) => {
+      const box = doc.createElement("div");
+      box.className = "col-filter-group";
+      const lbl = doc.createElement("span");
+      lbl.className = "muted";
+      lbl.textContent = col.label;
+      box.appendChild(lbl);
+
+      const t = colTypes[cIdx];
+      if (t === "number" || t === "date") {
+        const rowInputs = doc.createElement("div");
+        rowInputs.className = "inline-actions";
+        const minIn = doc.createElement("input");
+        minIn.type = t === "date" ? "date" : "number";
+        minIn.placeholder = "Mín.";
+        minIn.setAttribute("aria-label", `${col.label} mínimo`);
+        const maxIn = doc.createElement("input");
+        maxIn.type = t === "date" ? "date" : "number";
+        maxIn.placeholder = "Máx.";
+        maxIn.setAttribute("aria-label", `${col.label} máximo`);
+        const syncRange = () => {
+          if (!minIn.value && !maxIn.value) colFilterState.delete(cIdx);
+          else colFilterState.set(cIdx, { min: minIn.value, max: maxIn.value });
+          applyAllFilters();
+        };
+        minIn.addEventListener("input", syncRange);
+        maxIn.addEventListener("input", syncRange);
+        rowInputs.append(minIn, maxIn);
+        box.appendChild(rowInputs);
+      } else {
+        const uniques = Array.from(
+          new Set(rows.map((r) => String(r[cIdx] ?? "")).filter(Boolean))
+        ).slice(0, 40);
+        const sel = doc.createElement("select");
+        sel.setAttribute("aria-label", `Filtrar columna ${col.label}`);
+        const allOpt = doc.createElement("option");
+        allOpt.value = "";
+        allOpt.textContent = "Todos";
+        sel.appendChild(allOpt);
+        for (const u of uniques) {
+          const opt = doc.createElement("option");
+          opt.value = u;
+          opt.textContent = u;
+          sel.appendChild(opt);
+        }
+        sel.addEventListener("change", () => {
+          if (!sel.value) colFilterState.delete(cIdx);
+          else colFilterState.set(cIdx, { exact: sel.value });
+          applyAllFilters();
+        });
+        box.appendChild(sel);
+      }
+      fMenu.appendChild(box);
+    });
+    filterDetails.appendChild(fMenu);
+    toolsRight.appendChild(filterDetails);
+  }
 
   // #25 Column visibility selector
   if (colDefs.length > 1) {
@@ -928,10 +1493,11 @@ export function renderSortableTable(
         .filter((i) => !hiddenCols.has(i));
       const lines: string[] = [];
       lines.push(visibleColIdxs.map((i) => escapeCsvField(colDefs[i].label)).join(","));
-      for (const tr of Array.from(tbody.rows)) {
-        if (tr.hidden) continue;
+      for (const rIdx of visibleRowIndices) {
+        const rawRow = rows[rIdx];
+        if (!rawRow) continue;
         const cells = visibleColIdxs.map((i) =>
-          escapeCsvField(tr.cells[i]?.textContent?.trim() ?? "")
+          escapeCsvField(formatCellValue(rawRow[i], colDefs[i]))
         );
         lines.push(cells.join(","));
       }
@@ -959,6 +1525,7 @@ export function renderSortableTable(
 
   toolbar.appendChild(toolsRight);
   wrapper.appendChild(toolbar);
+  if (hasBulk) wrapper.appendChild(bulkBar);
 
   const region = doc.createElement("div");
   region.className = "table-region";
@@ -977,17 +1544,9 @@ export function renderSortableTable(
 
   const thead = doc.createElement("thead");
   const headRow = doc.createElement("tr");
-  const colTypes = colDefs.map((col, colIdx) => {
-    if (col.format === "currency" || col.format === "number" || col.format === "percent") {
-      return "number";
-    }
-    const sample = rows.find((r) => r[colIdx] !== null && r[colIdx] !== undefined)?.[colIdx];
-    return typeof sample === "number" ? "number" : "string";
-  });
-
   const collator = new Intl.Collator("es-AR", { numeric: true, sensitivity: "base" });
 
-  // #30 Detail drawer element (mounted inside wrapper, shown when clicking "Detalle")
+  // #30 Detail drawer element
   const drawer = doc.createElement("aside");
   drawer.className = "detail-drawer";
   drawer.setAttribute("role", "complementary");
@@ -1018,8 +1577,36 @@ export function renderSortableTable(
   }
 
   const tbody = doc.createElement("tbody");
+
+  // Fase 2 #61: Keyboard navigation ↑/↓ across visible rows & Enter to open detail drawer
+  let focusedRowEl: HTMLTableRowElement | null = null;
+  const focusTableRow = (tr: HTMLTableRowElement) => {
+    if (focusedRowEl) focusedRowEl.classList.remove("is-focused");
+    focusedRowEl = tr;
+    tr.classList.add("is-focused");
+    tr.focus();
+  };
+
   rows.forEach((row, rowIdx) => {
     const tr = doc.createElement("tr");
+    tr.tabIndex = 0;
+    let rowCb: HTMLInputElement | undefined;
+
+    if (hasBulk) {
+      const selTd = doc.createElement("td");
+      selTd.className = "cell-center";
+      rowCb = doc.createElement("input");
+      rowCb.type = "checkbox";
+      rowCb.setAttribute("aria-label", `Seleccionar fila ${rowIdx + 1}`);
+      rowCb.addEventListener("change", () => {
+        if (rowCb!.checked) selectedRowIndices.add(rowIdx);
+        else selectedRowIndices.delete(rowIdx);
+        syncBulkBar();
+      });
+      selTd.appendChild(rowCb);
+      tr.appendChild(selTd);
+    }
+
     for (let i = 0; i < colDefs.length; i++) {
       const col = colDefs[i];
       const td = doc.createElement("td");
@@ -1065,7 +1652,9 @@ export function renderSortableTable(
     btnCopy.textContent = "Copiar";
     btnCopy.addEventListener("click", async () => {
       const tsv = colDefs
-        .map((_, idx) => (hiddenCols.has(idx) ? null : tr.cells[idx]?.textContent?.trim() ?? ""))
+        .map((_, idx) =>
+          hiddenCols.has(idx) ? null : tr.cells[idx + colOffset]?.textContent?.trim() ?? ""
+        )
         .filter((v): v is string => v !== null)
         .join("\t");
       await copyTextSafe(tsv, opts?.onCopy);
@@ -1102,24 +1691,48 @@ export function renderSortableTable(
       actTd.appendChild(b);
     }
 
+    tr.addEventListener("keydown", (e: KeyboardEvent) => {
+      if (e.target !== tr) return;
+      const visibleTrs = Array.from(tbody.rows).filter((r) => !r.hidden);
+      const pos = visibleTrs.indexOf(tr);
+      if (e.key === "ArrowDown" && pos >= 0 && pos + 1 < visibleTrs.length) {
+        e.preventDefault();
+        focusTableRow(visibleTrs[pos + 1]);
+      } else if (e.key === "ArrowUp" && pos > 0) {
+        e.preventDefault();
+        focusTableRow(visibleTrs[pos - 1]);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        openDetailDrawer(row);
+      } else if (e.key === "Escape" && !drawer.hidden) {
+        e.preventDefault();
+        drawer.hidden = true;
+      }
+    });
+
     tr.appendChild(actTd);
     tbody.appendChild(tr);
+    rowRecords.push({ rowIdx, row, tr, cb: rowCb });
   });
 
   function applyColumnVisibility() {
     for (let i = 0; i < colDefs.length; i++) {
       const isHidden = hiddenCols.has(i);
-      const th = headRow.cells[i];
+      const th = headRow.cells[i + colOffset];
       if (th) th.hidden = isHidden;
       for (const tr of Array.from(tbody.rows)) {
-        const td = tr.cells[i];
+        const td = tr.cells[i + colOffset];
         if (td) td.hidden = isHidden;
+      }
+      if (tfootRow) {
+        const ft = tfootRow.cells[i + colOffset];
+        if (ft) ft.hidden = isHidden;
       }
     }
   }
 
   function applySortColumn(colIndex: number, direction: "ascending" | "descending", persist = true) {
-    const th = headRow.cells[colIndex];
+    const th = headRow.cells[colIndex + colOffset];
     if (!th) return;
     for (const h of Array.from(headRow.cells)) {
       h.removeAttribute("aria-sort");
@@ -1128,28 +1741,29 @@ export function renderSortableTable(
 
     const type = th.dataset.type ?? "string";
     const factor = direction === "ascending" ? 1 : -1;
-    const trList = Array.from(tbody.rows);
-    const keyed = trList.map((tr) => {
-      const cell = tr.cells[colIndex];
+    const keyed = rowRecords.map((rec) => {
+      const cell = rec.tr.cells[colIndex + colOffset];
       const val = cell?.dataset.value ?? cell?.textContent?.trim() ?? "";
-      return { tr, val };
+      return { rec, val };
     });
 
     keyed.sort((a, b) =>
       factor * (type === "number" ? Number(a.val) - Number(b.val) : collator.compare(a.val, b.val))
     );
 
+    rowRecords.splice(0, rowRecords.length, ...keyed.map((k) => k.rec));
     for (const item of keyed) {
       if (typeof (tbody as any).moveBefore === "function") {
-        (tbody as any).moveBefore(item.tr, null);
+        (tbody as any).moveBefore(item.rec.tr, null);
       } else {
-        tbody.appendChild(item.tr);
+        tbody.appendChild(item.rec.tr);
       }
     }
 
     if (persist) {
       saveSort(opts?.storageKey, colIndex, direction);
     }
+    applyAllFilters();
     status.textContent = `Ordenado por ${colDefs[colIndex]?.label ?? ""}, ${direction}, ${keyed.length} filas`;
   }
 
@@ -1157,7 +1771,27 @@ export function renderSortableTable(
     const th = button.closest("th");
     if (!th) return;
     const direction = th.getAttribute("aria-sort") === "ascending" ? "descending" : "ascending";
-    applySortColumn(th.cellIndex, direction, true);
+    applySortColumn(th.cellIndex - colOffset, direction, true);
+  }
+
+  if (hasBulk) {
+    const thSel = doc.createElement("th");
+    thSel.scope = "col";
+    thSel.className = "cell-center";
+    const cbAll = doc.createElement("input");
+    cbAll.type = "checkbox";
+    cbAll.setAttribute("aria-label", "Seleccionar todas las filas visibles");
+    cbAll.addEventListener("change", () => {
+      for (const rec of rowRecords) {
+        if (rec.tr.hidden || !rec.cb) continue;
+        rec.cb.checked = cbAll.checked;
+        if (cbAll.checked) selectedRowIndices.add(rec.rowIdx);
+        else selectedRowIndices.delete(rec.rowIdx);
+      }
+      syncBulkBar();
+    });
+    thSel.appendChild(cbAll);
+    headRow.appendChild(thSel);
   }
 
   colDefs.forEach((col, idx) => {
@@ -1186,8 +1820,44 @@ export function renderSortableTable(
   thead.appendChild(headRow);
   table.appendChild(thead);
   table.appendChild(tbody);
+
+  // Fase 2 #64: Automatic footer totals (`summary: "sum" | "avg"`)
+  if (hasSummary) {
+    const tfoot = doc.createElement("tfoot");
+    tfootRow = doc.createElement("tr");
+    tfootRow.className = "table-summary-row";
+    if (hasBulk) {
+      tfootRow.appendChild(doc.createElement("td"));
+    }
+    colDefs.forEach((col) => {
+      const td = doc.createElement("td");
+      if (col.align === "right" || col.format === "currency" || col.format === "number" || col.format === "percent") {
+        td.className = "cell-num";
+      }
+      tfootRow!.appendChild(td);
+    });
+    tfootRow.appendChild(doc.createElement("td"));
+    tfoot.appendChild(tfootRow);
+    table.appendChild(tfoot);
+  }
+
   region.appendChild(table);
+
+  if (isVirtualized) {
+    virtualInfoBar = doc.createElement("div");
+    virtualInfoBar.className = "table-virtual-bar inline-actions";
+    region.addEventListener("scroll", () => {
+      if (region.scrollTop + region.clientHeight >= region.scrollHeight - 80) {
+        if (virtualLimit < visibleRowIndices.length) {
+          virtualLimit += VIRTUAL_PAGE_SIZE;
+          applyAllFilters();
+        }
+      }
+    });
+  }
+
   applyColumnVisibility();
+  applyAllFilters();
 
   // Fase 1 #14: Restore persisted sort state per table
   const savedSort = loadSavedSort(opts?.storageKey);
@@ -1195,7 +1865,9 @@ export function renderSortableTable(
     applySortColumn(savedSort.colIndex, savedSort.direction, false);
   }
 
-  wrapper.append(region, drawer);
+  wrapper.append(region);
+  if (virtualInfoBar) wrapper.appendChild(virtualInfoBar);
+  wrapper.appendChild(drawer);
   return wrapper;
 }
 

@@ -60,6 +60,10 @@ export interface HostBridge {
   unloadModule(instanceToken: string): Promise<void>;
   setInstanceTainted?(instanceToken: string, tainted: boolean): Promise<void>;
   handleFileDrop?(instanceToken: string, filePaths: string[]): Promise<unknown[]>;
+  handleFileDropDetailed?(
+    instanceToken: string,
+    filePaths: string[]
+  ): Promise<{ accepted: unknown[]; rejected: Array<{ name: string; reason: string }> }>;
 }
 
 export interface WorkerProxyOptions {
@@ -76,6 +80,12 @@ export interface WorkerProxyOptions {
     profileId: string,
     stream: "stdout" | "stderr",
     text: string
+  ) => void;
+  onActionTiming?: (
+    moduleId: string,
+    profileId: string,
+    action: string,
+    elapsedMs: number
   ) => void;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
@@ -518,7 +528,13 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     profileId: string = "default"
   ): Promise<any> {
     const entry = resolveEntry(moduleId, profileId);
-    return callWorkerRpc(entry, "run_action", { action, payload });
+    const t0 = Date.now();
+    try {
+      return await callWorkerRpc(entry, "run_action", { action, payload });
+    } finally {
+      // Fase 2 #99: Record action duration in milliseconds
+      options.onActionTiming?.(moduleId, profileId, action, Math.max(0, Date.now() - t0));
+    }
   }
 
   async function setInstanceTainted(
@@ -569,6 +585,36 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     }
     const files = await options.bridge.handleFileDrop(entry.launch.instance_token, filePaths);
     return callWorkerRpc(entry, "on_open_file", { files });
+  }
+
+  async function handleFileDropDetailed(
+    moduleId: string,
+    filePaths: string[],
+    profileId: string = "default",
+    skipWorkerDispatch: boolean = false
+  ): Promise<{
+    accepted: unknown[];
+    rejected: Array<{ name: string; reason: string }>;
+    actionResult?: any;
+  }> {
+    const entry = resolveEntry(moduleId, profileId);
+    if (options.bridge.handleFileDropDetailed) {
+      const res = await options.bridge.handleFileDropDetailed(
+        entry.launch.instance_token,
+        filePaths
+      );
+      let actionResult: any = undefined;
+      if (!skipWorkerDispatch && res.accepted.length > 0) {
+        actionResult = await callWorkerRpc(entry, "on_open_file", { files: res.accepted });
+      }
+      return { ...res, actionResult };
+    }
+    const accepted = await registerDroppedFilesOnly(moduleId, filePaths, profileId);
+    const actionResult =
+      !skipWorkerDispatch && accepted.length > 0
+        ? await callWorkerRpc(entry, "on_open_file", { files: accepted })
+        : undefined;
+    return { accepted, rejected: [], actionResult };
   }
 
   /**
@@ -732,6 +778,7 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     readModuleAssetText,
     getInstanceMeta,
     handleFileDrop,
+    handleFileDropDetailed,
     registerDroppedFilesOnly,
     invokeHostCapability,
     cancelActiveRequests,

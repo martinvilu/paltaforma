@@ -197,6 +197,37 @@ export function renderSafeMarkdown(doc: Document, source: string): DocumentFragm
         frag.appendChild(currentList);
         currentList = null;
       }
+      // Fase 3 #117: Safe GFM callout blocks (`> [!NOTE]`, `> [!TIP]`, `> [!WARNING]`, `> [!IMPORTANT]`, `> [!CAUTION]`)
+      const calloutMatch = line.match(/^>\s+\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
+      if (calloutMatch && !currentQuote) {
+        const kind = calloutMatch[1].toLowerCase();
+        const labels: Record<string, string> = {
+          note: "ℹ Nota",
+          tip: "✦ Consejo",
+          important: "◆ Importante",
+          warning: "⚠ Aviso",
+          caution: "⛔ Precaución",
+        };
+        const aside = doc.createElement("aside");
+        aside.className = `md-callout callout-${kind}`;
+        const titleEl = doc.createElement("strong");
+        titleEl.className = "md-callout-title";
+        titleEl.textContent = labels[kind] ?? kind.toUpperCase();
+        aside.appendChild(titleEl);
+        if (calloutMatch[2]?.trim()) {
+          const p = doc.createElement("p");
+          appendInlineMarkdown(doc, p, calloutMatch[2].trim());
+          aside.appendChild(p);
+        }
+        while (i + 1 < lines.length && lines[i + 1].trim().startsWith("> ")) {
+          i += 1;
+          const p = doc.createElement("p");
+          appendInlineMarkdown(doc, p, lines[i].trim().slice(2));
+          aside.appendChild(p);
+        }
+        frag.appendChild(aside);
+        continue;
+      }
       if (!currentQuote) {
         currentQuote = doc.createElement("blockquote");
         currentQuote.className = "md-quote";
@@ -285,6 +316,40 @@ export function renderSearchableMarkdown(doc: Document, source: string): HTMLEle
   body.className = "md-document-body";
   body.appendChild(renderSafeMarkdown(doc, source));
 
+  // Fase 3 #116: Automatic sidebar Table of Contents (TOC) when document has > 3 headings
+  const headings = Array.from(body.querySelectorAll<HTMLElement>("h2, h3, h4"));
+  const layout = doc.createElement("div");
+  layout.className = headings.length > 3 ? "md-layout has-toc" : "md-layout";
+
+  if (headings.length > 3) {
+    const toc = doc.createElement("nav");
+    toc.className = "md-toc";
+    toc.setAttribute("aria-label", "Índice del documento");
+    const tocTitle = doc.createElement("strong");
+    tocTitle.className = "muted";
+    tocTitle.textContent = "Índice";
+    const ul = doc.createElement("ul");
+    headings.forEach((h, idx) => {
+      const hid = `md_h_${idx}`;
+      h.id = hid;
+      const li = doc.createElement("li");
+      li.className = `md-toc-lvl-${h.tagName.toLowerCase()}`;
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "md-toc-link";
+      btn.textContent = h.textContent ?? "";
+      btn.addEventListener("click", () => {
+        h.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      });
+      li.appendChild(btn);
+      ul.appendChild(li);
+    });
+    toc.append(tocTitle, ul);
+    layout.append(toc, body);
+  } else {
+    layout.appendChild(body);
+  }
+
   input.addEventListener("input", () => {
     const q = input.value.trim().toLowerCase();
     const children = Array.from(body.children) as HTMLElement[];
@@ -306,7 +371,7 @@ export function renderSearchableMarkdown(doc: Document, source: string): HTMLEle
     count.textContent = `${matches} coincidencia(s)`;
   });
 
-  wrap.append(bar, body);
+  wrap.append(bar, layout);
   return wrap;
 }
 
@@ -560,7 +625,20 @@ export function createMarkdownEditorControl(
   }
   toolbar.appendChild(modeGroup);
 
-  // #32 Fullscreen distraction-free toggle
+  // #32 Fullscreen distraction-free toggle + Fase 2 #68 Tab indent toggle
+  let tabIndentsEnabled = true;
+  const btnTabMode = doc.createElement("button");
+  btnTabMode.type = "button";
+  btnTabMode.className = "btn btn-sm";
+  btnTabMode.textContent = "Tab indenta";
+  btnTabMode.title = "Desactivar para usar Tab para mover el foco del teclado";
+  btnTabMode.setAttribute("aria-pressed", "true");
+  btnTabMode.addEventListener("click", () => {
+    tabIndentsEnabled = !tabIndentsEnabled;
+    btnTabMode.setAttribute("aria-pressed", tabIndentsEnabled ? "true" : "false");
+  });
+  toolbar.appendChild(btnTabMode);
+
   const btnFullscreen = doc.createElement("button");
   btnFullscreen.type = "button";
   btnFullscreen.className = "btn btn-sm";
@@ -576,6 +654,27 @@ export function createMarkdownEditorControl(
   });
   toolbar.appendChild(btnFullscreen);
 
+  const prefixSelectedLines = (kind: "ul" | "ol" | "quote") => {
+    const val = textarea.value;
+    const start = textarea.selectionStart ?? 0;
+    const end = textarea.selectionEnd ?? 0;
+    const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+    const lineEndRaw = val.indexOf("\n", end);
+    const lineEnd = lineEndRaw === -1 ? val.length : lineEndRaw;
+    const block = val.slice(lineStart, lineEnd);
+    const transformed = block
+      .split("\n")
+      .map((ln, idx) => {
+        if (kind === "ol") return `${idx + 1}. ${ln}`;
+        if (kind === "ul") return `- ${ln}`;
+        return `> ${ln}`;
+      })
+      .join("\n");
+    textarea.value = `${val.slice(0, lineStart)}${transformed}${val.slice(lineEnd)}`;
+    textarea.setSelectionRange(lineStart, lineStart + transformed.length);
+    onContentChanged();
+  };
+
   // #31 Synchronized scroll from textarea to preview in split mode
   textarea.addEventListener("scroll", () => {
     if (mode !== "split") return;
@@ -586,15 +685,91 @@ export function createMarkdownEditorControl(
     }
   });
 
-  // #33 Standard keyboard formatting shortcuts Ctrl+B, Ctrl+I, Ctrl+K (+ Escape exits fullscreen)
+  // #33 + Fase 2 #66 (Ctrl+Shift+7/8, Ctrl+>), #67 (Enter list continuation), #68 (Tab/Shift+Tab indent)
   textarea.addEventListener("keydown", (e: KeyboardEvent) => {
     if (e.key === "Escape" && wrap.classList.contains("is-fullscreen")) {
       e.preventDefault();
       setFullscreen(false);
       return;
     }
+
+    // Fase 2 #68: Tab / Shift+Tab indent & outdent when enabled
+    if (e.key === "Tab" && tabIndentsEnabled) {
+      e.preventDefault();
+      const val = textarea.value;
+      const start = textarea.selectionStart ?? 0;
+      const end = textarea.selectionEnd ?? 0;
+      const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+      const lineEndRaw = val.indexOf("\n", end);
+      const lineEnd = lineEndRaw === -1 ? val.length : lineEndRaw;
+      const lines = val.slice(lineStart, lineEnd).split("\n");
+      const updated = lines
+        .map((ln) => (e.shiftKey ? ln.replace(/^(\t| {1,2})/, "") : `  ${ln}`))
+        .join("\n");
+      textarea.value = `${val.slice(0, lineStart)}${updated}${val.slice(lineEnd)}`;
+      if (start === end) {
+        const delta = updated.length - (lineEnd - lineStart);
+        const nextPos = Math.max(lineStart, start + delta);
+        textarea.setSelectionRange(nextPos, nextPos);
+      } else {
+        textarea.setSelectionRange(lineStart, lineStart + updated.length);
+      }
+      onContentChanged();
+      return;
+    }
+
+    // Fase 2 #67: Auto-continue Markdown lists on Enter
+    if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+      const start = textarea.selectionStart ?? 0;
+      const end = textarea.selectionEnd ?? 0;
+      if (start === end) {
+        const val = textarea.value;
+        const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+        const currentLine = val.slice(lineStart, start);
+        const taskM = currentLine.match(/^(\s*)([-*])\s+\[[ xX]\]\s+(.*)$/);
+        const ulM = !taskM ? currentLine.match(/^(\s*)([-*])\s+(.*)$/) : null;
+        const olM = currentLine.match(/^(\s*)(\d+)\.\s+(.*)$/);
+
+        if (taskM || ulM || olM) {
+          e.preventDefault();
+          const contentAfterMarker = (taskM?.[3] ?? ulM?.[3] ?? olM?.[3] ?? "").trim();
+          if (!contentAfterMarker) {
+            // Empty list item -> exit list cleanly
+            textarea.value = `${val.slice(0, lineStart)}${val.slice(start)}`;
+            textarea.setSelectionRange(lineStart, lineStart);
+          } else {
+            let nextMarker = "";
+            if (taskM) nextMarker = `${taskM[1]}${taskM[2]} [ ] `;
+            else if (ulM) nextMarker = `${ulM[1]}${ulM[2]} `;
+            else if (olM) nextMarker = `${olM[1]}${Number(olM[2]) + 1}. `;
+            const insert = `\n${nextMarker}`;
+            textarea.value = `${val.slice(0, start)}${insert}${val.slice(end)}`;
+            const pos = start + insert.length;
+            textarea.setSelectionRange(pos, pos);
+          }
+          onContentChanged();
+          return;
+        }
+      }
+    }
+
     if (e.ctrlKey || e.metaKey) {
       const k = e.key.toLowerCase();
+      if (e.shiftKey && (e.key === "7" || e.code === "Digit7")) {
+        e.preventDefault();
+        prefixSelectedLines("ol");
+        return;
+      }
+      if (e.shiftKey && (e.key === "8" || e.code === "Digit8")) {
+        e.preventDefault();
+        prefixSelectedLines("ul");
+        return;
+      }
+      if (e.key === ">" || (e.shiftKey && e.key === ".")) {
+        e.preventDefault();
+        prefixSelectedLines("quote");
+        return;
+      }
       if (k === "b") {
         e.preventDefault();
         applyWrap("**", "**", "texto");
