@@ -15,9 +15,10 @@ use crate::backup::{
     attach_live_row_counts, check_latest_auto_backup_health, create_appbackup_for_profile,
     create_appbackup_with_options, delete_auto_backup_passphrase, diff_appbackups,
     export_all_module_profiles_backups, export_audit_readonly_bundle, get_auto_backup_passphrase,
-    inspect_appbackup, merge_profile_sqlite_tables, rekey_appbackup, restore_appbackup_for_profile,
-    restore_appbackup_selective, rotate_auto_backups, set_auto_backup_passphrase,
-    write_sha256_sidecar, BackupDiffReport, BackupInspection, BackupMetadata, RestoreSelection,
+    inspect_appbackup, list_backup_history, merge_profile_sqlite_tables, record_backup_history,
+    rekey_appbackup, restore_appbackup_for_profile, restore_appbackup_selective,
+    rotate_auto_backups, set_auto_backup_passphrase, write_sha256_sidecar, BackupDiffReport,
+    BackupHistoryEntry, BackupInspection, BackupMetadata, RestoreSelection,
 };
 use crate::bootstrap::{
     check_bootstrap_status, export_offline_pyodide_bundle, import_offline_pyodide_bundle,
@@ -25,16 +26,19 @@ use crate::bootstrap::{
 };
 use crate::broker::{CapabilityBroker, LaunchInfo};
 use crate::config::{
-    build_profiles_inventory_json, cleanup_stale_temp_files, clear_profile_net_cache,
-    compare_module_profiles_storage, compute_profile_storage_stats, create_profile, delete_profile,
+    build_profiles_inventory_json, clamp_window_state_to_monitors, cleanup_orphan_profile_dirs,
+    cleanup_stale_temp_files, clear_profile_net_cache, compare_module_profiles_storage,
+    compute_all_modules_disk_usage, compute_profile_storage_stats, create_profile, delete_profile,
     duplicate_profile_with_options, get_disk_free_bytes, mark_profile_backup_now, rename_profile,
     set_profile_archived, set_profile_offline, update_profile_color, update_profile_meta, AppPaths,
-    GlobalSettings, InstalledModuleRecord, PermissionsStore, PrintProfile, ProfileRecord,
-    ProfileStorageComparison, ProfileStorageStats, SidecarTrustLevel, WindowState,
+    GlobalSettings, InstalledModuleRecord, OrphanCleanupReport, PermissionsStore, PrintProfile,
+    ProfileRecord, ProfileStorageComparison, ProfileStorageStats, SidecarTrustLevel, WindowState,
     DEFAULT_PROFILE_ID, HOST_VERSION,
 };
 use crate::deeplink::{
-    create_app_shortcut_with_mode, parse_paltaforma_uri, register_os_scheme_handler, ParsedDeepLink,
+    check_scheme_handler_status, create_app_shortcut_with_mode, parse_kiosk_args,
+    parse_paltaforma_uri, register_os_scheme_handler, KioskLaunchConfig, ParsedDeepLink,
+    SchemeHandlerStatus,
 };
 use crate::error::{CapabilityRequest, CapabilityResponse, HostError};
 use crate::installer::{
@@ -55,31 +59,35 @@ use crate::plugins::files::{
     list_private_files_for_profile, read_private_file_for_profile,
     read_private_file_preview_for_profile, read_private_image_preview_for_profile,
     rename_granted_folder_for_profile, rename_private_file_for_profile,
-    resolve_granted_folder_path, revoke_granted_folder_for_profile, set_persistent_folder_readonly,
+    resolve_granted_folder_path, revoke_granted_folder_for_profile,
+    scan_broken_private_files_for_profile, set_persistent_folder_readonly, BrokenPrivateFile,
     PersistentFolderStatus, PrivateFileInfo,
 };
 use crate::plugins::host::UiEventSink;
 use crate::plugins::net::{
     check_auth_secret_configured, check_keychain_health, check_local_hosts_reachability,
     delete_auth_secret, invalidate_net_cache_for_host, network_diagnostics,
-    probe_host_connectivity, store_auth_secret, summarize_net_cache_by_host, HostConnectivityProbe,
-    HostNetStats, NetAuditEntry, NetCacheHostSummary, NetHostUsageEntry, OfflineQueueEntry,
+    probe_host_connectivity, read_persistent_net_audit, store_auth_secret,
+    summarize_net_cache_by_host, HostConnectivityProbe, HostNetStats, NetAuditEntry,
+    NetCacheHostSummary, NetHostUsageEntry, OfflineQueueEntry, RateLimitHostStatus,
 };
 use crate::plugins::sidecar::{
     ping_registered_sidecar, sha256_file_hex, SidecarRegistry, SidecarRegistryEntry,
 };
 use crate::plugins::sqlite::{
-    check_profile_foreign_keys, inspect_profile_table_stats, list_db_backups,
+    check_profile_foreign_keys, check_profile_wal_health, checkpoint_profile_wal_truncate,
+    explain_query_plan_readonly, inspect_profile_table_stats, list_db_backups,
     optimize_profile_databases, quick_check_profile_dbs, restore_db_backup, run_adhoc_readonly_sql,
-    AdhocReadOnlySqlResult, DbBackupEntry, SqliteTableStat,
+    AdhocReadOnlySqlResult, DbBackupEntry, ExplainPlanResult, SqliteTableStat, WalHealthEntry,
 };
 use crate::plugins::typst_pdf::{
     compile_platform_pdf, compile_to_temp_pdf, delete_profile_template,
     get_builtin_template_source, import_community_templates_pack, import_typst_package_from_zip,
     list_profile_templates, list_system_printers, list_template_history,
     list_verified_typst_packages, list_verified_typst_packages_detailed, preview_template_draft,
-    read_profile_template, restore_template_version, save_profile_template, ExportPdfOptions,
-    PrinterInfo, TypstTemplateInfo, TypstTemplateVersion, VerifiedTypstPackageStatus,
+    prune_unused_typst_packages, read_profile_template, restore_template_version,
+    reverify_all_typst_packages, save_profile_template, ExportPdfOptions, PrinterInfo,
+    TypstTemplateInfo, TypstTemplateVersion, VerifiedTypstPackageStatus,
 };
 use crate::plugins::DialogProvider;
 use crate::registry::{verify_signed_registry, RegistryIndex};
@@ -233,6 +241,11 @@ pub struct HostState {
     pub pending_deeplink: Mutex<Option<ParsedDeepLink>>,
     pub pending_open_file: Mutex<Option<String>>,
     pub previous_crash_session: Mutex<Option<Value>>,
+    // Fase 9 (#402, #408, #443, #444)
+    pub kiosk_launch: Mutex<Option<KioskLaunchConfig>>,
+    pub settings_recovered: Mutex<bool>,
+    pub tray_update_version: Mutex<Option<String>>,
+    pub last_window_save_at: Mutex<std::time::Instant>,
 }
 
 #[tauri::command]
@@ -1167,6 +1180,27 @@ async fn create_backup_dialog(
             let _ = write_sha256_sidecar(&dest_c);
         }
         let _ = mark_profile_backup_now(&paths, &mod_id_c, &pid_c);
+        // Fase 9 #421: Record backup operation in per-profile local history
+        let size_bytes = std::fs::metadata(&dest_c).map(|mt| mt.len()).unwrap_or(0);
+        let file_name = dest_c
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("respaldo.appbackup")
+            .to_string();
+        let _ = record_backup_history(
+            &paths,
+            &mod_id_c,
+            &pid_c,
+            BackupHistoryEntry {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                action: "export".to_string(),
+                profile_id: pid_c.clone(),
+                encrypted: pass.is_some(),
+                size_bytes,
+                comment: clean_comment.clone(),
+                file_name,
+            },
+        );
         Ok::<BackupMetadata, HostError>(m)
     })
     .await
@@ -1570,14 +1604,29 @@ async fn restore_backup_from_path(
     let pid_c = target_pid.clone();
     let sel = selection.unwrap_or_default();
     let meta = tokio::task::spawn_blocking(move || {
-        restore_appbackup_selective(
+        let bp = PathBuf::from(&backup_path);
+        let size_bytes = std::fs::metadata(&bp).map(|mt| mt.len()).unwrap_or(0);
+        let file_name = bp
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("respaldo.appbackup")
+            .to_string();
+        let m = restore_appbackup_selective(&paths, &module_id, &pid_c, &bp, pass.as_deref(), sel)?;
+        let _ = record_backup_history(
             &paths,
             &module_id,
             &pid_c,
-            &PathBuf::from(backup_path),
-            pass.as_deref(),
-            sel,
-        )
+            BackupHistoryEntry {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                action: "restore".to_string(),
+                profile_id: pid_c.clone(),
+                encrypted: pass.is_some(),
+                size_bytes,
+                comment: m.comment.clone(),
+                file_name,
+            },
+        );
+        Ok::<BackupMetadata, HostError>(m)
     })
     .await
     .map_err(|_| HostError::backend("Error al restaurar respaldo."))??;
@@ -3618,6 +3667,296 @@ async fn export_privacy_statement_dialog(
     Ok(true)
 }
 
+// ===== Fase 9 QoL (#401–#445): Proactive Diagnostics, Local Telemetry & Stability =====
+
+#[tauri::command]
+fn check_system_health_cmd(state: State<'_, HostState>) -> Value {
+    let paths = &state.broker.paths;
+    let boot = check_bootstrap_status(paths, &state.runtime_lock);
+    let runtime_ok = boot.ready;
+    let free_mb = get_disk_free_bytes(&paths.root).map(|b| b / (1024 * 1024));
+    let disk_ok = free_mb.map(|mb| mb >= 300).unwrap_or(true);
+    let offline = state.broker.is_offline_mode();
+    let kc = check_keychain_health();
+    let keychain_ok = kc
+        .get("available")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let scheme = check_scheme_handler_status();
+    let gs = GlobalSettings::load_or_default(&paths.settings_path());
+    let overall_ok = runtime_ok && disk_ok;
+    json!({
+        "overall_ok": overall_ok,
+        "host_version": HOST_VERSION,
+        "checks": [
+            {
+                "id": "runtime",
+                "label": "Runtime Pyodide",
+                "status": if runtime_ok { "ok" } else { "error" },
+                "detail": if runtime_ok { "Listo y verificado localmente." } else { "Pendiente de descarga inicial o incompleto." },
+            },
+            {
+                "id": "disk",
+                "label": "Espacio en disco",
+                "status": if disk_ok { "ok" } else { "warn" },
+                "detail": free_mb.map(|mb| format!("{mb} MB libres en la carpeta de datos.")).unwrap_or_else(|| "No se pudo consultar el espacio libre.".to_string()),
+            },
+            {
+                "id": "network",
+                "label": "Estado de red",
+                "status": if offline { "warn" } else { "ok" },
+                "detail": if offline { "Modo sin conexión activado manualmente." } else { "Conectividad disponible según permisos de cada app." },
+            },
+            {
+                "id": "keychain",
+                "label": "Llavero del SO",
+                "status": if keychain_ok { "ok" } else { "warn" },
+                "detail": kc.get("message").and_then(|v| v.as_str()).unwrap_or("Sin información."),
+            },
+            {
+                "id": "tray_and_scheme",
+                "label": "Bandeja y enlaces paltaforma://",
+                "status": if scheme.registered && scheme.exec_matches { "ok" } else { "warn" },
+                "detail": format!("{} · Minimizar a bandeja: {}.", scheme.detail, if gs.minimize_to_tray { "activo" } else { "desactivado" }),
+            }
+        ]
+    })
+}
+
+#[tauri::command]
+fn get_startup_kiosk_args(state: State<'_, HostState>) -> Option<KioskLaunchConfig> {
+    state.kiosk_launch.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn take_settings_recovered_notice(state: State<'_, HostState>) -> bool {
+    let mut g = state.settings_recovered.lock().unwrap();
+    let v = *g;
+    *g = false;
+    v
+}
+
+#[tauri::command]
+async fn export_global_settings_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+) -> Result<bool, HostError> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Exportar preferencias de paltaforma (sin rutas privadas)")
+        .set_file_name("paltaforma-settings-portable.json")
+        .add_filter("JSON", &["json"])
+        .save_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(false);
+    };
+    let dest =
+        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Ruta inválida."))?;
+    let gs = GlobalSettings::load_or_default(&state.broker.paths.settings_path());
+    let portable = gs.to_portable_sanitized();
+    let bytes = serde_json::to_vec_pretty(&portable)
+        .map_err(|_| HostError::backend("No se pudo serializar settings.json."))?;
+    crate::plugins::write_file_atomic(&dest, &bytes)?;
+    state
+        .broker
+        .ui_sink
+        .emit_file_exported("host", "Preferencias portables exportadas", &dest);
+    Ok(true)
+}
+
+#[tauri::command]
+async fn import_global_settings_dialog(
+    app: AppHandle,
+    state: State<'_, HostState>,
+) -> Result<Option<GlobalSettings>, HostError> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Importar preferencias portables de paltaforma (.json)")
+        .add_filter("JSON", &["json"])
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+    let Some(fp) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let src =
+        file_path_to_pathbuf(fp).ok_or_else(|| HostError::invalid_params("Ruta inválida."))?;
+    let raw = std::fs::read_to_string(&src)
+        .map_err(|_| HostError::not_found("No se pudo leer el archivo seleccionado."))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|_| HostError::invalid_params("El archivo no es un JSON válido."))?;
+    let spath = state.broker.paths.settings_path();
+    let mut gs = GlobalSettings::load_or_default(&spath);
+    gs.merge_portable_import(&val)?;
+    gs.save(&spath)?;
+    state.broker.set_offline_mode(gs.offline_mode);
+    rebuild_tray_menu(&app);
+    Ok(Some(gs))
+}
+
+#[tauri::command]
+fn compute_all_modules_disk_usage_cmd(
+    state: State<'_, HostState>,
+) -> std::collections::BTreeMap<String, u64> {
+    compute_all_modules_disk_usage(&state.broker.paths)
+}
+
+#[tauri::command]
+fn open_app_data_folder_support_cmd(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    module_id: Option<String>,
+) -> Result<(), HostError> {
+    let target = if let Some(mid) = module_id.filter(|s| !s.trim().is_empty()) {
+        crate::manifest::validate_module_id(&mid)?;
+        state.broker.paths.module_root(&mid)
+    } else {
+        state.broker.paths.root.clone()
+    };
+    std::fs::create_dir_all(&target)
+        .map_err(|_| HostError::backend("No se pudo preparar la carpeta de datos."))?;
+    app.opener()
+        .open_path(target.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| {
+            HostError::backend(format!("No se pudo abrir la carpeta en el explorador: {e}"))
+        })?;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_tray_update_available(
+    app: AppHandle,
+    state: State<'_, HostState>,
+    latest_version: Option<String>,
+) {
+    *state.tray_update_version.lock().unwrap() = latest_version;
+    rebuild_tray_menu(&app);
+}
+
+#[tauri::command]
+fn check_deeplink_scheme_status() -> SchemeHandlerStatus {
+    check_scheme_handler_status()
+}
+
+#[tauri::command]
+fn list_backup_history_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Vec<BackupHistoryEntry>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    list_backup_history(&state.broker.paths, &module_id, &pid)
+}
+
+#[tauri::command]
+fn check_profile_wal_health_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Vec<WalHealthEntry>, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    check_profile_wal_health(&state.broker.paths, &module_id, &pid)
+}
+
+#[tauri::command]
+fn checkpoint_profile_wal_truncate_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Result<Value, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    checkpoint_profile_wal_truncate(&state.broker.paths, &module_id, &pid)
+}
+
+#[tauri::command]
+fn explain_profile_sql_plan_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    db_alias: String,
+    sql: String,
+) -> Result<ExplainPlanResult, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    explain_query_plan_readonly(&state.broker.paths, &module_id, &pid, &db_alias, &sql)
+}
+
+#[tauri::command]
+fn cleanup_orphan_profile_dirs_cmd(
+    state: State<'_, HostState>,
+) -> Result<OrphanCleanupReport, HostError> {
+    cleanup_orphan_profile_dirs(&state.broker.paths)
+}
+
+#[tauri::command]
+fn reverify_all_typst_packages_cmd(state: State<'_, HostState>) -> Value {
+    reverify_all_typst_packages(&state.broker.paths)
+}
+
+#[tauri::command]
+fn prune_unused_typst_packages_cmd(state: State<'_, HostState>) -> Result<Value, HostError> {
+    prune_unused_typst_packages(&state.broker.paths)
+}
+
+#[tauri::command]
+fn scan_broken_private_files_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Vec<BrokenPrivateFile> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    scan_broken_private_files_for_profile(&state.broker.paths, &module_id, &pid)
+}
+
+#[tauri::command]
+fn get_persistent_net_audit_cmd(
+    state: State<'_, HostState>,
+    module_id: Option<String>,
+) -> Vec<NetAuditEntry> {
+    read_persistent_net_audit(&state.broker.paths, module_id.as_deref())
+}
+
+#[tauri::command]
+fn get_net_rate_limit_status_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+) -> Vec<RateLimitHostStatus> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    state
+        .broker
+        .net_limiter
+        .rate_limit_statuses(&module_id, &pid)
+}
+
+#[tauri::command]
+fn record_app_stability_incident_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    kind: String, // "crash" | "timeout"
+) -> Result<GlobalSettings, HostError> {
+    let spath = state.broker.paths.settings_path();
+    let mut gs = GlobalSettings::load_or_default(&spath);
+    let entry = gs.stability_telemetry.entry(module_id.clone()).or_default();
+    if kind == "timeout" {
+        entry.timeouts = entry.timeouts.saturating_add(1);
+    } else {
+        entry.crashes = entry.crashes.saturating_add(1);
+    }
+    entry.last_incident_at = Some(chrono::Utc::now().to_rfc3339());
+    gs.save(&spath)?;
+    log_event(
+        &state.broker.paths,
+        "warn",
+        "stability",
+        &format!("Incidente local ({kind}) registrado para {module_id}"),
+    );
+    Ok(gs)
+}
+
 fn focus_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -3670,6 +4009,20 @@ fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
         .item(&lock_item)
         .item(&dnd_item)
         .item(&offline_item);
+
+    // Fase 9 #408: Discreetly surface available host update in the System Tray menu
+    if let Some(state) = app.try_state::<HostState>() {
+        if let Some(ver) = state.tray_update_version.lock().unwrap().clone() {
+            if let Ok(upd_item) = MenuItemBuilder::with_id(
+                "host_update_info",
+                format!("Actualización disponible: paltaforma v{ver}"),
+            )
+            .build(app)
+            {
+                builder = builder.item(&upd_item);
+            }
+        }
+    }
 
     // QoL #16, Fase 2 #60 & #91: Dynamic list of active app instances + Recent sessions in System Tray
     if let Some(state) = app.try_state::<HostState>() {
@@ -3755,7 +4108,7 @@ fn setup_system_tray(app: &AppHandle) {
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
             match id {
-                "show" => focus_main_window(app),
+                "show" | "host_update_info" => focus_main_window(app),
                 "palette" => {
                     focus_main_window(app);
                     let _ = app.emit("paltaforma://open-palette", json!({}));
@@ -3957,7 +4310,10 @@ pub fn run() {
                     && PathBuf::from(a).is_file()
             });
             // Fase 2 #59: Start minimized to System Tray when launched with `--minimized`
-            let start_minimized = std::env::args().skip(1).any(|a| a == "--minimized");
+            let cli_args: Vec<String> = std::env::args().skip(1).collect();
+            let start_minimized = cli_args.iter().any(|a| a == "--minimized");
+            // Fase 9 #402: Single-app Kiosk mode via `--app <id> [--profile <pid>]`
+            let kiosk_launch = parse_kiosk_args(&cli_args);
 
             // Fase 2 #93: Detect unexpected prior shutdown via crash sentinel (`config/running.lock`)
             let sentinel_path = paths.crash_sentinel_path();
@@ -3983,19 +4339,43 @@ pub fn run() {
             let ui_sink = Arc::new(TauriUiSink {
                 app: app.handle().clone(),
             });
-            let settings = GlobalSettings::load_or_default(&paths.settings_path());
+            let (settings, was_settings_recovered) =
+                GlobalSettings::load_with_recovery(&paths.settings_path());
+            if was_settings_recovered {
+                log_event(
+                    &paths,
+                    "warn",
+                    "settings",
+                    "settings.json estaba corrupto: se respaldó como settings.json.bak y se regeneraron defaults.",
+                );
+            }
             if let (Some(win), Some(ws)) = (app.get_webview_window("main"), settings.window_state) {
-                if ws.width >= 800 && ws.height >= 560 && ws.width <= 7680 && ws.height <= 4320 {
+                // Fase 9 #445: Validate saved WindowState against currently connected monitors
+                let monitors: Vec<(i32, i32, u32, u32)> = win
+                    .available_monitors()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| {
+                        let pos = m.position();
+                        let sz = m.size();
+                        (pos.x, pos.y, sz.width, sz.height)
+                    })
+                    .collect();
+                let safe_ws = clamp_window_state_to_monitors(&ws, &monitors);
+                if safe_ws.width >= 800
+                    && safe_ws.height >= 560
+                    && safe_ws.width <= 7680
+                    && safe_ws.height <= 4320
+                {
                     let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
-                        ws.width, ws.height,
+                        safe_ws.width,
+                        safe_ws.height,
                     )));
                 }
-                if let (Some(x), Some(y)) = (ws.x, ws.y) {
-                    if (-4000..=8000).contains(&x) && (-4000..=8000).contains(&y) {
-                        let _ = win.set_position(tauri::Position::Physical(
-                            tauri::PhysicalPosition::new(x, y),
-                        ));
-                    }
+                if let (Some(x), Some(y)) = (safe_ws.x, safe_ws.y) {
+                    let _ = win.set_position(tauri::Position::Physical(
+                        tauri::PhysicalPosition::new(x, y),
+                    ));
                 }
             }
             if start_minimized {
@@ -4020,12 +4400,46 @@ pub fn run() {
                 pending_deeplink: Mutex::new(initial_deeplink),
                 pending_open_file: Mutex::new(initial_open_file),
                 previous_crash_session: Mutex::new(previous_crash_session),
+                kiosk_launch: Mutex::new(kiosk_launch),
+                settings_recovered: Mutex::new(was_settings_recovered),
+                tray_update_version: Mutex::new(None),
+                last_window_save_at: Mutex::new(
+                    std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(10))
+                        .unwrap_or_else(std::time::Instant::now),
+                ),
             });
 
             setup_system_tray(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
+            // Fase 9 #444: Debounced persistence of window size & position on move/resize (every >= 2s)
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_)
+            ) {
+                if let Some(state) = window.try_state::<HostState>() {
+                    let mut last = state.last_window_save_at.lock().unwrap();
+                    if last.elapsed() >= std::time::Duration::from_secs(2) {
+                        *last = std::time::Instant::now();
+                        drop(last);
+                        if let (Ok(size), pos_res) = (window.inner_size(), window.outer_position()) {
+                            if size.width >= 800 && size.height >= 560 {
+                                let path = state.broker.paths.settings_path();
+                                let mut s = GlobalSettings::load_or_default(&path);
+                                s.window_state = Some(WindowState {
+                                    width: size.width,
+                                    height: size.height,
+                                    x: pos_res.as_ref().ok().map(|p| p.x),
+                                    y: pos_res.as_ref().ok().map(|p| p.y),
+                                });
+                                let _ = s.save(&path);
+                            }
+                        }
+                    }
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<HostState>();
                 let path = state.broker.paths.settings_path();
@@ -4263,6 +4677,26 @@ pub fn run() {
             check_profile_foreign_keys_cmd,
             export_audit_bundle_dialog,
             export_privacy_statement_dialog,
+            check_system_health_cmd,
+            get_startup_kiosk_args,
+            take_settings_recovered_notice,
+            export_global_settings_dialog,
+            import_global_settings_dialog,
+            compute_all_modules_disk_usage_cmd,
+            open_app_data_folder_support_cmd,
+            set_tray_update_available,
+            check_deeplink_scheme_status,
+            list_backup_history_cmd,
+            check_profile_wal_health_cmd,
+            checkpoint_profile_wal_truncate_cmd,
+            explain_profile_sql_plan_cmd,
+            cleanup_orphan_profile_dirs_cmd,
+            reverify_all_typst_packages_cmd,
+            prune_unused_typst_packages_cmd,
+            scan_broken_private_files_cmd,
+            get_persistent_net_audit_cmd,
+            get_net_rate_limit_status_cmd,
+            record_app_stability_incident_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar paltaforma");

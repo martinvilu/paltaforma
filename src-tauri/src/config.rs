@@ -298,6 +298,23 @@ pub struct GlobalSettings {
     pub muted_toast_categories: Vec<String>,
     #[serde(default)]
     pub credential_notes: BTreeMap<String, CredentialNote>,
+    // Fase 9 QoL (#412, #436, #442)
+    #[serde(default)]
+    pub persist_encrypted_drafts: bool,
+    #[serde(default)]
+    pub persist_net_audit_7d: bool,
+    #[serde(default)]
+    pub stability_telemetry: BTreeMap<String, AppStabilityEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AppStabilityEntry {
+    #[serde(default)]
+    pub crashes: u32,
+    #[serde(default)]
+    pub timeouts: u32,
+    #[serde(default)]
+    pub last_incident_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -432,18 +449,200 @@ impl Default for GlobalSettings {
             toast_duration_mode: default_toast_duration_mode(),
             muted_toast_categories: Vec::new(),
             credential_notes: BTreeMap::new(),
+            persist_encrypted_drafts: false,
+            persist_net_audit_7d: false,
+            stability_telemetry: BTreeMap::new(),
         }
     }
 }
 
 impl GlobalSettings {
-    pub fn load_or_default(path: &Path) -> Self {
-        let mut s: Self = fs::read_to_string(path)
+    /// Fase 9 #443: Loads `settings.json`; if corrupt, backs it up to `settings.json.bak`
+    /// and regenerates sanitized defaults, returning `(settings, true)`.
+    pub fn load_with_recovery(path: &Path) -> (Self, bool) {
+        if !path.is_file() {
+            let mut s = Self::default();
+            s.sanitize();
+            return (s, false);
+        }
+        match fs::read_to_string(path)
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        s.sanitize();
-        s
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+        {
+            Some(mut s) => {
+                s.sanitize();
+                (s, false)
+            }
+            None => {
+                let bak = path.with_extension("json.bak");
+                let _ = fs::copy(path, &bak);
+                let mut s = Self::default();
+                s.sanitize();
+                let _ = s.save(path);
+                (s, true)
+            }
+        }
+    }
+
+    pub fn load_or_default(path: &Path) -> Self {
+        Self::load_with_recovery(path).0
+    }
+
+    /// Fase 9 #403: Exports portable host preferences excluding private local paths & secrets metadata.
+    pub fn to_portable_sanitized(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "paltaforma.settings.portable/v1",
+            "host_version": HOST_VERSION,
+            "theme": self.theme,
+            "locale": self.locale,
+            "default_paper": self.default_paper,
+            "idle_suspend_minutes": self.idle_suspend_minutes,
+            "max_warm_workers": self.max_warm_workers,
+            "density": self.density,
+            "font_scale": self.font_scale,
+            "minimize_to_tray": self.minimize_to_tray,
+            "backup_reminder_days": self.backup_reminder_days,
+            "auto_backup_interval_days": self.auto_backup_interval_days,
+            "offline_mode": self.offline_mode,
+            "prewarm_worker": self.prewarm_worker,
+            "launcher_view_mode": self.launcher_view_mode,
+            "open_last_app_on_start": self.open_last_app_on_start,
+            "high_contrast": self.high_contrast,
+            "custom_shortcuts": self.custom_shortcuts,
+            "screen_lock_minutes": self.screen_lock_minutes,
+            "low_memory_mode": self.low_memory_mode,
+            "launcher_sort": self.launcher_sort,
+            "do_not_disturb": self.do_not_disturb,
+            "auto_backup_retention": self.auto_backup_retention,
+            "line_height_scale": self.line_height_scale,
+            "font_family": self.font_family,
+            "accent_theme": self.accent_theme,
+            "number_format_locale": self.number_format_locale,
+            "currency_code": self.currency_code,
+            "week_starts_on": self.week_starts_on,
+            "vim_navigation": self.vim_navigation,
+            "strict_privacy_confirm": self.strict_privacy_confirm,
+            "toast_duration_mode": self.toast_duration_mode,
+            "persist_encrypted_drafts": self.persist_encrypted_drafts,
+            "persist_net_audit_7d": self.persist_net_audit_7d,
+        })
+    }
+
+    /// Fase 9 #403: Applies portable host preferences from an imported JSON without overwriting local paths.
+    pub fn merge_portable_import(&mut self, v: &serde_json::Value) -> HostResult<()> {
+        let obj = v.as_object().ok_or_else(|| {
+            HostError::invalid_params("El archivo de preferencias no es un objeto JSON válido.")
+        })?;
+        if let Some(s) = obj.get("theme").and_then(|x| x.as_str()) {
+            self.theme = s.to_string();
+        }
+        if let Some(s) = obj.get("locale").and_then(|x| x.as_str()) {
+            self.locale = s.to_string();
+        }
+        if let Some(s) = obj.get("default_paper").and_then(|x| x.as_str()) {
+            self.default_paper = s.to_string();
+        }
+        if let Some(n) = obj.get("idle_suspend_minutes").and_then(|x| x.as_u64()) {
+            self.idle_suspend_minutes = n as u32;
+        }
+        if let Some(n) = obj.get("max_warm_workers").and_then(|x| x.as_u64()) {
+            self.max_warm_workers = n as u32;
+        }
+        if let Some(s) = obj.get("density").and_then(|x| x.as_str()) {
+            self.density = s.to_string();
+        }
+        if let Some(n) = obj.get("font_scale").and_then(|x| x.as_u64()) {
+            self.font_scale = n as u32;
+        }
+        if let Some(b) = obj.get("minimize_to_tray").and_then(|x| x.as_bool()) {
+            self.minimize_to_tray = b;
+        }
+        if let Some(n) = obj.get("backup_reminder_days").and_then(|x| x.as_u64()) {
+            self.backup_reminder_days = n as u32;
+        }
+        if let Some(n) = obj
+            .get("auto_backup_interval_days")
+            .and_then(|x| x.as_u64())
+        {
+            self.auto_backup_interval_days = n as u32;
+        }
+        if let Some(b) = obj.get("offline_mode").and_then(|x| x.as_bool()) {
+            self.offline_mode = b;
+        }
+        if let Some(b) = obj.get("prewarm_worker").and_then(|x| x.as_bool()) {
+            self.prewarm_worker = b;
+        }
+        if let Some(s) = obj.get("launcher_view_mode").and_then(|x| x.as_str()) {
+            self.launcher_view_mode = s.to_string();
+        }
+        if let Some(b) = obj.get("open_last_app_on_start").and_then(|x| x.as_bool()) {
+            self.open_last_app_on_start = b;
+        }
+        if let Some(b) = obj.get("high_contrast").and_then(|x| x.as_bool()) {
+            self.high_contrast = b;
+        }
+        if let Some(map) = obj.get("custom_shortcuts").and_then(|x| x.as_object()) {
+            let mut next = BTreeMap::new();
+            for (k, val) in map {
+                if let Some(vs) = val.as_str() {
+                    next.insert(k.clone(), vs.to_string());
+                }
+            }
+            self.custom_shortcuts = next;
+        }
+        if let Some(n) = obj.get("screen_lock_minutes").and_then(|x| x.as_u64()) {
+            self.screen_lock_minutes = n as u32;
+        }
+        if let Some(b) = obj.get("low_memory_mode").and_then(|x| x.as_bool()) {
+            self.low_memory_mode = b;
+        }
+        if let Some(s) = obj.get("launcher_sort").and_then(|x| x.as_str()) {
+            self.launcher_sort = s.to_string();
+        }
+        if let Some(b) = obj.get("do_not_disturb").and_then(|x| x.as_bool()) {
+            self.do_not_disturb = b;
+        }
+        if let Some(n) = obj.get("auto_backup_retention").and_then(|x| x.as_u64()) {
+            self.auto_backup_retention = n as u8;
+        }
+        if let Some(s) = obj.get("line_height_scale").and_then(|x| x.as_str()) {
+            self.line_height_scale = s.to_string();
+        }
+        if let Some(s) = obj.get("font_family").and_then(|x| x.as_str()) {
+            self.font_family = s.to_string();
+        }
+        if let Some(s) = obj.get("accent_theme").and_then(|x| x.as_str()) {
+            self.accent_theme = s.to_string();
+        }
+        if let Some(s) = obj.get("number_format_locale").and_then(|x| x.as_str()) {
+            self.number_format_locale = s.to_string();
+        }
+        if let Some(s) = obj.get("currency_code").and_then(|x| x.as_str()) {
+            self.currency_code = s.to_string();
+        }
+        if let Some(n) = obj.get("week_starts_on").and_then(|x| x.as_u64()) {
+            self.week_starts_on = n as u8;
+        }
+        if let Some(b) = obj.get("vim_navigation").and_then(|x| x.as_bool()) {
+            self.vim_navigation = b;
+        }
+        if let Some(b) = obj.get("strict_privacy_confirm").and_then(|x| x.as_bool()) {
+            self.strict_privacy_confirm = b;
+        }
+        if let Some(s) = obj.get("toast_duration_mode").and_then(|x| x.as_str()) {
+            self.toast_duration_mode = s.to_string();
+        }
+        if let Some(b) = obj
+            .get("persist_encrypted_drafts")
+            .and_then(|x| x.as_bool())
+        {
+            self.persist_encrypted_drafts = b;
+        }
+        if let Some(b) = obj.get("persist_net_audit_7d").and_then(|x| x.as_bool()) {
+            self.persist_net_audit_7d = b;
+        }
+        self.sanitize();
+        Ok(())
     }
 
     pub fn sanitize(&mut self) {
@@ -476,7 +675,7 @@ impl GlobalSettings {
         }
         if !matches!(
             self.launcher_sort.as_str(),
-            "recent" | "most_used" | "alpha"
+            "recent" | "most_used" | "alpha" | "disk_size"
         ) {
             self.launcher_sort = "recent".to_string();
         }
@@ -1869,6 +2068,115 @@ pub fn delete_profile(paths: &AppPaths, module_id: &str, profile_id: &str) -> Ho
     Ok(())
 }
 
+/// Fase 9 #404: Computes total disk usage (in bytes) per installed module across package + profiles.
+pub fn compute_all_modules_disk_usage(paths: &AppPaths) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    let Ok(store) = PermissionsStore::load(&paths.permissions_path()) else {
+        return out;
+    };
+    for mod_id in store.modules.keys() {
+        let bytes = dir_tree_bytes(&paths.module_root(mod_id));
+        out.insert(mod_id.clone(), bytes);
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OrphanCleanupReport {
+    pub removed_profiles: usize,
+    pub freed_bytes: u64,
+    pub details: Vec<String>,
+}
+
+/// Fase 9 #425: Scans `modules/<id>/profiles/` and removes orphaned profile directories
+/// (and their `.db` files) that are no longer registered in `permissions.json`.
+pub fn cleanup_orphan_profile_dirs(paths: &AppPaths) -> HostResult<OrphanCleanupReport> {
+    let store = PermissionsStore::load(&paths.permissions_path())?;
+    let mut report = OrphanCleanupReport::default();
+    let modules_root = paths.modules_dir();
+    if !modules_root.is_dir() {
+        return Ok(report);
+    }
+    for (mod_id, rec) in &store.modules {
+        let profs_root = paths.module_root(mod_id).join("profiles");
+        let Ok(entries) = fs::read_dir(&profs_root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(pid) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if pid == DEFAULT_PROFILE_ID || rec.profiles.contains_key(pid) {
+                continue;
+            }
+            let sz = dir_tree_bytes(&p);
+            if fs::remove_dir_all(&p).is_ok() {
+                report.removed_profiles += 1;
+                report.freed_bytes += sz;
+                report.details.push(format!("{mod_id}/{pid} ({sz} B)"));
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Fase 9 #445: Validates saved `WindowState` against connected monitors `(x, y, width, height)`.
+/// If the saved origin is outside every connected monitor (e.g. disconnected external display),
+/// relocates the window cleanly onto the primary monitor.
+pub fn clamp_window_state_to_monitors(
+    ws: &WindowState,
+    monitors: &[(i32, i32, u32, u32)],
+) -> WindowState {
+    if monitors.is_empty() {
+        return ws.clone();
+    }
+    let primary = monitors[0];
+    let width = ws.width.clamp(800, primary.2.max(800));
+    let height = ws.height.clamp(560, primary.3.max(560));
+
+    let (Some(wx), Some(wy)) = (ws.x, ws.y) else {
+        return WindowState {
+            width,
+            height,
+            x: None,
+            y: None,
+        };
+    };
+
+    // Check if the window titlebar region intersects any connected monitor
+    let visible = monitors.iter().any(|&(mx, my, mw, mh)| {
+        let right = mx.saturating_add(mw as i32);
+        let bottom = my.saturating_add(mh as i32);
+        wx >= mx.saturating_sub((width as i32) / 2)
+            && wx <= right.saturating_sub(120)
+            && wy >= my
+            && wy <= bottom.saturating_sub(80)
+    });
+
+    if visible {
+        WindowState {
+            width,
+            height,
+            x: Some(wx),
+            y: Some(wy),
+        }
+    } else {
+        // Relocate centered on the primary monitor
+        let nx = primary.0 + ((primary.2.saturating_sub(width)) / 2) as i32;
+        let ny = primary.1 + ((primary.3.saturating_sub(height)) / 2) as i32;
+        WindowState {
+            width,
+            height,
+            x: Some(nx),
+            y: Some(ny),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2016,5 +2324,95 @@ mod tests {
         assert!(gs.should_run_scheduled_backup(now));
         gs.auto_backup_last_scheduled_date = Some(now.format("%Y-%m-%d").to_string());
         assert!(!gs.should_run_scheduled_backup(now));
+    }
+
+    #[test]
+    fn fase9_settings_recovery_portable_disk_usage_orphans_and_multimonitor() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+
+        // #443: Corrupt settings.json is backed up to .json.bak and regenerated
+        let sp = paths.settings_path();
+        fs::write(&sp, "{not valid json!!!").unwrap();
+        let (recovered, was_corrupt) = GlobalSettings::load_with_recovery(&sp);
+        assert!(was_corrupt);
+        assert_eq!(recovered.locale, "es-AR");
+        assert!(sp.with_extension("json.bak").is_file());
+
+        // #403: Portable export omits local paths & imports cleanly
+        let gs = GlobalSettings {
+            theme: "sepia".into(),
+            auto_backup_dir: Some("/secret/local/path".into()),
+            ..GlobalSettings::default()
+        };
+        let exported = gs.to_portable_sanitized();
+        assert!(exported.get("auto_backup_dir").is_none());
+        let mut gs2 = GlobalSettings {
+            auto_backup_dir: Some("/keep/mine".into()),
+            ..GlobalSettings::default()
+        };
+        gs2.merge_portable_import(&exported).unwrap();
+        assert_eq!(gs2.theme, "sepia");
+        assert_eq!(gs2.auto_backup_dir.as_deref(), Some("/keep/mine"));
+
+        // #404 & #425: Module disk usage + orphan profile directory cleanup
+        let mod_id = "org.ejemplo.f9";
+        let mut store = PermissionsStore::default();
+        store.modules.insert(
+            mod_id.to_string(),
+            InstalledModuleRecord {
+                module_id: mod_id.to_string(),
+                name: "F9".to_string(),
+                summary: String::new(),
+                category: Some("General".to_string()),
+                keywords: Vec::new(),
+                version: "1.0.0".to_string(),
+                entry: "main.py".to_string(),
+                ui_mode: "declarative".to_string(),
+                iframe_entry: None,
+                icon: None,
+                dependencies: Vec::new(),
+                supports_profiles: true,
+                profiles: default_profiles_map(),
+                installed_at: "2026-01-01T00:00:00Z".to_string(),
+                granted_scopes: GrantedScopes::default(),
+                exchange_feeds: Default::default(),
+            },
+        );
+        store.save(&paths.permissions_path()).unwrap();
+
+        let live_db = paths
+            .profile_db_dir(mod_id, DEFAULT_PROFILE_ID)
+            .join("main.db");
+        fs::create_dir_all(live_db.parent().unwrap()).unwrap();
+        fs::write(&live_db, vec![1u8; 2048]).unwrap();
+
+        let orphan_db = paths
+            .profile_db_dir(mod_id, "viejo_borrado")
+            .join("orphan.db");
+        fs::create_dir_all(orphan_db.parent().unwrap()).unwrap();
+        fs::write(&orphan_db, vec![2u8; 4096]).unwrap();
+
+        let usage = compute_all_modules_disk_usage(&paths);
+        assert!(usage.get(mod_id).copied().unwrap_or(0) >= 6144);
+
+        let cleaned = cleanup_orphan_profile_dirs(&paths).unwrap();
+        assert_eq!(cleaned.removed_profiles, 1);
+        assert!(cleaned.freed_bytes >= 4096);
+        assert!(!paths.profile_dir(mod_id, "viejo_borrado").exists());
+        assert!(live_db.is_file());
+
+        // #445: Multi-monitor window state validation clamps disconnected secondary monitor
+        let monitors = vec![(0, 0, 1920, 1080)];
+        let offscreen = WindowState {
+            width: 1200,
+            height: 800,
+            x: Some(2500),
+            y: Some(200),
+        };
+        let clamped = clamp_window_state_to_monitors(&offscreen, &monitors);
+        assert!(clamped.x.unwrap() >= 0 && clamped.x.unwrap() < 1920);
+        assert_eq!(clamped.width, 1200);
     }
 }

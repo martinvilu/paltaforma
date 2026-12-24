@@ -28,6 +28,60 @@ const DEFAULT_ARGON2_T: u32 = 3;
 const DEFAULT_ARGON2_P: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupHistoryEntry {
+    pub timestamp: String,
+    pub action: String, // "export" | "restore" | "auto_export" | "audit_export"
+    pub profile_id: String,
+    pub encrypted: bool,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub comment: Option<String>,
+    pub file_name: String,
+}
+
+const MAX_BACKUP_HISTORY_ENTRIES: usize = 10;
+
+/// Fase 9 #421: Appends an entry to the per-profile local backup history (kept to last 10 events).
+pub fn record_backup_history(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    entry: BackupHistoryEntry,
+) -> HostResult<()> {
+    crate::manifest::validate_module_id(module_id)?;
+    crate::config::validate_profile_id(profile_id)?;
+    let hist_path = paths
+        .profile_dir(module_id, profile_id)
+        .join("backup_history.json");
+    let mut entries = list_backup_history(paths, module_id, profile_id).unwrap_or_default();
+    entries.insert(0, entry);
+    entries.truncate(MAX_BACKUP_HISTORY_ENTRIES);
+    let bytes = serde_json::to_vec_pretty(&entries).map_err(|e| {
+        HostError::backend(format!("No se pudo serializar backup_history.json: {e}"))
+    })?;
+    write_file_atomic(&hist_path, &bytes)
+}
+
+/// Fase 9 #421: Reads the last 10 backup/restore events recorded for a profile.
+pub fn list_backup_history(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+) -> HostResult<Vec<BackupHistoryEntry>> {
+    crate::manifest::validate_module_id(module_id)?;
+    crate::config::validate_profile_id(profile_id)?;
+    let hist_path = paths
+        .profile_dir(module_id, profile_id)
+        .join("backup_history.json");
+    if !hist_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&hist_path).unwrap_or_default();
+    let parsed: Vec<BackupHistoryEntry> = serde_json::from_str(&raw).unwrap_or_default();
+    Ok(parsed)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupMetadata {
     pub module_id: String,
     #[serde(default = "default_profile")]

@@ -122,6 +122,110 @@ pub fn parse_paltaforma_uri(raw: &str) -> HostResult<ParsedDeepLink> {
     })
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SchemeHandlerStatus {
+    pub registered: bool,
+    pub exec_matches: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct KioskLaunchConfig {
+    pub module_id: String,
+    pub profile_id: String,
+}
+
+/// Fase 9 #402: Parses `--app <module_id>` and optional `--profile <profile_id>` CLI flags
+/// to launch paltaforma in single-app kiosk mode.
+pub fn parse_kiosk_args(args: &[String]) -> Option<KioskLaunchConfig> {
+    let mut app_id: Option<String> = None;
+    let mut profile_id = DEFAULT_PROFILE_ID.to_string();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--app" {
+            if let Some(v) = args.get(i + 1) {
+                app_id = Some(v.trim().to_string());
+                i += 1;
+            }
+        } else if let Some(v) = a.strip_prefix("--app=") {
+            app_id = Some(v.trim().to_string());
+        } else if a == "--profile" {
+            if let Some(v) = args.get(i + 1) {
+                profile_id = v.trim().to_string();
+                i += 1;
+            }
+        } else if let Some(v) = a.strip_prefix("--profile=") {
+            profile_id = v.trim().to_string();
+        }
+        i += 1;
+    }
+    let module_id = app_id?;
+    validate_module_id(&module_id).ok()?;
+    validate_profile_id(&profile_id).ok()?;
+    Some(KioskLaunchConfig {
+        module_id,
+        profile_id,
+    })
+}
+
+/// Fase 9 #410: Checks whether the `paltaforma://` scheme handler is registered and points to the current executable.
+pub fn check_scheme_handler_status() -> SchemeHandlerStatus {
+    #[cfg(target_os = "linux")]
+    {
+        let exec_path = std::env::var("APPIMAGE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string())
+            })
+            .unwrap_or_else(|| "paltaforma".to_string());
+
+        let Ok(home) = std::env::var("HOME") else {
+            return SchemeHandlerStatus {
+                registered: false,
+                exec_matches: false,
+                detail: "No se pudo resolver $HOME.".to_string(),
+            };
+        };
+        let desktop_file = PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("applications")
+            .join("paltaforma-handler.desktop");
+        if !desktop_file.is_file() {
+            return SchemeHandlerStatus {
+                registered: false,
+                exec_matches: false,
+                detail: "No registrado en ~/.local/share/applications/paltaforma-handler.desktop."
+                    .to_string(),
+            };
+        }
+        let raw = std::fs::read_to_string(&desktop_file).unwrap_or_default();
+        let exec_matches = raw.contains(&exec_path);
+        SchemeHandlerStatus {
+            registered: true,
+            exec_matches,
+            detail: if exec_matches {
+                format!("Registrado y sincronizado con el binario actual ({exec_path}).")
+            } else {
+                "Registrado, pero apunta a otra ubicación del binario (conviene re-registrar)."
+                    .to_string()
+            },
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        SchemeHandlerStatus {
+            registered: true,
+            exec_matches: true,
+            detail: "Esquema paltaforma:// gestionado por el instalador del sistema.".to_string(),
+        }
+    }
+}
+
 /// Registers the `paltaforma://` URI scheme handler at runtime (including AppImage on Linux).
 pub fn register_os_scheme_handler() -> HostResult<String> {
     #[cfg(target_os = "linux")]
