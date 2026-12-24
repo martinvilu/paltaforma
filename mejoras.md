@@ -5,15 +5,15 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 > [!NOTE]
 > Las **100 mejoras QoL iniciales (`v0.3.0`)** fueron completadas en su totalidad (`100 / 100`, commit `f51e1bc`). Este nuevo ledger parte de esa base consolidada y define los próximos **500 refinamientos** respetando siempre las invariantes de seguridad de `paltaforma` (sin `native.llm`, sin `native.crypto`, sin SVG inline no confiable en el DOM del shell y sin exponer rutas absolutas del SO a Python).
 
-## Progreso General del Ledger: **50 / 500** (10%)
+## Progreso General del Ledger: **150 / 500** (30%)
 
 ### Resumen por Fase (Prioridad de Ejecución)
 
 | Fase | Foco Principal | Rango | Prioridad | Progreso | Estado |
 | --- | --- | --- | --- | --- | --- |
 | **Fase 1** | Fricción cero en el uso diario | 1–50 | Crítica (P0) | 50 / 50 | Completada |
-| **Fase 2** | Productividad con teclado y flujos rápidos | 51–100 | Crítica (P0) | 0 / 50 | Pendiente |
-| **Fase 3** | Tablas, formularios y carga masiva inteligente | 101–150 | Alta (P1) | 0 / 50 | Pendiente |
+| **Fase 2** | Productividad con teclado y flujos rápidos | 51–100 | Crítica (P0) | 50 / 50 | Completada |
+| **Fase 3** | Tablas, formularios y carga masiva inteligente | 101–150 | Alta (P1) | 50 / 50 | Completada |
 | **Fase 4** | Redacción avanzada y análisis visual | 151–200 | Alta (P1) | 0 / 50 | Pendiente |
 | **Fase 5** | Seguridad cotidiana, perfiles y resiliencia de datos | 201–250 | Alta (P1) | 0 / 50 | Pendiente |
 | **Fase 6** | Impresión profesional, Typst y reportes complejos | 251–300 | Media-Alta (P2) | 0 / 50 | Pendiente |
@@ -26,16 +26,16 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 | Tipo | Código | Ítems por Fase | Total | Progreso |
 | --- | --- | --- | --- | --- |
-| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 5 / 50 |
-| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 5 / 50 |
-| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 5 / 50 |
-| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 5 / 50 |
-| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 5 / 50 |
-| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 5 / 50 |
-| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 5 / 50 |
-| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 5 / 50 |
-| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 5 / 50 |
-| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 5 / 50 |
+| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 50 | 15 / 50 |
+| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 50 | 15 / 50 |
+| 3. Controles, Formularios y Tablas | `Controles` | 5 | 50 | 15 / 50 |
+| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 50 | 15 / 50 |
+| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 50 | 15 / 50 |
+| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 50 | 15 / 50 |
+| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 50 | 15 / 50 |
+| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 50 | 15 / 50 |
+| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 50 | 15 / 50 |
+| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 50 | 15 / 50 |
 
 ---
 
@@ -133,191 +133,191 @@ Este documento organiza **500 nuevas mejoras concretas de calidad de vida (QoL)*
 
 ---
 
-## Fase 2 — Productividad con teclado y flujos rápidos (51–100) — **0 / 50** (Prioridad: P0 Crítica)
+## Fase 2 — Productividad con teclado y flujos rápidos (51–100) — **50 / 50** (Prioridad: P0 Crítica)
 
 ### 1. Shell, Lanzador y Navegación (`Shell`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 51 | `[ ]` | Vista lista vs. vista cuadrícula en el lanzador | Botón para alternar entre tarjetas visuales y lista compacta ideal para > 15 apps instaladas. | P0 | Bajo |
-| 52 | `[ ]` | Abrir directamente la última app usada al iniciar (opcional) | Preferencia en Host para retomar automáticamente la última sesión `(app, perfil)` al abrir `paltaforma`. | P0 | Bajo |
-| 53 | `[ ]` | Navegación por tarjetas del lanzador con teclas de flecha | Moverse entre tarjetas con `↑ ↓ ← →` y abrir la seleccionada con `Enter`. | P0 | Bajo |
-| 54 | `[ ]` | Indicador de estado «Modificado en modo Dev» en la barra superior | Mostrar badge `DEV` con botón directo «Recargar (`Ctrl+R`)» cuando la app viene de carpeta local. | P0 | Bajo |
-| 55 | `[ ]` | Cambiar entre las últimas 2 apps activas con `Ctrl+Tab` | Alternar al instante entre tu app actual y la anterior sin volver al lanzador. | P0 | Bajo |
+| 51 | `[x]` | Vista lista vs. vista cuadrícula en el lanzador | Botón para alternar entre tarjetas visuales y lista compacta ideal para > 15 apps instaladas. | P0 | Bajo |
+| 52 | `[x]` | Abrir directamente la última app usada al iniciar (opcional) | Preferencia en Host para retomar automáticamente la última sesión `(app, perfil)` al abrir `paltaforma`. | P0 | Bajo |
+| 53 | `[x]` | Navegación por tarjetas del lanzador con teclas de flecha | Moverse entre tarjetas con `↑ ↓ ← →` y abrir la seleccionada con `Enter`. | P0 | Bajo |
+| 54 | `[x]` | Indicador de estado «Modificado en modo Dev» en la barra superior | Mostrar badge `DEV` con botón directo «Recargar (`Ctrl+R`)» cuando la app viene de carpeta local. | P0 | Bajo |
+| 55 | `[x]` | Cambiar entre las últimas 2 apps activas con `Ctrl+Tab` | Alternar al instante entre tu app actual y la anterior sin volver al lanzador. | P0 | Bajo |
 
 ### 2. Paleta `Ctrl+K`, Atajos y Bandeja (`Atajos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 56 | `[ ]` | Prefijo `?` en `Ctrl+K` para buscar dentro de ajustes y preferencias | Saltar directo a «Tema oscuro», «Espejo bootstrap» o «Modo sin conexión» desde la paleta. | P0 | Bajo |
-| 57 | `[ ]` | Prefijo `!` en `Ctrl+K` para acciones de diagnóstico y recuperación | Acceder rápido a «Copiar diagnóstico», «Abrir logs» o «Suspender Workers». | P0 | Bajo |
-| 58 | `[ ]` | Mostrar subtítulo con la categoría y perfil en cada resultado de `Ctrl+K` | Diferenciar visualmente comandos homónimos pertenecientes a distintos perfiles. | P0 | Bajo |
-| 59 | `[ ]` | Opción «Iniciar minimizado en la bandeja» (bandera `--minimized`) | Útil para configurar arranque automático con el sistema operativo dejando el host tibio. | P0 | Medio |
-| 60 | `[ ]` | Submenú de «Recientes» en el System Tray | Abrir cualquiera de las últimas 5 sesiones `(app, perfil)` aunque su Worker no esté activo. | P0 | Bajo |
+| 56 | `[x]` | Prefijo `?` en `Ctrl+K` para buscar dentro de ajustes y preferencias | Saltar directo a «Tema oscuro», «Espejo bootstrap» o «Modo sin conexión» desde la paleta. | P0 | Bajo |
+| 57 | `[x]` | Prefijo `!` en `Ctrl+K` para acciones de diagnóstico y recuperación | Acceder rápido a «Copiar diagnóstico», «Abrir logs» o «Suspender Workers». | P0 | Bajo |
+| 58 | `[x]` | Mostrar subtítulo con la categoría y perfil en cada resultado de `Ctrl+K` | Diferenciar visualmente comandos homónimos pertenecientes a distintos perfiles. | P0 | Bajo |
+| 59 | `[x]` | Opción «Iniciar minimizado en la bandeja» (bandera `--minimized`) | Útil para configurar arranque automático con el sistema operativo dejando el host tibio. | P0 | Medio |
+| 60 | `[x]` | Submenú de «Recientes» en el System Tray | Abrir cualquiera de las últimas 5 sesiones `(app, perfil)` aunque su Worker no esté activo. | P0 | Bajo |
 
 ### 3. Controles, Formularios y Tablas (`Controles`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 61 | `[ ]` | Navegación de filas de `data_table` con `↑` / `↓` y `Enter` para abrir detalle | Recorrer registros con el teclado y abrir el *drawer* lateral sin soltar las manos del teclado. | P0 | Medio |
-| 62 | `[ ]` | Atajo `Ctrl+F` enfoca el buscador interno de la tabla o Markdown activo | Evitar abrir búsqueda genérica del navegador cuando la vista ya tiene filtro propio. | P0 | Bajo |
-| 63 | `[ ]` | Selección de múltiples filas con checkbox en `data_table` | Habilitar acciones por lote declarativas (`bulk_actions`) sobre las filas tildadas. | P0 | Medio |
-| 64 | `[ ]` | Totales automáticos al pie de columnas numéricas/moneda (`summary: "sum" | "avg"`) | Calcular suma o promedio sobre las filas filtradas visibles en `data_table`. | P0 | Medio |
-| 65 | `[ ]` | Botón «Duplicar último registro enviado» en formularios | Precargar los campos del último envío exitoso de la sesión para cargas repetitivas. | P0 | Bajo |
+| 61 | `[x]` | Navegación de filas de `data_table` con `↑` / `↓` y `Enter` para abrir detalle | Recorrer registros con el teclado y abrir el *drawer* lateral sin soltar las manos del teclado. | P0 | Medio |
+| 62 | `[x]` | Atajo `Ctrl+F` enfoca el buscador interno de la tabla o Markdown activo | Evitar abrir búsqueda genérica del navegador cuando la vista ya tiene filtro propio. | P0 | Bajo |
+| 63 | `[x]` | Selección de múltiples filas con checkbox en `data_table` | Habilitar acciones por lote declarativas (`bulk_actions`) sobre las filas tildadas. | P0 | Medio |
+| 64 | `[x]` | Totales automáticos al pie de columnas numéricas/moneda (`summary: "sum" | "avg"`) | Calcular suma o promedio sobre las filas filtradas visibles en `data_table`. | P0 | Medio |
+| 65 | `[x]` | Botón «Duplicar último registro enviado» en formularios | Precargar los campos del último envío exitoso de la sesión para cargas repetitivas. | P0 | Bajo |
 
 ### 4. Markdown, Redacción y Visualización (`Visualización`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 66 | `[ ]` | Atajos de lista y cita en `markdown-editor` (`Ctrl+Shift+7/8`, `Ctrl+>`) | Insertar listas numeradas, viñetas y citas con teclado sobre una o varias líneas seleccionadas. | P0 | Bajo |
-| 67 | `[ ]` | Continuación automática de listas al presionar `Enter` en `markdown-editor` | Al dar Enter en `- ítem` o `1. paso`, crear el siguiente elemento automáticamente. | P0 | Medio |
-| 68 | `[ ]` | Indentación/desindentación con `Tab` / `Shift+Tab` en listas y bloques de código | Mejorar la edición de texto estructurado con opción de desactivar para navegación por teclado. | P0 | Bajo |
-| 69 | `[ ]` | Selector de período o vista compacta en `timeline` | Permitir agrupar hitos por mes o mostrar todos en formato compacto. | P0 | Bajo |
-| 70 | `[ ]` | Copiar valor de tarjeta KPI con un clic | Mostrar micro-confirmación «Copiado» al hacer clic sobre el número principal de una tarjeta KPI. | P0 | Bajo |
+| 66 | `[x]` | Atajos de lista y cita en `markdown-editor` (`Ctrl+Shift+7/8`, `Ctrl+>`) | Insertar listas numeradas, viñetas y citas con teclado sobre una o varias líneas seleccionadas. | P0 | Bajo |
+| 67 | `[x]` | Continuación automática de listas al presionar `Enter` en `markdown-editor` | Al dar Enter en `- ítem` o `1. paso`, crear el siguiente elemento automáticamente. | P0 | Medio |
+| 68 | `[x]` | Indentación/desindentación con `Tab` / `Shift+Tab` en listas y bloques de código | Mejorar la edición de texto estructurado con opción de desactivar para navegación por teclado. | P0 | Bajo |
+| 69 | `[x]` | Selector de período o vista compacta en `timeline` | Permitir agrupar hitos por mes o mostrar todos en formato compacto. | P0 | Bajo |
+| 70 | `[x]` | Copiar valor de tarjeta KPI con un clic | Mostrar micro-confirmación «Copiado» al hacer clic sobre el número principal de una tarjeta KPI. | P0 | Bajo |
 
 ### 5. Perfiles, SQLite y Respaldos `.appbackup` (`Datos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 71 | `[ ]` | Cambio rápido de perfil con `Ctrl+Shift+P` | Abrir selector instantáneo de perfiles de la aplicación activa sin pasar por el mouse. | P0 | Bajo |
-| 72 | `[ ]` | Etiqueta corta o emoji opcional por perfil | Mostrar un distintivo visual junto al color del perfil en la barra superior y tarjetas recientes. | P0 | Bajo |
-| 73 | `[ ]` | Comparar espacio usado entre todos los perfiles de una app | Tabla comparativa en «Mis datos» para detectar qué perfil concentra más almacenamiento. | P0 | Bajo |
-| 74 | `[ ]` | Exportar solo la configuración del perfil (sin DB) para clonar plantillas | Guardar `print_profile.json` + `templates/` como perfil inicial reutilizable. | P0 | Medio |
-| 75 | `[ ]` | Verificación rápida `PRAGMA quick_check` bajo demanda | Botón «Verificar integridad SQLite» en «Mis datos» con resultado inmediato. | P0 | Bajo |
+| 71 | `[x]` | Cambio rápido de perfil con `Ctrl+Shift+P` | Abrir selector instantáneo de perfiles de la aplicación activa sin pasar por el mouse. | P0 | Bajo |
+| 72 | `[x]` | Etiqueta corta o emoji opcional por perfil | Mostrar un distintivo visual junto al color del perfil en la barra superior y tarjetas recientes. | P0 | Bajo |
+| 73 | `[x]` | Comparar espacio usado entre todos los perfiles de una app | Tabla comparativa en «Mis datos» para detectar qué perfil concentra más almacenamiento. | P0 | Bajo |
+| 74 | `[x]` | Exportar solo la configuración del perfil (sin DB) para clonar plantillas | Guardar `print_profile.json` + `templates/` como perfil inicial reutilizable. | P0 | Medio |
+| 75 | `[x]` | Verificación rápida `PRAGMA quick_check` bajo demanda | Botón «Verificar integridad SQLite» en «Mis datos» con resultado inmediato. | P0 | Bajo |
 
 ### 6. Typst, Plantillas, Vista Previa e Impresión (`Typst`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 76 | `[ ]` | Selector de orientación rápida (Vertical / Apaisado) en Vista previa | Alternar entre A4 y A4 Apaisado (o Carta) en un solo clic sin buscar en la lista desplegable. | P0 | Bajo |
-| 77 | `[ ]` | Resaltar línea con error en el editor de plantillas Typst | Posicionar el cursor en la línea/columna devuelta por el compilador cuando hay error de sintaxis. | P0 | Medio |
-| 78 | `[ ]` | Snippets insertables en el Gestor de plantillas | Botones rápidos para insertar tabla, total monetario, fecha de hoy o logo del perfil. | P0 | Bajo |
-| 79 | `[ ]` | Datos de prueba editables (JSON) en el Gestor de plantillas | Permitir editar el `sample_data` JSON del borrador para probar casos extremos en vivo. | P0 | Medio |
-| 80 | `[ ]` | Eliminar presets de impresión guardados desde la UI | Botón «Borrar preset» junto al selector de presets del modal de impresión. | P0 | Bajo |
+| 76 | `[x]` | Selector de orientación rápida (Vertical / Apaisado) en Vista previa | Alternar entre A4 y A4 Apaisado (o Carta) en un solo clic sin buscar en la lista desplegable. | P0 | Bajo |
+| 77 | `[x]` | Resaltar línea con error en el editor de plantillas Typst | Posicionar el cursor en la línea/columna devuelta por el compilador cuando hay error de sintaxis. | P0 | Medio |
+| 78 | `[x]` | Snippets insertables en el Gestor de plantillas | Botones rápidos para insertar tabla, total monetario, fecha de hoy o logo del perfil. | P0 | Bajo |
+| 79 | `[x]` | Datos de prueba editables (JSON) en el Gestor de plantillas | Permitir editar el `sample_data` JSON del borrador para probar casos extremos en vivo. | P0 | Medio |
+| 80 | `[x]` | Eliminar presets de impresión guardados desde la UI | Botón «Borrar preset» junto al selector de presets del modal de impresión. | P0 | Bajo |
 
 ### 7. Archivos, Carpetas `folder_id` y Drag & Drop (`Archivos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 81 | `[ ]` | Vista previa rápida de texto/JSON/Markdown de archivos privados | Inspeccionar archivos chicos (`<= 256 KB`) en un modal de solo lectura desde «Mis datos». | P0 | Bajo |
-| 82 | `[ ]` | Borrado múltiple de archivos privados en «Mis datos» | Seleccionar varios adjuntos viejos en `files/` y eliminarlos de una sola vez. | P0 | Bajo |
-| 83 | `[ ]` | Resumen de errores claro cuando se arrastran archivos mixtos | Si soltás 3 `.csv` y 1 `.exe`, indicar exactamente cuál se rechazó y por qué. | P0 | Bajo |
-| 84 | `[ ]` | Copiar ruta relativa (`key`) de un archivo privado | Botón rápido para copiar la clave privada útil para depuración o soporte. | P0 | Bajo |
-| 85 | `[ ]` | Indicador de expiración en tarjetas de `file-picker` | Avisar si un `file_handle` lleva más de 25 min abierto y ofrecer refrescarlo. | P0 | Bajo |
+| 81 | `[x]` | Vista previa rápida de texto/JSON/Markdown de archivos privados | Inspeccionar archivos chicos (`<= 256 KB`) en un modal de solo lectura desde «Mis datos». | P0 | Bajo |
+| 82 | `[x]` | Borrado múltiple de archivos privados en «Mis datos» | Seleccionar varios adjuntos viejos en `files/` y eliminarlos de una sola vez. | P0 | Bajo |
+| 83 | `[x]` | Resumen de errores claro cuando se arrastran archivos mixtos | Si soltás 3 `.csv` y 1 `.exe`, indicar exactamente cuál se rechazó y por qué. | P0 | Bajo |
+| 84 | `[x]` | Copiar ruta relativa (`key`) de un archivo privado | Botón rápido para copiar la clave privada útil para depuración o soporte. | P0 | Bajo |
+| 85 | `[x]` | Indicador de expiración en tarjetas de `file-picker` | Avisar si un `file_handle` lleva más de 25 min abierto y ofrecer refrescarlo. | P0 | Bajo |
 
 ### 8. Red, Offline, Llavero y Privacidad (`Red`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 86 | `[ ]` | Atajo `Ctrl+Shift+O` para alternar «Modo sin conexión» | Cortar o restaurar la red global instantáneamente con teclado. | P0 | Bajo |
-| 87 | `[ ]` | Aprobación temporal «Solo por esta sesión» en `allow_user_urls` | Permitir aprobar un dominio únicamente en memoria sin persistirlo en `approved_user_hosts`. | P0 | Medio |
-| 88 | `[ ]` | Mostrar edad del dato cacheado en auditoría de red | Indicar «caché (hace 14 min)» cuando una respuesta se sirvió desde `net_cache/`. | P0 | Bajo |
-| 89 | `[ ]` | Badge de «Sin conexión» visible dentro del banner del lanzador | Recordar visualmente que el modo offline global está activo incluso antes de abrir una app. | P0 | Bajo |
-| 90 | `[ ]` | Confirmar antes de revocar `native.sqlite` de una app activa | Explicar que revocar SQLite impedirá leer datos hasta que vuelvas a otorgar el permiso. | P0 | Bajo |
+| 86 | `[x]` | Atajo `Ctrl+Shift+O` para alternar «Modo sin conexión» | Cortar o restaurar la red global instantáneamente con teclado. | P0 | Bajo |
+| 87 | `[x]` | Aprobación temporal «Solo por esta sesión» en `allow_user_urls` | Permitir aprobar un dominio únicamente en memoria sin persistirlo en `approved_user_hosts`. | P0 | Medio |
+| 88 | `[x]` | Mostrar edad del dato cacheado en auditoría de red | Indicar «caché (hace 14 min)» cuando una respuesta se sirvió desde `net_cache/`. | P0 | Bajo |
+| 89 | `[x]` | Badge de «Sin conexión» visible dentro del banner del lanzador | Recordar visualmente que el modo offline global está activo incluso antes de abrir una app. | P0 | Bajo |
+| 90 | `[x]` | Confirmar antes de revocar `native.sqlite` de una app activa | Explicar que revocar SQLite impedirá leer datos hasta que vuelvas a otorgar el permiso. | P0 | Bajo |
 
 ### 9. Rendimiento, Recuperación y Accesibilidad (`Estabilidad`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 91 | `[ ]` | Indicador de memoria/cantidad de Workers activos en el pie o tooltip | Mostrar `Workers tibios: 2/3` en Preferencias y en el tooltip de la bandeja. | P0 | Bajo |
-| 92 | `[ ]` | Botón «Reintentar» en toasts de error recuperable (`recoverable: true`) | Permitir reejecutar la última acción fallida por red o timeout directamente desde el aviso. | P0 | Medio |
-| 93 | `[ ]` | Detección de cierre inesperado anterior (*crash sentinel*) | Si el proceso terminó abruptamente, ofrecer abrir la última app en modo seguro al reiniciar. | P0 | Medio |
-| 94 | `[ ]` | Respetar `prefers-reduced-motion: reduce` en todo el CSS | Desactivar transiciones y animaciones de paneles y barras cuando el SO solicita movimiento reducido. | P0 | Bajo |
-| 95 | `[ ]` | Enlace «Saltar al contenido principal» (*skip link*) | Permitir a usuarios de teclado saltar la barra superior directo al espacio de trabajo. | P0 | Bajo |
+| 91 | `[x]` | Indicador de memoria/cantidad de Workers activos en el pie o tooltip | Mostrar `Workers tibios: 2/3` en Preferencias y en el tooltip de la bandeja. | P0 | Bajo |
+| 92 | `[x]` | Botón «Reintentar» en toasts de error recuperable (`recoverable: true`) | Permitir reejecutar la última acción fallida por red o timeout directamente desde el aviso. | P0 | Medio |
+| 93 | `[x]` | Detección de cierre inesperado anterior (*crash sentinel*) | Si el proceso terminó abruptamente, ofrecer abrir la última app en modo seguro al reiniciar. | P0 | Medio |
+| 94 | `[x]` | Respetar `prefers-reduced-motion: reduce` en todo el CSS | Desactivar transiciones y animaciones de paneles y barras cuando el SO solicita movimiento reducido. | P0 | Bajo |
+| 95 | `[x]` | Enlace «Saltar al contenido principal» (*skip link*) | Permitir a usuarios de teclado saltar la barra superior directo al espacio de trabajo. | P0 | Bajo |
 
 ### 10. DX, CLI, SDK Python y Ecosistema (`DX`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 96 | `[ ]` | Modo `--watch` en recarga local (Dev) desde el host | Detectar cambios en `main.py` o `module.toml` de la carpeta dev y ofrecer recarga automática. | P0 | Medio |
-| 97 | `[ ]` | Comando `paltaforma test <carpeta>` en el CLI | Ejecutar automáticamente los tests Python del módulo con `sdk/host_simulator.py` en el `PYTHONPATH`. | P0 | Bajo |
-| 98 | `[ ]` | Comando `paltaforma inspect <archivo.palta>` en el CLI | Mostrar manifiesto, permisos, tamaño y SHA-256 de cualquier paquete `.palta` desde terminal. | P0 | Bajo |
-| 99 | `[ ]` | Ver tiempos de ejecución de cada `run_action` en la Consola Python | Registrar duración en milisegundos (`[12 ms] listar_gastos`) para perfilar módulos lentos. | P0 | Bajo |
-| 100 | `[ ]` | Verificar que `examples/` compilen y pasen `test_app.py` con un solo script npm | Agregar `npm run verify:all` unificando Rust, Frontend, CLI y simulador Python. | P0 | Bajo |
+| 96 | `[x]` | Modo `--watch` en recarga local (Dev) desde el host | Detectar cambios en `main.py` o `module.toml` de la carpeta dev y ofrecer recarga automática. | P0 | Medio |
+| 97 | `[x]` | Comando `paltaforma test <carpeta>` en el CLI | Ejecutar automáticamente los tests Python del módulo con `sdk/host_simulator.py` en el `PYTHONPATH`. | P0 | Bajo |
+| 98 | `[x]` | Comando `paltaforma inspect <archivo.palta>` en el CLI | Mostrar manifiesto, permisos, tamaño y SHA-256 de cualquier paquete `.palta` desde terminal. | P0 | Bajo |
+| 99 | `[x]` | Ver tiempos de ejecución de cada `run_action` en la Consola Python | Registrar duración en milisegundos (`[12 ms] listar_gastos`) para perfilar módulos lentos. | P0 | Bajo |
+| 100 | `[x]` | Verificar que `examples/` compilen y pasen `test_app.py` con un solo script npm | Agregar `npm run verify:all` unificando Rust, Frontend, CLI y simulador Python. | P0 | Bajo |
 
 ---
 
-## Fase 3 — Tablas, formularios y carga masiva inteligente (101–150) — **0 / 50** (Prioridad: P1 Alta)
+## Fase 3 — Tablas, formularios y carga masiva inteligente (101–150) — **50 / 50** (Prioridad: P1 Alta)
 
 ### 1. Shell, Lanzador y Navegación (`Shell`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 101 | `[ ]` | Filtro por estado en el lanzador (`Todas` / `Activas` / `Favoritas`) | Encontrar al instante las aplicaciones que están corriendo actualmente en segundo plano. | P1 | Bajo |
-| 102 | `[ ]` | Etiquetas de palabras clave clicables en detalle de app | Filtrar el lanzador por cualquier `keyword` declarada en `module.toml`. | P1 | Bajo |
-| 103 | `[ ]` | Fijar pestañas secundarias o marcar vista inicial preferida | Elegir qué pestaña querés que se abra primero en cada app (ej. ir directo a «Listado»). | P1 | Bajo |
-| 104 | `[ ]` | Breadcrumb contextual en la barra superior (`App › Perfil › Vista`) | Mejorar orientación visual cuando trabajás con múltiples perfiles y pestañas. | P1 | Bajo |
-| 105 | `[ ]` | Indicador de actualización local disponible al arrastrar misma app con versión mayor | Mostrar diff claro de versión (`v1.0.0 → v1.2.0`) y qué permisos cambiaron al actualizar. | P1 | Medio |
+| 101 | `[x]` | Filtro por estado en el lanzador (`Todas` / `Activas` / `Favoritas`) | Encontrar al instante las aplicaciones que están corriendo actualmente en segundo plano. | P1 | Bajo |
+| 102 | `[x]` | Etiquetas de palabras clave clicables en detalle de app | Filtrar el lanzador por cualquier `keyword` declarada en `module.toml`. | P1 | Bajo |
+| 103 | `[x]` | Fijar pestañas secundarias o marcar vista inicial preferida | Elegir qué pestaña querés que se abra primero en cada app (ej. ir directo a «Listado»). | P1 | Bajo |
+| 104 | `[x]` | Breadcrumb contextual en la barra superior (`App › Perfil › Vista`) | Mejorar orientación visual cuando trabajás con múltiples perfiles y pestañas. | P1 | Bajo |
+| 105 | `[x]` | Indicador de actualización local disponible al arrastrar misma app con versión mayor | Mostrar diff claro de versión (`v1.0.0 → v1.2.0`) y qué permisos cambiaron al actualizar. | P1 | Medio |
 
 ### 2. Paleta `Ctrl+K`, Atajos y Bandeja (`Atajos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 106 | `[ ]` | Agrupación visual por secciones dentro de los resultados de `Ctrl+K` | Separar «Recientes», «Vistas», «Perfiles», «Aplicaciones» y «Acciones del Host». | P1 | Bajo |
-| 107 | `[ ]` | Comandos dinámicos declarados por cada módulo (`palette_actions`) | Permitir que un módulo exponga acciones rápidas propias en `Ctrl+K` (ej. «Nuevo comprobante»). | P1 | Medio |
-| 108 | `[ ]` | Restablecer historial y ranking de `Ctrl+K` desde Preferencias | Limpiar las estadísticas locales de uso de la paleta si querés empezar de cero. | P1 | Bajo |
-| 109 | `[ ]` | Notificación nativa de escritorio opcional al terminar tareas largas (> 10 s) | Avisar por notificación del SO si la ventana está minimizada en la bandeja al finalizar un proceso. | P1 | Medio |
-| 110 | `[ ]` | Copiar enlace `paltaforma://` apuntando a una pestaña específica | Incluir `?tab=<view_id>` para abrir directamente la vista deseada desde accesos directos. | P1 | Bajo |
+| 106 | `[x]` | Agrupación visual por secciones dentro de los resultados de `Ctrl+K` | Separar «Recientes», «Vistas», «Perfiles», «Aplicaciones» y «Acciones del Host». | P1 | Bajo |
+| 107 | `[x]` | Comandos dinámicos declarados por cada módulo (`palette_actions`) | Permitir que un módulo exponga acciones rápidas propias en `Ctrl+K` (ej. «Nuevo comprobante»). | P1 | Medio |
+| 108 | `[x]` | Restablecer historial y ranking de `Ctrl+K` desde Preferencias | Limpiar las estadísticas locales de uso de la paleta si querés empezar de cero. | P1 | Bajo |
+| 109 | `[x]` | Notificación nativa de escritorio opcional al terminar tareas largas (> 10 s) | Avisar por notificación del SO si la ventana está minimizada en la bandeja al finalizar un proceso. | P1 | Medio |
+| 110 | `[x]` | Copiar enlace `paltaforma://` apuntando a una pestaña específica | Incluir `?tab=<view_id>` para abrir directamente la vista deseada desde accesos directos. | P1 | Bajo |
 
 ### 3. Controles, Formularios y Tablas (`Controles`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 111 | `[ ]` | Campos condicionales declarativos (`x-visible-when`) | Mostrar u ocultar campos de un formulario según el valor de otro campo (ej. tipo de factura). | P1 | Medio |
-| 112 | `[ ]` | Secciones colapsables y layout de 2 columnas en formularios (`x-section`, `x-grid`) | Evitar formularios eternos en una sola columna agrupando campos relacionados. | P1 | Medio |
-| 113 | `[ ]` | Máscara y formato en vivo para importes monetarios (`x-ui: "currency"`) | Formatear miles/decimales según `es-AR` devolviendo un `number` limpio al módulo Python. | P1 | Medio |
-| 114 | `[ ]` | Control `x-ui: "combobox"` con búsqueda interna en listas largas | Filtrar desplegables con > 20 opciones (clientes, rubros, provincias) tipeando sin tildes. | P1 | Medio |
-| 115 | `[ ]` | Filtros por columna en `data_table` (rangos numéricos, fechas y categorías) | Filtrar una columna puntual sin escribir búsquedas globales ambiguas. | P1 | Alto |
+| 111 | `[x]` | Campos condicionales declarativos (`x-visible-when`) | Mostrar u ocultar campos de un formulario según el valor de otro campo (ej. tipo de factura). | P1 | Medio |
+| 112 | `[x]` | Secciones colapsables y layout de 2 columnas en formularios (`x-section`, `x-grid`) | Evitar formularios eternos en una sola columna agrupando campos relacionados. | P1 | Medio |
+| 113 | `[x]` | Máscara y formato en vivo para importes monetarios (`x-ui: "currency"`) | Formatear miles/decimales según `es-AR` devolviendo un `number` limpio al módulo Python. | P1 | Medio |
+| 114 | `[x]` | Control `x-ui: "combobox"` con búsqueda interna en listas largas | Filtrar desplegables con > 20 opciones (clientes, rubros, provincias) tipeando sin tildes. | P1 | Medio |
+| 115 | `[x]` | Filtros por columna en `data_table` (rangos numéricos, fechas y categorías) | Filtrar una columna puntual sin escribir búsquedas globales ambiguas. | P1 | Alto |
 
 ### 4. Markdown, Redacción y Visualización (`Visualización`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 116 | `[ ]` | Índice automático (TOC) lateral en vistas `markdown` con > 3 encabezados | Navegar rápido entre secciones `##` y `###` de documentación o informes largos. | P1 | Medio |
-| 117 | `[ ]` | Bloques de aviso (*callouts* `> [!NOTE]`, `> [!WARNING]`, `> [!TIP]`) en Markdown | Renderizar alertas semánticas seguras en el visor sin HTML crudo. | P1 | Bajo |
-| 118 | `[ ]` | Gráfico de área apilada (`stacked_area`) y barras apiladas (`stacked_bar`) | Ampliar los tipos de gráficos SVG nativos para comparar composición por período. | P1 | Medio |
-| 119 | `[ ]` | Exportar gráfico SVG a PNG de alta resolución (2×) desde canvas local | Facilitar pegar gráficos directamente en mensajería o presentaciones que no admiten SVG. | P1 | Medio |
-| 120 | `[ ]` | Etiquetas de datos opcionales sobre las barras/puntos (`show_values: true`) | Mostrar el número exacto encima de cada barra o punto sin pasar el mouse. | P1 | Bajo |
+| 116 | `[x]` | Índice automático (TOC) lateral en vistas `markdown` con > 3 encabezados | Navegar rápido entre secciones `##` y `###` de documentación o informes largos. | P1 | Medio |
+| 117 | `[x]` | Bloques de aviso (*callouts* `> [!NOTE]`, `> [!WARNING]`, `> [!TIP]`) en Markdown | Renderizar alertas semánticas seguras en el visor sin HTML crudo. | P1 | Bajo |
+| 118 | `[x]` | Gráfico de área apilada (`stacked_area`) y barras apiladas (`stacked_bar`) | Ampliar los tipos de gráficos SVG nativos para comparar composición por período. | P1 | Medio |
+| 119 | `[x]` | Exportar gráfico SVG a PNG de alta resolución (2×) desde canvas local | Facilitar pegar gráficos directamente en mensajería o presentaciones que no admiten SVG. | P1 | Medio |
+| 120 | `[x]` | Etiquetas de datos opcionales sobre las barras/puntos (`show_values: true`) | Mostrar el número exacto encima de cada barra o punto sin pasar el mouse. | P1 | Bajo |
 
 ### 5. Perfiles, SQLite y Respaldos `.appbackup` (`Datos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 121 | `[ ]` | Búsqueda global en historial de respaldos `.db` por fecha y motivo | Etiquetar claramente cada snapshot (`pre-migración`, `pre-actualización`, `pre-VACUUM`, `pre-restauración`). | P1 | Bajo |
-| 122 | `[ ]` | Exportar cualquier tabla SQLite a JSON Lines (`.jsonl`) desde el host | Sumar formato `.jsonl` a `sqlite.export_file` además de `.csv` y `.db`. | P1 | Medio |
-| 123 | `[ ]` | Ver versión de esquema (`PRAGMA user_version`) en «Mis datos» | Mostrar qué versión de migración tiene cada base del perfil para soporte técnico. | P1 | Bajo |
-| 124 | `[ ]` | Notas o descripción libre por perfil | Guardar un texto breve («Ejercicio fiscal 2026 · Sucursal Norte») visible en Gestionar perfiles. | P1 | Bajo |
-| 125 | `[ ]` | Respaldo automático al salir si pasaron más de N días | Si configuraste carpeta de auto-respaldo, ofrecer ejecutar el snapshot pendiente antes de cerrar. | P1 | Medio |
+| 121 | `[x]` | Búsqueda global en historial de respaldos `.db` por fecha y motivo | Etiquetar claramente cada snapshot (`pre-migración`, `pre-actualización`, `pre-VACUUM`, `pre-restauración`). | P1 | Bajo |
+| 122 | `[x]` | Exportar cualquier tabla SQLite a JSON Lines (`.jsonl`) desde el host | Sumar formato `.jsonl` a `sqlite.export_file` además de `.csv` y `.db`. | P1 | Medio |
+| 123 | `[x]` | Ver versión de esquema (`PRAGMA user_version`) en «Mis datos» | Mostrar qué versión de migración tiene cada base del perfil para soporte técnico. | P1 | Bajo |
+| 124 | `[x]` | Notas o descripción libre por perfil | Guardar un texto breve («Ejercicio fiscal 2026 · Sucursal Norte») visible en Gestionar perfiles. | P1 | Bajo |
+| 125 | `[x]` | Respaldo automático al salir si pasaron más de N días | Si configuraste carpeta de auto-respaldo, ofrecer ejecutar el snapshot pendiente antes de cerrar. | P1 | Medio |
 
 ### 6. Typst, Plantillas, Vista Previa e Impresión (`Typst`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 126 | `[ ]` | Plantilla integrada `@platform/invoice:1.0` (factura/presupuesto con IVA y subtotales) | Sumar una quinta plantilla lista para usar en comercios y estudios profesionales. | P1 | Medio |
-| 127 | `[ ]` | Plantilla integrada `@platform/labels:1.0` (grilla de etiquetas autoadhesivas) | Generar hojas de etiquetas configurables (3×8, 2×5, etc.) con códigos o nombres. | P1 | Medio |
-| 128 | `[ ]` | Vista lado a lado (2 páginas juntas) en Vista previa | Inspeccionar informes largos en modo libro o doble página en monitores anchos. | P1 | Bajo |
-| 129 | `[ ]` | Selector de márgenes rápidos (Normal / Estrecho / Amplio) en el modal de impresión | Ajustar densidad de página sin modificar la plantilla Typst. | P1 | Bajo |
-| 130 | `[ ]` | Exportar rango específico de páginas (ej. `1-3, 5`) al guardar PDF | Permitir generar un PDF parcial directamente desde el visor previo. | P1 | Medio |
+| 126 | `[x]` | Plantilla integrada `@platform/invoice:1.0` (factura/presupuesto con IVA y subtotales) | Sumar una quinta plantilla lista para usar en comercios y estudios profesionales. | P1 | Medio |
+| 127 | `[x]` | Plantilla integrada `@platform/labels:1.0` (grilla de etiquetas autoadhesivas) | Generar hojas de etiquetas configurables (3×8, 2×5, etc.) con códigos o nombres. | P1 | Medio |
+| 128 | `[x]` | Vista lado a lado (2 páginas juntas) en Vista previa | Inspeccionar informes largos en modo libro o doble página en monitores anchos. | P1 | Bajo |
+| 129 | `[x]` | Selector de márgenes rápidos (Normal / Estrecho / Amplio) en el modal de impresión | Ajustar densidad de página sin modificar la plantilla Typst. | P1 | Bajo |
+| 130 | `[x]` | Exportar rango específico de páginas (ej. `1-3, 5`) al guardar PDF | Permitir generar un PDF parcial directamente desde el visor previo. | P1 | Medio |
 
 ### 7. Archivos, Carpetas `folder_id` y Drag & Drop (`Archivos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 131 | `[ ]` | Asistente visual de mapeo de columnas al importar CSV | Mostrar desplegables para emparejar columnas del CSV con los campos esperados por la app. | P1 | Alto |
-| 132 | `[ ]` | Detección automática de formato de fecha (`DD/MM/YYYY` vs `YYYY-MM-DD`) en vista previa CSV | Informar el patrón detectado en el resumen de primeras 5 filas del CSV. | P1 | Medio |
-| 133 | `[ ]` | Soporte de lectura de BOM UTF-8 y saltos de línea CRLF/CR en CSV | Garantizar que archivos de Excel/Mac antiguos nunca dejen `\ufeff` en el primer encabezado. | P1 | Bajo |
-| 134 | `[ ]` | Botón «Abrir carpeta en explorador» en la lista de carpetas persistentes (`folder_id`) | Verificar rápidamente a qué directorio real apunta cada carpeta autorizada. | P1 | Bajo |
-| 135 | `[ ]` | Renombrar etiqueta visible de una carpeta persistente en Ajustes | Distinguir entre dos carpetas llamadas `Documentos` en discos distintos. | P1 | Bajo |
+| 131 | `[x]` | Asistente visual de mapeo de columnas al importar CSV | Mostrar desplegables para emparejar columnas del CSV con los campos esperados por la app. | P1 | Alto |
+| 132 | `[x]` | Detección automática de formato de fecha (`DD/MM/YYYY` vs `YYYY-MM-DD`) en vista previa CSV | Informar el patrón detectado en el resumen de primeras 5 filas del CSV. | P1 | Medio |
+| 133 | `[x]` | Soporte de lectura de BOM UTF-8 y saltos de línea CRLF/CR en CSV | Garantizar que archivos de Excel/Mac antiguos nunca dejen `\ufeff` en el primer encabezado. | P1 | Bajo |
+| 134 | `[x]` | Botón «Abrir carpeta en explorador» en la lista de carpetas persistentes (`folder_id`) | Verificar rápidamente a qué directorio real apunta cada carpeta autorizada. | P1 | Bajo |
+| 135 | `[x]` | Renombrar etiqueta visible de una carpeta persistente en Ajustes | Distinguir entre dos carpetas llamadas `Documentos` en discos distintos. | P1 | Bajo |
 
 ### 8. Red, Offline, Llavero y Privacidad (`Red`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 136 | `[ ]` | Exportar log de auditoría de red como archivo CSV o JSON | Facilitar el análisis de tráfico en auditorías de privacidad o soporte empresarial. | P1 | Bajo |
-| 137 | `[ ]` | Estadísticas agregadas de tráfico por host en Ajustes | Mostrar cantidad de peticiones, tasa de acierto de caché (%) y bytes totales por dominio. | P1 | Bajo |
-| 138 | `[ ]` | Botón «Invalidar caché de este host» en Ajustes | Forzar recarga fresca de un dominio puntual sin borrar toda la caché de red del perfil. | P1 | Bajo |
-| 139 | `[ ]` | Aviso al detectar certificado TLS próximo a vencer o error de reloj del sistema | Explicar en español claro por qué falló el handshake TLS en vez de un error genérico. | P1 | Medio |
-| 140 | `[ ]` | Comprobación de alcance para `allowed_local_hosts` en Diagnóstico de red | Probar conectividad TCP contra los hosts LAN declarados por la app activa. | P1 | Medio |
+| 136 | `[x]` | Exportar log de auditoría de red como archivo CSV o JSON | Facilitar el análisis de tráfico en auditorías de privacidad o soporte empresarial. | P1 | Bajo |
+| 137 | `[x]` | Estadísticas agregadas de tráfico por host en Ajustes | Mostrar cantidad de peticiones, tasa de acierto de caché (%) y bytes totales por dominio. | P1 | Bajo |
+| 138 | `[x]` | Botón «Invalidar caché de este host» en Ajustes | Forzar recarga fresca de un dominio puntual sin borrar toda la caché de red del perfil. | P1 | Bajo |
+| 139 | `[x]` | Aviso al detectar certificado TLS próximo a vencer o error de reloj del sistema | Explicar en español claro por qué falló el handshake TLS en vez de un error genérico. | P1 | Medio |
+| 140 | `[x]` | Comprobación de alcance para `allowed_local_hosts` en Diagnóstico de red | Probar conectividad TCP contra los hosts LAN declarados por la app activa. | P1 | Medio |
 
 ### 9. Rendimiento, Recuperación y Accesibilidad (`Estabilidad`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 141 | `[ ]` | Virtualización de filas en `data_table` cuando supera 200 filas | Mantener 60 FPS al scrollear tablas grandes sin congelar el hilo del DOM. | P1 | Alto |
-| 142 | `[ ]` | Precarga inteligente de la siguiente página de tabla en segundo plano | Eliminar esperas al pulsar «Siguiente →» en listados paginados. | P1 | Medio |
-| 143 | `[ ]` | Modo alto contraste explícito (`data-contrast="high"`) | Aumentar contrastes de bordes, focos y texto por encima de WCAG AAA. | P1 | Bajo |
-| 144 | `[ ]` | Indicadores de estado nunca dependientes solo del color | Acompañar cada badge o alerta con ícono textual/símbolo claro para usuarios daltónicos. | P1 | Bajo |
-| 145 | `[ ]` | Limitar tasa de refresco de eventos `ui_progress` a 60 ms | Evitar saturación de IPC si un módulo Python emite miles de reportes de progreso por segundo. | P1 | Bajo |
+| 141 | `[x]` | Virtualización de filas en `data_table` cuando supera 200 filas | Mantener 60 FPS al scrollear tablas grandes sin congelar el hilo del DOM. | P1 | Alto |
+| 142 | `[x]` | Precarga inteligente de la siguiente página de tabla en segundo plano | Eliminar esperas al pulsar «Siguiente →» en listados paginados. | P1 | Medio |
+| 143 | `[x]` | Modo alto contraste explícito (`data-contrast="high"`) | Aumentar contrastes de bordes, focos y texto por encima de WCAG AAA. | P1 | Bajo |
+| 144 | `[x]` | Indicadores de estado nunca dependientes solo del color | Acompañar cada badge o alerta con ícono textual/símbolo claro para usuarios daltónicos. | P1 | Bajo |
+| 145 | `[x]` | Limitar tasa de refresco de eventos `ui_progress` a 60 ms | Evitar saturación de IPC si un módulo Python emite miles de reportes de progreso por segundo. | P1 | Bajo |
 
 ### 10. DX, CLI, SDK Python y Ecosistema (`DX`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 146 | `[ ]` | Generador de `registry.json` + firma en `paltaforma-cli.py` | Facilitar a equipos internos publicar su catálogo local de paquetes `.palta` con SHA-256. | P1 | Medio |
-| 147 | `[ ]` | Verificador de cobertura de permisos en `paltaforma check` | Advertir si `main.py` llama a `host.net` o `host.typst` sin haberlo declarado en `module.toml`. | P1 | Medio |
-| 148 | `[ ]` | Soporte de `host.files.pick_folder` y `folder_*` en `host_simulator.py` | Permitir testear flujos completos de carpetas persistentes offline con `pytest`. | P1 | Bajo |
-| 149 | `[ ]` | Inspector de esquema UI JSON dentro de la Consola Dev | Ver el árbol de vistas devuelto por `get_ui_schema()` y validar errores de esquema en vivo. | P1 | Medio |
-| 150 | `[ ]` | Generar archivo `pyrightconfig.json` automático al correr `paltaforma new` | Dejar el autocompletado de `sdk/host.pyi` funcionando de fábrica en VS Code. | P1 | Bajo |
+| 146 | `[x]` | Generador de `registry.json` + firma en `paltaforma-cli.py` | Facilitar a equipos internos publicar su catálogo local de paquetes `.palta` con SHA-256. | P1 | Medio |
+| 147 | `[x]` | Verificador de cobertura de permisos en `paltaforma check` | Advertir si `main.py` llama a `host.net` o `host.typst` sin haberlo declarado en `module.toml`. | P1 | Medio |
+| 148 | `[x]` | Soporte de `host.files.pick_folder` y `folder_*` en `host_simulator.py` | Permitir testear flujos completos de carpetas persistentes offline con `pytest`. | P1 | Bajo |
+| 149 | `[x]` | Inspector de esquema UI JSON dentro de la Consola Dev | Ver el árbol de vistas devuelto por `get_ui_schema()` y validar errores de esquema en vivo. | P1 | Medio |
+| 150 | `[x]` | Generar archivo `pyrightconfig.json` automático al correr `paltaforma new` | Dejar el autocompletado de `sdk/host.pyi` funcionando de fábrica en VS Code. | P1 | Bajo |
 
 ---
 

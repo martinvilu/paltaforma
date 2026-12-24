@@ -47,6 +47,17 @@ class TestHostSimulatorAndCli(unittest.TestCase):
                 await host.reports.export_pdf("@platform/table:1.0", {"rows": []}, "demo.pdf")
                 self.assertEqual(len(sim.exported_reports), 1)
 
+                # Fase 3 #148: Persistent folders simulation
+                picked = await host.files.pick_folder("Proyectos", read_only=False)
+                fid = picked["folder_id"]
+                await host.files.folder_write_text(fid, "notas.txt", "contenido local")
+                listed = await host.files.folder_list(fid)
+                self.assertEqual(listed["entries"][0]["path"], "notas.txt")
+                read_back = await host.files.folder_read_text(fid, "notas.txt")
+                self.assertEqual(read_back["text"], "contenido local")
+                rev = await host.files.folder_revoke(fid)
+                self.assertTrue(rev["revoked"])
+
         asyncio.run(run())
 
     def test_cli_new_check_and_docs_roundtrip(self):
@@ -132,6 +143,7 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             cli_mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(cli_mod)
             sample_dir = Path(tmp) / "app-basica"
+            self.assertTrue((sample_dir / "pyrightconfig.json").is_file())  # Fase 3 #150
             orig_limit = cli_mod.MAX_PACKAGE_UNCOMPRESSED_BYTES
             try:
                 cli_mod.MAX_PACKAGE_UNCOMPRESSED_BYTES = 100
@@ -139,6 +151,53 @@ class TestHostSimulatorAndCli(unittest.TestCase):
                 self.assertTrue(any("50 MB" in e for e in errs))
             finally:
                 cli_mod.MAX_PACKAGE_UNCOMPRESSED_BYTES = orig_limit
+
+            # Fase 2 #97 (`test`), #98 (`inspect`), Fase 3 #146 (`registry`) & #147 (permission coverage)
+            r_test = subprocess.run(
+                [sys.executable, str(cli), "test", str(sample_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_test.returncode, 0, r_test.stderr)
+
+            pkg_dir = Path(tmp) / "dist"
+            pkg_dir.mkdir()
+            pkg_file = pkg_dir / "demo-basica.palta"
+            r_pack = subprocess.run(
+                [sys.executable, str(cli), "pack", str(sample_dir), "--out", str(pkg_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_pack.returncode, 0, r_pack.stderr)
+
+            r_insp = subprocess.run(
+                [sys.executable, str(cli), "inspect", str(pkg_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_insp.returncode, 0, r_insp.stderr)
+            self.assertIn("SHA-256:", r_insp.stdout)
+
+            reg_out = pkg_dir / "registry.json"
+            r_reg = subprocess.run(
+                [sys.executable, str(cli), "registry", str(pkg_dir), "--out", str(reg_out)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_reg.returncode, 0, r_reg.stderr)
+            self.assertIn("demo-basica.palta", reg_out.read_text(encoding="utf-8"))
+
+            # #147 Permission coverage warning when main.py calls host.net without [permissions.net]
+            (sample_dir / "main.py").write_text(
+                (sample_dir / "main.py").read_text(encoding="utf-8") + "\n# host.net.get('x')\n",
+                encoding="utf-8",
+            )
+            _e, warns, _m = cli_mod.validate_module_dir(sample_dir)
+            self.assertTrue(any("permissions.net" in w for w in warns))
 
 
 if __name__ == "__main__":
