@@ -218,6 +218,9 @@ class _Files:
     async def release(self, file_handle: str):
         return await _call("native.files", "release", {"file_handle": file_handle})
 
+    async def preview_zip(self, file_handle: str):
+        return await _call("native.files", "preview_zip", {"file_handle": file_handle})
+
 class _Sidecar:
     async def call(self, sidecar: str, method: str, params=None, timeout_ms=None):
         p = {"sidecar": sidecar, "method": method, "params": params if params is not None else {}}

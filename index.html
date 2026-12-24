@@ -154,6 +154,7 @@
         </section>
 
         <section id="app-view" hidden aria-label="Aplicación activa">
+          <div id="profile-accent-bar" class="profile-accent-bar" aria-hidden="true"></div>
           <div class="app-tabs-row">
             <div class="inline-actions nav-history-btns">
               <button id="btn-nav-back" type="button" class="btn btn-sm btn-ghost" title="Vista anterior (Alt+←)" disabled>←</button>
@@ -198,6 +199,14 @@
             En línea
           </button>
           <button
+            id="btn-lock-screen"
+            type="button"
+            class="status-btn"
+            title="Bloquear pantalla (telón de privacidad · Ctrl+L)"
+          >
+            🔒 Bloquear
+          </button>
+          <button
             id="btn-history"
             type="button"
             class="status-btn"
@@ -211,6 +220,19 @@
       <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
       <div id="toast-container-urgent" class="toast-container toast-container-urgent" role="alert" aria-live="assertive"></div>
       <div id="launcher-context-menu" class="context-menu" role="menu" hidden></div>
+      <!-- Fase 5 #201/#208: Privacy lock screen curtain (keeps Workers alive underneath) -->
+      <div id="privacy-lock-overlay" class="privacy-lock-overlay" role="dialog" aria-modal="true" aria-labelledby="privacy-lock-title" hidden>
+        <div class="privacy-lock-card stack">
+          <span class="privacy-lock-icon" aria-hidden="true">🔒</span>
+          <h1 id="privacy-lock-title">Pantalla bloqueada</h1>
+          <p class="muted">
+            Tu aplicación sigue abierta en segundo plano sin perder cambios. Hacé clic abajo o presioná <kbd>Enter</kbd> para continuar.
+          </p>
+          <button id="btn-unlock-screen" type="button" class="btn btn-primary">
+            Desbloquear y continuar
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- Bootstrap modal -->
@@ -236,6 +258,8 @@
         Aviso de seguridad: este paquete .palta local no tiene firma criptográfica. Instalalo solo si confiás en su origen.
       </p>
       <div id="install-summary"></div>
+      <div id="install-diff-box" class="inspect-box" hidden></div>
+      <div id="install-high-impact" class="high-impact-box" hidden></div>
       <h2>Permisos solicitados</h2>
       <ul id="install-permissions"></ul>
       <form method="dialog" class="dialog-actions">
@@ -265,6 +289,9 @@
         <div class="inline-actions">
           <button id="btn-profile-create" type="button" class="btn btn-primary">Crear perfil vacío</button>
           <button id="btn-profile-duplicate" type="button" class="btn">Duplicar perfil activo</button>
+          <button id="btn-profile-duplicate-schema" type="button" class="btn" title="Copiar estructura SQLite vacía, ajustes y plantillas sin filas">
+            Clonar solo estructura (sin datos)
+          </button>
         </div>
       </div>
       <form method="dialog" class="dialog-actions">
@@ -312,7 +339,13 @@
             <option value="BORRADOR">BORRADOR</option>
             <option value="COPIA">COPIA</option>
             <option value="CONFIDENCIAL">CONFIDENCIAL</option>
+            <option value="__custom__">Personalizada...</option>
           </select>
+          <input id="preview-watermark-custom" type="text" maxlength="32" placeholder="Ej.: USO INTERNO" style="width: 115px" hidden />
+        </label>
+        <label class="inline-option" title="Opacidad de la marca de agua">
+          <span>Opac.</span>
+          <input id="preview-watermark-opacity" type="range" min="5" max="50" step="5" value="15" style="width: 64px" />
         </label>
         <label class="inline-option">
           <span>Zoom</span>
@@ -338,6 +371,14 @@
         <label class="inline-option">
           <input id="preview-branding" type="checkbox" checked />
           <span>Membrete</span>
+        </label>
+        <label class="inline-option">
+          <input id="preview-page-numbers" type="checkbox" checked />
+          <span>Numeración</span>
+        </label>
+        <label class="inline-option" title="Simular impresión en blanco y negro">
+          <input id="preview-grayscale" type="checkbox" />
+          <span>Grises</span>
         </label>
         <button id="btn-toggle-orientation" type="button" class="btn btn-sm" title="Alternar Vertical / Apaisado">↔ Orientación</button>
         <button id="btn-preview-twoup" type="button" class="btn btn-sm" aria-pressed="false" title="Vista lado a lado (2 páginas)">2 págs.</button>
@@ -390,10 +431,23 @@
               </button>
             </div>
           </div>
+          <div class="form-field">
+            <span>Firma gráfica de pie (slot <code>signature</code>)</span>
+            <div class="inline-actions">
+              <img id="brand-signature-preview" class="logo-preview-thumb" alt="Vista previa de la firma gráfica" hidden />
+              <button id="btn-pick-signature" type="button" class="btn btn-sm">
+                Elegir imagen de firma (PNG/JPG/SVG)
+              </button>
+              <button id="btn-remove-signature" type="button" class="btn btn-sm btn-ghost" hidden>
+                Quitar firma
+              </button>
+            </div>
+          </div>
           <button id="btn-save-branding" type="button" class="btn btn-sm">Guardar membrete</button>
         </div>
       </details>
 
+      <div id="preview-glyph-warnings" class="warning-box" hidden></div>
       <div id="preview-pages-container" class="preview-pages"></div>
       <div class="dialog-actions">
         <button id="btn-preview-prev" type="button" class="btn btn-sm" hidden>← Páginas anteriores</button>
@@ -431,6 +485,10 @@
       <div id="panel-settings-config" role="tabpanel" aria-labelledby="tab-settings-config">
         <div class="dialog-tabpanel-body stack">
           <h2>Permisos de la aplicación</h2>
+          <label class="inline-option">
+            <input id="settings-app-offline-toggle" type="checkbox" />
+            <span>Sin conexión solo para esta aplicación (bloqueo temporal de red individual)</span>
+          </label>
           <div id="settings-permissions" class="stack"></div>
 
           <div id="settings-folders-section">
@@ -448,6 +506,7 @@
           <div id="settings-auth-section" hidden>
             <hr />
             <h2>Credenciales (Llavero del sistema)</h2>
+            <div id="settings-keychain-warning" class="warning-box" hidden></div>
             <div id="settings-auth-profiles" class="stack"></div>
           </div>
 
@@ -493,6 +552,10 @@
               <button id="btn-create-shortcut" type="button" class="btn">
                 Crear acceso directo en el escritorio
               </button>
+              <label class="inline-option">
+                <input id="shortcut-safe-mode" type="checkbox" />
+                <span>Abrir en Modo seguro</span>
+              </label>
             </div>
             <button id="btn-uninstall-keep" type="button" class="btn">
               Quitar aplicación y conservar mis datos
@@ -538,6 +601,9 @@
             </button>
             <button id="btn-export-profile-cfg" type="button" class="btn btn-sm">
               Exportar solo config/plantillas
+            </button>
+            <button id="btn-export-inventory" type="button" class="btn btn-sm">
+              Exportar inventario de perfiles (JSON)
             </button>
           </div>
           <div id="db-schema-versions" class="muted" hidden></div>
@@ -588,6 +654,9 @@
               <button id="btn-inspect-backup" type="button" class="btn">
                 Inspeccionar y restaurar respaldo (.appbackup)
               </button>
+              <button id="btn-rekey-backup" type="button" class="btn btn-sm" title="Reemplazar la contraseña de un .appbackup sin restaurarlo">
+                Cambiar clave de respaldo
+              </button>
             </div>
             <div id="backup-inspect-box" class="inspect-box" hidden></div>
           </div>
@@ -596,12 +665,19 @@
           <h2>Respaldo automático rotativo</h2>
           <div class="stack">
             <p id="auto-backup-dir-label" class="muted">Sin carpeta automática configurada.</p>
+            <p id="auto-backup-health-badge" class="muted" hidden></p>
             <div class="inline-actions">
               <button id="btn-pick-autobackup-dir" type="button" class="btn btn-sm">
                 Elegir carpeta de respaldos automáticos
               </button>
               <button id="btn-run-autobackup-now" type="button" class="btn btn-sm">
                 Ejecutar respaldo automático ahora
+              </button>
+              <button id="btn-autobackup-encrypt" type="button" class="btn btn-sm">
+                Configurar cifrado automático (llavero)
+              </button>
+              <button id="btn-autobackup-decrypt-disable" type="button" class="btn btn-sm btn-ghost" hidden>
+                Quitar cifrado automático
               </button>
             </div>
           </div>
@@ -886,6 +962,15 @@
             <input id="pref-open-last-app" type="checkbox" />
             <span>Abrir automáticamente la última app usada al iniciar</span>
           </label>
+          <label class="form-field">
+            <span>Bloqueo automático de pantalla tras inactividad (minutos, 0 = desactivado)</span>
+            <input id="pref-screen-lock-minutes" type="number" min="0" max="240" value="0" />
+          </label>
+          <div class="inline-actions">
+            <button id="btn-reset-dismissed-notices" type="button" class="btn btn-sm">
+              Restablecer avisos y recordatorios
+            </button>
+          </div>
 
           <h2>Atajos personalizables del host</h2>
           <div class="stack" style="gap: 0.4rem">
@@ -913,6 +998,10 @@
             <input id="pref-max-workers" type="number" min="1" max="6" value="3" />
           </label>
           <label class="inline-option">
+            <input id="pref-low-memory" type="checkbox" />
+            <span>Modo de bajo consumo de memoria (máximo 1 Worker activo)</span>
+          </label>
+          <label class="inline-option">
             <input id="pref-prewarm" type="checkbox" />
             <span>Precalentar un Worker Pyodide en segundo plano al iniciar</span>
           </label>
@@ -929,9 +1018,46 @@
         <div class="stack">
           <div class="inline-actions" style="justify-content: space-between">
             <h2 style="margin: 0">Instancias activas en RAM</h2>
-            <span id="pref-workers-summary" class="badge">Workers tibios: 0/3</span>
+            <div class="inline-actions">
+              <span id="pref-workers-summary" class="badge">Workers tibios: 0/3</span>
+              <button id="btn-restart-all-workers" type="button" class="btn btn-sm" title="Cerrar y reiniciar todos los Workers sin cerrar paltaforma">
+                Reiniciar todos
+              </button>
+            </div>
           </div>
           <ul id="active-instances-list" class="profiles-list"></ul>
+
+          <h2>Entorno Pyodide y logs del host</h2>
+          <div class="inline-actions">
+            <button id="btn-verify-pyodide" type="button" class="btn btn-sm">
+              Verificar archivos de Pyodide (SHA-256)
+            </button>
+            <button id="btn-repair-pyodide" type="button" class="btn btn-sm btn-primary" hidden>
+              Reparar archivos dañados
+            </button>
+          </div>
+          <p id="pyodide-verify-out" class="muted" hidden></p>
+
+          <details class="branding-details">
+            <summary>Visor integrado de logs/host.log</summary>
+            <div class="stack" style="margin-top: 0.45rem">
+              <div class="inline-actions">
+                <select id="host-log-level-filter" aria-label="Filtrar nivel de log">
+                  <option value="all">Todos los niveles</option>
+                  <option value="info">info</option>
+                  <option value="warn">warn</option>
+                  <option value="error">error</option>
+                </select>
+                <button id="btn-refresh-host-log" type="button" class="btn btn-sm">Actualizar</button>
+              </div>
+              <pre id="host-log-viewer" class="dev-console-output" style="max-height: 180px"></pre>
+            </div>
+          </details>
+
+          <details class="branding-details">
+            <summary>Historial de enlaces paltaforma:// recibidos (últimos 5)</summary>
+            <ul id="deeplink-history-list" class="profiles-list" style="margin-top: 0.45rem"></ul>
+          </details>
 
           <h2>Paleta rápida (Ctrl+K)</h2>
           <div class="inline-actions">
@@ -992,6 +1118,10 @@
         Un enlace externo pidió ejecutar una acción dentro de una aplicación. Revisá los parámetros antes de continuar:
       </p>
       <div id="deeplink-confirm-details" class="inspect-box"></div>
+      <label class="inline-option" style="margin-top: 0.5rem">
+        <input id="deeplink-remember-trust" type="checkbox" />
+        <span>Recordar confianza para esta acción <code>paltaforma://</code> en futuras aperturas</span>
+      </label>
       <form method="dialog" class="dialog-actions">
         <button value="cancel" class="btn" autofocus>Solo abrir la app (sin ejecutar)</button>
         <button value="confirm" class="btn btn-primary">Confirmar y ejecutar</button>

@@ -71,6 +71,13 @@ interface GlobalSettings {
   app_collections?: Record<string, string[]>;
   app_notes?: Record<string, string>;
   custom_shortcuts?: Record<string, string>;
+  screen_lock_minutes?: number;
+  dismissed_notices?: string[];
+  trusted_deeplink_actions?: string[];
+  auto_backup_encrypt?: boolean;
+  credential_updated_at?: Record<string, string>;
+  offline_modules?: string[];
+  low_memory_mode?: boolean;
 }
 
 interface ProfileStorageStats {
@@ -261,6 +268,7 @@ interface ParsedDeepLink {
   profile_id: string;
   tab?: string | null;
   action?: string | null;
+  safe_mode?: boolean;
   params: Record<string, string>;
   raw_uri: string;
   tainted: boolean;
@@ -294,6 +302,9 @@ interface PrintProfile {
   presets?: PrintPreset[];
   font_family?: "sans" | "serif" | "mono";
   accent_color?: string | null;
+  watermark_opacity?: number;
+  show_page_numbers?: boolean;
+  signature_slot?: string | null;
 }
 
 interface VerifiedTypstPackageStatus {
@@ -315,6 +326,10 @@ interface NetAuditEntry {
   cache_stale?: boolean | null;
   bytes: number;
   error_code: string | null;
+  redirect_count?: number;
+  final_host?: string | null;
+  injected_auth_header?: string | null;
+  sanitized_headers?: string[];
 }
 
 interface BootstrapStatus {
@@ -335,6 +350,9 @@ interface InstallInspection {
   requires_reconsent: boolean;
   unsigned_local_warning: boolean;
   permissions_summary: string[];
+  high_impact_permissions?: string[];
+  added_permissions?: string[];
+  removed_permissions?: string[];
 }
 
 interface ActivePrintJob {
@@ -709,6 +727,16 @@ let splitSecondaryViewId: string | null = null;
 let viewNavHistory: string[] = [];
 let viewNavCursor = -1;
 let activePrivatePreviewBlobUrl: string | null = null;
+let brandSignatureBlobUrl: string | null = null;
+let screenLocked = false;
+let lastActivityAtMs = Date.now();
+const deepLinkHistory: Array<{
+  at: string;
+  uri: string;
+  module_id: string;
+  action: string | null;
+  approved: boolean;
+}> = [];
 
 function activeSourceLabel(moduleId?: string | null): string {
   const target = moduleId ?? activeModuleId;
@@ -1593,6 +1621,12 @@ async function openApp(
     elTaintBanner.hidden = !meta?.tainted;
     elBrandIcon.src = moduleIconUrls.get(moduleId) ?? "/icon.png";
     elActiveTitle.textContent = mod.name;
+    // Fase 5 #205: Subtle top accent bar matching active profile color
+    const accentBar = document.getElementById("profile-accent-bar") as HTMLElement | null;
+    if (accentBar) {
+      const pColor = mod.profiles?.[profileId]?.color || "#2d6a4f";
+      accentBar.style.setProperty("--profile-accent", pColor);
+    }
     renderProfileSelector();
     updateAppBreadcrumb();
     syncDevWatcher();
@@ -2259,7 +2293,26 @@ async function openPrintPreviewModal(job: ActivePrintJob | null) {
   (document.getElementById("preview-paper") as HTMLSelectElement).value = pp.paper || "a4";
   // Fase 1 #28: Restore last PDF standard & preset remembered for this profile
   (document.getElementById("preview-standard") as HTMLSelectElement).value = pp.pdf_standard || "1.7";
-  (document.getElementById("preview-watermark") as HTMLSelectElement).value = pp.watermark ?? "";
+  const wmSel = document.getElementById("preview-watermark") as HTMLSelectElement;
+  const wmCustom = document.getElementById("preview-watermark-custom") as HTMLInputElement | null;
+  const knownWms = ["", "BORRADOR", "COPIA", "CONFIDENCIAL"];
+  if (pp.watermark && !knownWms.includes(pp.watermark)) {
+    wmSel.value = "__custom__";
+    if (wmCustom) {
+      wmCustom.value = pp.watermark;
+      wmCustom.hidden = false;
+    }
+  } else {
+    wmSel.value = pp.watermark ?? "";
+    if (wmCustom) {
+      wmCustom.value = "";
+      wmCustom.hidden = true;
+    }
+  }
+  const wmOp = document.getElementById("preview-watermark-opacity") as HTMLInputElement | null;
+  if (wmOp) wmOp.value = String(Math.round((pp.watermark_opacity ?? 0.15) * 100));
+  const pgNumEl = document.getElementById("preview-page-numbers") as HTMLInputElement | null;
+  if (pgNumEl) pgNumEl.checked = pp.show_page_numbers !== false;
   (document.getElementById("preview-zoom") as HTMLSelectElement).value = "fit";
   previewRenderer.setZoom("fit");
   (document.getElementById("preview-branding") as HTMLInputElement).checked =
@@ -2272,6 +2325,7 @@ async function openPrintPreviewModal(job: ActivePrintJob | null) {
     }
   }
   await refreshBrandLogoPreview();
+  await refreshBrandSignaturePreview();
 
   const btnExport = document.getElementById("btn-preview-export") as HTMLButtonElement;
   const btnRefresh = document.getElementById("btn-preview-refresh") as HTMLButtonElement;
@@ -2296,11 +2350,56 @@ async function openPrintPreviewModal(job: ActivePrintJob | null) {
   }
 }
 
+function getActiveWatermarkText(): string | null {
+  const sel = (document.getElementById("preview-watermark") as HTMLSelectElement | null)?.value ?? "";
+  if (sel === "__custom__") {
+    const custom = (document.getElementById("preview-watermark-custom") as HTMLInputElement | null)?.value.trim();
+    return custom || null;
+  }
+  return sel || null;
+}
+
+function getActiveWatermarkOpacity(): number {
+  const raw = Number((document.getElementById("preview-watermark-opacity") as HTMLInputElement | null)?.value ?? 15);
+  return Math.max(0.05, Math.min(0.5, (Number.isFinite(raw) ? raw : 15) / 100));
+}
+
+async function refreshBrandSignaturePreview() {
+  const img = document.getElementById("brand-signature-preview") as HTMLImageElement | null;
+  const btnRem = document.getElementById("btn-remove-signature") as HTMLButtonElement | null;
+  if (brandSignatureBlobUrl) {
+    URL.revokeObjectURL(brandSignatureBlobUrl);
+    brandSignatureBlobUrl = null;
+  }
+  if (img) img.hidden = true;
+  if (btnRem) btnRem.hidden = true;
+  if (!activeModuleId || !img || !btnRem) return;
+  try {
+    const res = await invoke<{ present: boolean; mime?: string; data_base64?: string }>(
+      "read_profile_signature",
+      { moduleId: activeModuleId, profileId: activeProfileId }
+    );
+    if (!res.present || !res.data_base64) return;
+    const bin = atob(res.data_base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    brandSignatureBlobUrl = URL.createObjectURL(new Blob([bytes], { type: res.mime ?? "image/png" }));
+    img.src = brandSignatureBlobUrl;
+    img.hidden = false;
+    btnRem.hidden = false;
+  } catch {
+    // ignore missing signature
+  }
+}
+
 async function refreshPrintPreview() {
   if (!activeModuleId || !activePrintJob) return;
   const paper = (document.getElementById("preview-paper") as HTMLSelectElement).value;
   const pdfStandard = (document.getElementById("preview-standard") as HTMLSelectElement).value;
-  const watermark = (document.getElementById("preview-watermark") as HTMLSelectElement).value || null;
+  const watermark = getActiveWatermarkText();
+  const watermarkOpacity = getActiveWatermarkOpacity();
+  const showPageNumbers =
+    (document.getElementById("preview-page-numbers") as HTMLInputElement | null)?.checked !== false;
   const includeBranding = (document.getElementById("preview-branding") as HTMLInputElement).checked;
   const margins =
     (document.getElementById("preview-margins") as HTMLSelectElement | null)?.value || "normal";
@@ -2327,6 +2426,8 @@ async function refreshPrintPreview() {
           pdf_standard: pdfStandard,
           include_branding: includeBranding,
           watermark,
+          watermark_opacity: watermarkOpacity,
+          show_page_numbers: showPageNumbers,
           margins,
         },
       },
@@ -2347,9 +2448,22 @@ async function refreshPrintPreview() {
     estimated_pdf_bytes?: number | null;
     pdf_standard?: string;
     standard_compliant?: boolean;
+    glyph_warnings?: string[];
   };
   activePrintJob.totalPages = data.page_count;
   previewRenderer.renderPages(data.pages, data.page_count);
+
+  // Fase 5 #230: Surface missing glyph/emoji warnings before exporting PDF
+  const glyphWarnEl = document.getElementById("preview-glyph-warnings") as HTMLElement | null;
+  if (glyphWarnEl) {
+    const gw = data.glyph_warnings ?? [];
+    if (gw.length > 0) {
+      glyphWarnEl.textContent = `⚠ Símbolos o emojis posiblemente ausentes en la fuente embebida del PDF: ${gw.join(", ")}.`;
+      glyphWarnEl.hidden = false;
+    } else {
+      glyphWarnEl.hidden = true;
+    }
+  }
 
   // #58 Estimated PDF size + standard compliance badge
   const stdLabel =
@@ -2374,8 +2488,29 @@ async function refreshPrintPreview() {
 
 async function handleActionResponse(res: any, outputSlot?: HTMLElement) {
   if (!res) return;
+  // Fase 5 #214: Cooperative Undo Toast when Python returns `undo_action`
+  const undoAction =
+    typeof res.undo_action === "string" && res.undo_action.trim() && activeModuleId
+      ? {
+          label: typeof res.undo_label === "string" ? res.undo_label : "Deshacer",
+          onClick: () => {
+            if (!activeModuleId) return;
+            void executeAction(
+              activeModuleId,
+              res.undo_action,
+              (res.undo_payload && typeof res.undo_payload === "object" ? res.undo_payload : {}) as Record<
+                string,
+                unknown
+              >
+            )
+              .then((undoRes) => handleActionResponse(undoRes, outputSlot))
+              .catch((e: any) => showToast("error", e?.message ?? String(e)));
+          },
+        }
+      : undefined;
+
   if (res.type === "notification") {
-    showToast(res.level ?? "info", String(res.message ?? ""));
+    showToast(res.level ?? "info", String(res.message ?? ""), undefined, undoAction);
   } else if (res.type === "print_preview") {
     await openPrintPreviewModal({
       template: String(res.template ?? "@platform/report:1.0"),
@@ -2396,11 +2531,12 @@ async function handleActionResponse(res: any, outputSlot?: HTMLElement) {
       "timeline",
       "markdown",
       "table",
+      "diff",
     ].includes(res.type)
   ) {
     outputSlot.replaceChildren(renderVisualizationBlock(document, res));
     if (res.notice) {
-      showToast("success", String(res.notice));
+      showToast("success", String(res.notice), undefined, undoAction);
     }
   }
   if (
@@ -2739,11 +2875,13 @@ document.getElementById("btn-profile-create")?.addEventListener("click", async (
   }
 });
 
-document.getElementById("btn-profile-duplicate")?.addEventListener("click", async () => {
+async function duplicateActiveProfileFlow(schemaOnly: boolean) {
   if (!activeModuleId) return;
   const labelInput = document.getElementById("new-profile-label") as HTMLInputElement;
   const idInput = document.getElementById("new-profile-id") as HTMLInputElement;
-  const dstLabel = labelInput.value.trim() || `Copia de ${activeProfileId}`;
+  const dstLabel =
+    labelInput.value.trim() ||
+    (schemaOnly ? `Estructura de ${activeProfileId}` : `Copia de ${activeProfileId}`);
   const dstProfileId =
     idInput.value.trim().toLowerCase() ||
     dstLabel
@@ -2756,17 +2894,31 @@ document.getElementById("btn-profile-duplicate")?.addEventListener("click", asyn
       srcProfileId: activeProfileId,
       dstProfileId,
       dstLabel,
+      schemaOnly,
     });
     labelInput.value = "";
     idInput.value = "";
     hostSettings = await invoke<GlobalSettings>("get_global_settings");
-  applyHostAppearance(hostSettings);
-  await refreshModules();
+    applyHostAppearance(hostSettings);
+    await refreshModules();
     renderProfilesModal();
-    showToast("success", `Perfil duplicado como '${dstLabel}'.`);
+    showToast(
+      "success",
+      schemaOnly
+        ? `Estructura vacía clonada en el perfil '${dstLabel}' (sin movimientos).`
+        : `Perfil duplicado como '${dstLabel}'.`
+    );
   } catch (e: any) {
     showToast("error", e?.message ?? String(e));
   }
+}
+
+document.getElementById("btn-profile-duplicate")?.addEventListener("click", () => {
+  void duplicateActiveProfileFlow(false);
+});
+// Fase 5 #224: Clone profile schema-only (empty SQLite tables + settings + templates)
+document.getElementById("btn-profile-duplicate-schema")?.addEventListener("click", () => {
+  void duplicateActiveProfileFlow(true);
 });
 
 elBtnPrintSettings.addEventListener("click", () => {
@@ -2980,7 +3132,10 @@ document.getElementById("btn-preview-export")?.addEventListener("click", async (
   if (!activeModuleId || !activePrintJob) return;
   const paper = (document.getElementById("preview-paper") as HTMLSelectElement).value;
   const pdfStandard = (document.getElementById("preview-standard") as HTMLSelectElement).value;
-  const watermark = (document.getElementById("preview-watermark") as HTMLSelectElement).value || null;
+  const watermark = getActiveWatermarkText();
+  const watermarkOpacity = getActiveWatermarkOpacity();
+  const showPageNumbers =
+    (document.getElementById("preview-page-numbers") as HTMLInputElement | null)?.checked !== false;
   const includeBranding = (document.getElementById("preview-branding") as HTMLInputElement).checked;
   const margins =
     (document.getElementById("preview-margins") as HTMLSelectElement | null)?.value || "normal";
@@ -3002,6 +3157,8 @@ document.getElementById("btn-preview-export")?.addEventListener("click", async (
         pdf_standard: pdfStandard,
         include_branding: includeBranding,
         watermark,
+        watermark_opacity: watermarkOpacity,
+        show_page_numbers: showPageNumbers,
         margins,
         page_selection: pageSelection,
       },
@@ -3012,6 +3169,59 @@ document.getElementById("btn-preview-export")?.addEventListener("click", async (
     showToast("error", resp.error?.message ?? "No se pudo exportar el PDF.");
   } else if ((resp.data as any)?.exported) {
     showToast("success", "PDF guardado correctamente.");
+  }
+});
+
+// Fase 5 #226/#227/#228/#229: Custom watermark, opacity, page numbers, grayscale & graphic signature
+document.getElementById("preview-watermark")?.addEventListener("change", (e) => {
+  const customIn = document.getElementById("preview-watermark-custom") as HTMLInputElement | null;
+  const isCustom = (e.target as HTMLSelectElement).value === "__custom__";
+  if (customIn) {
+    customIn.hidden = !isCustom;
+    if (isCustom) customIn.focus();
+  }
+});
+document.getElementById("preview-watermark-custom")?.addEventListener("change", () => {
+  if (activePrintJob) void refreshPrintPreview();
+});
+document.getElementById("preview-watermark-opacity")?.addEventListener("change", () => {
+  if (activePrintJob) void refreshPrintPreview();
+});
+document.getElementById("preview-page-numbers")?.addEventListener("change", () => {
+  if (activePrintJob) void refreshPrintPreview();
+});
+document.getElementById("preview-grayscale")?.addEventListener("change", (e) => {
+  elPreviewPagesContainer.classList.toggle("is-grayscale", (e.target as HTMLInputElement).checked);
+});
+document.getElementById("btn-pick-signature")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const updated = await invoke<PrintProfile | null>("pick_and_set_profile_signature", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    });
+    if (!updated) return;
+    activePrintProfile = updated;
+    await refreshBrandSignaturePreview();
+    showToast("success", "Firma gráfica guardada en el perfil.");
+    if (activePrintJob) await refreshPrintPreview();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+document.getElementById("btn-remove-signature")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  try {
+    const updated = await invoke<PrintProfile>("remove_profile_signature", {
+      moduleId: activeModuleId,
+      profileId: activeProfileId,
+    });
+    activePrintProfile = updated;
+    await refreshBrandSignaturePreview();
+    showToast("info", "Firma gráfica quitada del perfil.");
+    if (activePrintJob) await refreshPrintPreview();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
   }
 });
 
@@ -3066,7 +3276,12 @@ document.getElementById("btn-save-branding")?.addEventListener("click", async ()
     logo_slot:
       (document.getElementById("brand-logo") as HTMLInputElement).value.trim() || null,
     include_branding: (document.getElementById("preview-branding") as HTMLInputElement).checked,
-    watermark: (document.getElementById("preview-watermark") as HTMLSelectElement).value || null,
+    watermark: getActiveWatermarkText(),
+    watermark_opacity: getActiveWatermarkOpacity(),
+    show_page_numbers:
+      (document.getElementById("preview-page-numbers") as HTMLInputElement | null)?.checked !==
+      false,
+    signature_slot: activePrintProfile?.signature_slot ?? null,
     pdf_standard: (document.getElementById("preview-standard") as HTMLSelectElement).value,
     last_preset: chosenPreset,
     presets: existingPresets,
@@ -3278,14 +3493,61 @@ function openInstallConsentModal(zipPath: string, insp: InstallInspection) {
   const p = document.createElement("p");
   p.textContent = `${insp.name} (${insp.module_id}) v${insp.version} — ${insp.summary}`;
   sumEl.appendChild(p);
-  // Fase 3 #105: Show explicit version diff & permission-change notice on upgrade
-  if (insp.is_upgrade && insp.previous_version) {
-    const diffP = document.createElement("p");
-    diffP.className = "badge";
-    diffP.textContent = insp.requires_reconsent
-      ? `Actualización: v${insp.previous_version} → v${insp.version} · ⚠ Solicita permisos ampliados`
-      : `Actualización: v${insp.previous_version} → v${insp.version} · Sin nuevos permisos`;
-    sumEl.appendChild(diffP);
+  // Fase 3 #105 + Fase 5 #203: Explicit version & added/removed permissions diff («Qué cambió»)
+  const diffBox = document.getElementById("install-diff-box") as HTMLElement | null;
+  if (diffBox) {
+    diffBox.replaceChildren();
+    if (insp.is_upgrade && insp.previous_version) {
+      const h = document.createElement("strong");
+      h.textContent = `Qué cambió: v${insp.previous_version} → v${insp.version}`;
+      diffBox.appendChild(h);
+      const added = insp.added_permissions ?? [];
+      const removed = insp.removed_permissions ?? [];
+      if (added.length === 0 && removed.length === 0) {
+        const noDiff = document.createElement("div");
+        noDiff.className = "muted";
+        noDiff.textContent = "Sin cambios en los permisos solicitados.";
+        diffBox.appendChild(noDiff);
+      } else {
+        for (const a of added) {
+          const d = document.createElement("div");
+          d.textContent = `+ Nuevo permiso: ${a}`;
+          diffBox.appendChild(d);
+        }
+        for (const r of removed) {
+          const d = document.createElement("div");
+          d.className = "muted";
+          d.textContent = `− Permiso quitado: ${r}`;
+          diffBox.appendChild(d);
+        }
+      }
+      diffBox.hidden = false;
+    } else {
+      diffBox.hidden = true;
+    }
+  }
+
+  // Fase 5 #202: Distinct orange visual warning when package requests high-impact permissions
+  const hiBox = document.getElementById("install-high-impact") as HTMLElement | null;
+  if (hiBox) {
+    hiBox.replaceChildren();
+    const hiList = insp.high_impact_permissions ?? [];
+    if (hiList.length > 0) {
+      const title = document.createElement("strong");
+      title.textContent = "⚠ Permisos de mayor impacto detectados:";
+      hiBox.appendChild(title);
+      const ul = document.createElement("ul");
+      ul.style.margin = "0.35rem 0 0";
+      for (const item of hiList) {
+        const li = document.createElement("li");
+        li.textContent = item;
+        ul.appendChild(li);
+      }
+      hiBox.appendChild(ul);
+      hiBox.hidden = false;
+    } else {
+      hiBox.hidden = true;
+    }
   }
 
   const listEl = document.getElementById("install-permissions") as HTMLElement;
@@ -3513,6 +3775,30 @@ function renderPrivateFilesList() {
       });
       acts.appendChild(btnImg);
     }
+
+    // Fase 5 #233: Compute and display SHA-256 of any private file directly from "Mis datos"
+    const btnSha = document.createElement("button");
+    btnSha.type = "button";
+    btnSha.className = "btn btn-sm btn-ghost";
+    btnSha.textContent = "SHA-256";
+    btnSha.title = "Calcular y copiar suma de verificación SHA-256";
+    btnSha.addEventListener("click", async () => {
+      try {
+        const res = await invoke<{ key: string; sha256: string; size_bytes: number }>(
+          "get_private_file_sha256",
+          { moduleId: modId, profileId: pid, key: pf.key }
+        );
+        try {
+          await navigator.clipboard.writeText(res.sha256);
+        } catch {
+          // ignore clipboard errors
+        }
+        showToast("info", `SHA-256 (${res.key}): ${res.sha256}`);
+      } catch (e: any) {
+        showToast("error", e?.message ?? String(e));
+      }
+    });
+    acts.appendChild(btnSha);
 
     // Fase 2 #84: Copy relative key
     const btnKey = document.createElement("button");
@@ -3790,11 +4076,43 @@ async function refreshDataModal() {
     }
   }
 
-  // #48 Auto-backup dir label
+  // #48 Auto-backup dir label + Fase 5 #221/#222 encryption status & latest health check
   const autoLbl = document.getElementById("auto-backup-dir-label") as HTMLElement;
+  const autoEncOn = Boolean(hostSettings.auto_backup_encrypt);
   autoLbl.textContent = hostSettings.auto_backup_dir
-    ? `Carpeta configurada: ${hostSettings.auto_backup_dir} (rotación de últimos 4 respaldos)`
+    ? `Carpeta configurada: ${hostSettings.auto_backup_dir} (rotación de últimos 4 respaldos · ${autoEncOn ? "Cifrado 🔒" : "Sin cifrar"})`
     : "Sin carpeta automática configurada.";
+  const btnAutoDis = document.getElementById("btn-autobackup-decrypt-disable") as HTMLButtonElement | null;
+  if (btnAutoDis) btnAutoDis.hidden = !autoEncOn;
+  const healthBadge = document.getElementById("auto-backup-health-badge") as HTMLElement | null;
+  if (healthBadge) {
+    if (hostSettings.auto_backup_dir) {
+      const health = await invoke<{
+        found: boolean;
+        file_name?: string;
+        modified_at?: string;
+        size_bytes?: number;
+        integrity_ok: boolean;
+        encrypted?: boolean;
+        message?: string;
+        error?: string;
+      }>("check_latest_auto_backup_health_cmd", { moduleId: modId, profileId: pid }).catch(() => null);
+      if (health?.found) {
+        const dt = health.modified_at
+          ? new Date(health.modified_at).toLocaleString("es-AR")
+          : "";
+        healthBadge.textContent = health.integrity_ok
+          ? `Último auto-respaldo: OK ✓ (${health.file_name}, ${formatBytes(health.size_bytes ?? 0)}, ${dt}${health.encrypted ? ", cifrado" : ""})`
+          : `Último auto-respaldo: ⚠ ${health.error ?? "No se pudo verificar integridad"} (${health.file_name ?? ""})`;
+        healthBadge.hidden = false;
+      } else {
+        healthBadge.textContent = health?.message ?? "";
+        healthBadge.hidden = !health?.message;
+      }
+    } else {
+      healthBadge.hidden = true;
+    }
+  }
 
   // #49 + Fase 3 #121: Searchable pre-migration / pre-restore DB backups
   lastDbBackupsSnapshot = dbBackups;
@@ -4445,7 +4763,16 @@ function renderAuditEntries(filterText: string) {
     const st = item.error_code
       ? `ERROR ${item.error_code}`
       : `HTTP ${item.status ?? "?"}${cacheSuffix}`;
-    li.textContent = `[${item.profile_id}] ${item.method} ${item.host} → ${st} (${item.bytes} B)`;
+    // Fase 5 #238 & #240: Show redirect hops + sanitized auth header name (never value!)
+    const redirPart =
+      typeof item.redirect_count === "number" && item.redirect_count > 0
+        ? ` · ↪ ${item.redirect_count} redir.${item.final_host ? ` → ${item.final_host}` : ""}`
+        : "";
+    const authPart = item.injected_auth_header ? ` · auth[${item.injected_auth_header}]` : "";
+    li.textContent = `[${item.profile_id}] ${item.method} ${item.host} → ${st} (${item.bytes} B)${redirPart}${authPart}`;
+    if (item.sanitized_headers && item.sanitized_headers.length > 0) {
+      li.title = `Cabeceras enviadas (sin valores): ${item.sanitized_headers.join(", ")}`;
+    }
     ul.appendChild(li);
   }
   auditBox.appendChild(ul);
@@ -4745,14 +5072,46 @@ async function openSettingsModal(initialTab: "config" | "data" = "config") {
     hostsSec.hidden = true;
   }
 
-  // #73 Keychain auth_profiles with configured/unconfigured status check
+  // Fase 5 #239: Per-application offline toggle
+  const appOffChk = document.getElementById("settings-app-offline-toggle") as HTMLInputElement | null;
+  if (appOffChk) {
+    appOffChk.checked = (hostSettings.offline_modules ?? []).includes(modId);
+    appOffChk.onchange = async () => {
+      const cur = new Set(hostSettings.offline_modules ?? []);
+      if (appOffChk.checked) cur.add(modId);
+      else cur.delete(modId);
+      hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+        settings: { ...hostSettings, offline_modules: [...cur] },
+      });
+      showToast(
+        "info",
+        appOffChk.checked
+          ? `Red bloqueada temporalmente solo para ${activeSourceLabel(modId)}.`
+          : `Red rehabilitada para ${activeSourceLabel(modId)}.`
+      );
+    };
+  }
+
+  // #73 + Fase 5 #236/#237: Keychain health banner + credential rotation timestamps
   const authSection = document.getElementById("settings-auth-section") as HTMLElement;
   const authContainer = document.getElementById("settings-auth-profiles") as HTMLElement;
+  const kcWarn = document.getElementById("settings-keychain-warning") as HTMLElement | null;
   authContainer.replaceChildren();
   const authProfiles = mod?.granted_scopes.net?.auth_profiles ?? {};
   const authEntries = Object.entries(authProfiles);
   if (authEntries.length > 0) {
     authSection.hidden = false;
+    if (kcWarn) {
+      const kc = await invoke<{ available: boolean; message: string }>(
+        "check_keychain_health_cmd"
+      ).catch(() => ({ available: false, message: "No se pudo verificar el llavero del SO." }));
+      if (!kc.available) {
+        kcWarn.textContent = `⚠ ${kc.message}`;
+        kcWarn.hidden = false;
+      } else {
+        kcWarn.hidden = true;
+      }
+    }
     const statusMap = await invoke<Record<string, boolean>>("check_auth_profile_status", {
       moduleId: modId,
       profileId: activeProfileId,
@@ -4765,7 +5124,9 @@ async function openSettingsModal(initialTab: "config" | "data" = "config") {
       const lbl = document.createElement("span");
       const statusBadge = document.createElement("span");
       statusBadge.className = "badge";
-      statusBadge.textContent = statusMap[name] ? "Configurada ✓" : "Sin configurar";
+      const rotIso = hostSettings.credential_updated_at?.[`${modId}::${activeProfileId}::${name}`];
+      const rotDate = rotIso ? ` · rotada ${new Date(rotIso).toLocaleDateString("es-AR")}` : "";
+      statusBadge.textContent = statusMap[name] ? `Configurada ✓${rotDate}` : "Sin configurar";
       lbl.textContent = `${cfg.label ?? name} (${cfg.host} · ${cfg.header})`;
       const inp = document.createElement("input");
       inp.type = "password";
@@ -5461,6 +5822,21 @@ const commandPalette = bindCommandPalette(
         run: () => elBtnHistory.click(),
       },
       {
+        id: "act:lock-screen",
+        label: "Bloquear pantalla (telón de privacidad)",
+        category: "Host",
+        shortcut: "Ctrl+L",
+        keywords: ["bloquear", "privacidad", "lock", "pantalla"],
+        run: () => lockPrivacyScreen(),
+      },
+      {
+        id: "act:deeplink-history",
+        label: `Ver historial de enlaces paltaforma:// (${deepLinkHistory.length})`,
+        category: "Diagnóstico",
+        keywords: ["deeplink", "enlaces", "paltaforma", "historial"],
+        run: () => openHostPrefsModal(),
+      },
+      {
         id: "act:home",
         label: "Volver al lanzador de aplicaciones",
         category: "Host",
@@ -5748,6 +6124,23 @@ async function renderHostPrefsDynamicPanels() {
       li.className = "profile-row";
       const txt = document.createElement("span");
       txt.textContent = `${sc.name} [${sc.trust_level}] · SHA-256: ${sc.sha256.slice(0, 12)}…`;
+      const btnPing = document.createElement("button");
+      btnPing.type = "button";
+      btnPing.className = "btn btn-sm";
+      btnPing.textContent = "Probar ping";
+      btnPing.addEventListener("click", async () => {
+        try {
+          const res = await invoke<{ latency_ms: number; response: unknown }>("ping_sidecar_cmd", {
+            sidecarName: sc.name,
+          });
+          showToast(
+            "success",
+            `Sidecar '${sc.name}' respondió en ${res.latency_ms} ms: ${JSON.stringify(res.response)}`
+          );
+        } catch (e: any) {
+          showToast("error", `Error al probar '${sc.name}': ${e?.message ?? String(e)}`);
+        }
+      });
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn btn-sm btn-danger";
@@ -5757,9 +6150,54 @@ async function renderHostPrefsDynamicPanels() {
         showToast("info", `Sidecar '${sc.name}' quitado.`);
         await renderHostPrefsDynamicPanels();
       });
-      li.append(txt, btn);
+      const scActs = document.createElement("div");
+      scActs.className = "inline-actions";
+      scActs.append(btnPing, btn);
+      li.append(txt, scActs);
       sidecarsEl.appendChild(li);
     }
+  }
+
+  // Fase 5 #206: Render last 5 received paltaforma:// deep links
+  const dlHistEl = document.getElementById("deeplink-history-list") as HTMLElement | null;
+  if (dlHistEl) {
+    dlHistEl.replaceChildren();
+    if (deepLinkHistory.length === 0) {
+      const li = document.createElement("li");
+      li.className = "muted";
+      li.textContent = "Todavía no se recibieron enlaces externos paltaforma:// en esta sesión.";
+      dlHistEl.appendChild(li);
+    } else {
+      for (const item of deepLinkHistory) {
+        const li = document.createElement("li");
+        li.className = "profile-row";
+        li.textContent = `[${item.at}] ${item.uri} · ${item.approved ? "Aprobado ✓" : "Rechazado / solo apertura"}`;
+        dlHistEl.appendChild(li);
+      }
+    }
+  }
+}
+
+async function refreshHostLogViewer() {
+  const viewer = document.getElementById("host-log-viewer") as HTMLElement | null;
+  if (!viewer) return;
+  const lvl =
+    (document.getElementById("host-log-level-filter") as HTMLSelectElement | null)?.value || "all";
+  try {
+    const entries = await invoke<
+      Array<{ ts?: string; level?: string; component?: string; message?: string }>
+    >("read_host_log_tail_cmd", { maxLines: 200, levelFilter: lvl });
+    viewer.textContent =
+      entries.length === 0
+        ? "(Sin entradas en logs/host.log para este filtro)"
+        : entries
+            .map(
+              (e) =>
+                `${e.ts ? e.ts.slice(11, 19) : "--:--:--"} [${(e.level ?? "info").toUpperCase()}] (${e.component ?? "host"}) ${e.message ?? ""}`
+            )
+            .join("\n");
+  } catch (e: any) {
+    viewer.textContent = `No se pudo leer host.log: ${e?.message ?? String(e)}`;
   }
 }
 
@@ -5799,7 +6237,12 @@ function openHostPrefsModal() {
     hostSettings.custom_shortcuts?.offline ?? "Ctrl+Shift+O";
   (document.getElementById("pref-key-dev-reload") as HTMLInputElement).value =
     hostSettings.custom_shortcuts?.dev_reload ?? "Ctrl+R";
+  const slMin = document.getElementById("pref-screen-lock-minutes") as HTMLInputElement | null;
+  if (slMin) slMin.value = String(hostSettings.screen_lock_minutes ?? 0);
+  const lowMem = document.getElementById("pref-low-memory") as HTMLInputElement | null;
+  if (lowMem) lowMem.checked = Boolean(hostSettings.low_memory_mode);
   void renderHostPrefsDynamicPanels();
+  void refreshHostLogViewer();
   dlgHostPrefs.showModal();
 }
 
@@ -5893,7 +6336,18 @@ document.getElementById("btn-save-host-prefs")?.addEventListener("click", async 
     idle_suspend_minutes:
       Number((document.getElementById("pref-idle-minutes") as HTMLInputElement).value) || 15,
     max_warm_workers:
-      Number((document.getElementById("pref-max-workers") as HTMLInputElement).value) || 3,
+      (document.getElementById("pref-low-memory") as HTMLInputElement | null)?.checked
+        ? 1
+        : Number((document.getElementById("pref-max-workers") as HTMLInputElement).value) || 3,
+    low_memory_mode: Boolean(
+      (document.getElementById("pref-low-memory") as HTMLInputElement | null)?.checked
+    ),
+    screen_lock_minutes: Math.max(
+      0,
+      Number(
+        (document.getElementById("pref-screen-lock-minutes") as HTMLInputElement | null)?.value
+      ) || 0
+    ),
     prewarm_worker: (document.getElementById("pref-prewarm") as HTMLInputElement).checked,
     backup_reminder_days: Math.max(
       0,
@@ -6253,11 +6707,18 @@ document.getElementById("btn-tpl-preview")?.addEventListener("click", async () =
 async function createShortcutForActive() {
   if (!activeModuleId) return;
   try {
+    const safeMode = Boolean(
+      (document.getElementById("shortcut-safe-mode") as HTMLInputElement | null)?.checked
+    );
     const dest = await invoke<string>("create_desktop_shortcut", {
       moduleId: activeModuleId,
       profileId: activeProfileId,
+      safeMode,
     });
-    showToast("success", `Acceso directo creado en ${dest}.`);
+    showToast(
+      "success",
+      `Acceso directo${safeMode ? " (Modo seguro)" : ""} creado en ${dest}.`
+    );
   } catch (e: any) {
     showToast("error", e?.message ?? String(e));
   }
@@ -6275,41 +6736,69 @@ document.getElementById("btn-clear-taint")?.addEventListener("click", async () =
 });
 
 async function handleDeepLink(dl: ParsedDeepLink) {
-  await openApp(dl.module_id, dl.profile_id, false);
+  await openApp(dl.module_id, dl.profile_id, Boolean(dl.safe_mode));
   // Fase 3 #110: Jump directly to ?tab=<view_id> if provided
   if (dl.tab && activeSchema.views.length > 0) {
     const tIdx = activeSchema.views.findIndex((v) => String(v.id) === dl.tab);
     if (tIdx >= 0) await selectTabByIndex(tIdx);
   }
-  if (dl.tainted) {
+  const trustKey = dl.action ? `${dl.module_id}::${dl.action}` : null;
+  const alreadyTrusted = Boolean(
+    trustKey && (hostSettings.trusted_deeplink_actions ?? []).includes(trustKey)
+  );
+  if (dl.tainted && !alreadyTrusted) {
     await proxy.setInstanceTainted(dl.module_id, true, dl.profile_id);
     elTaintText.textContent = `Sesión abierta desde enlace externo (${dl.raw_uri}): escritura y sidecars bloqueados hasta confirmar.`;
     elTaintBanner.hidden = false;
   }
-  if (dl.action) {
-    // QoL #18: Preview paltaforma:// link & parameters before executing action
-    const detailsEl = document.getElementById("deeplink-confirm-details") as HTMLElement;
-    detailsEl.replaceChildren();
-    const rows = [
-      `Aplicación: ${activeSourceLabel(dl.module_id)} (${dl.module_id})`,
-      `Perfil: ${dl.profile_id}`,
-      `Acción solicitada: ${dl.action}`,
-      `Parámetros: ${Object.keys(dl.params).length > 0 ? JSON.stringify(dl.params) : "(ninguno)"}`,
-    ];
-    for (const r of rows) {
-      const div = document.createElement("div");
-      div.textContent = r;
-      detailsEl.appendChild(div);
-    }
-    dlgDeepLinkConfirm.returnValue = "";
-    dlgDeepLinkConfirm.showModal();
-    const confirmed = await new Promise<boolean>((resolve) => {
-      dlgDeepLinkConfirm.addEventListener(
-        "close",
-        () => resolve(dlgDeepLinkConfirm.returnValue === "confirm"),
-        { once: true }
-      );
+  const recordDl = (approved: boolean) => {
+    deepLinkHistory.unshift({
+      at: new Date().toLocaleTimeString("es-AR"),
+      uri: dl.raw_uri,
+      module_id: dl.module_id,
+      action: dl.action ?? null,
+      approved,
     });
+    if (deepLinkHistory.length > 5) deepLinkHistory.pop();
+  };
+  if (dl.action) {
+    let confirmed = alreadyTrusted;
+    if (!confirmed) {
+      // QoL #18 + Fase 5 #207: Preview paltaforma:// link & optional "Remember trust"
+      const detailsEl = document.getElementById("deeplink-confirm-details") as HTMLElement;
+      detailsEl.replaceChildren();
+      const rows = [
+        `Aplicación: ${activeSourceLabel(dl.module_id)} (${dl.module_id})`,
+        `Perfil: ${dl.profile_id}${dl.safe_mode ? " (Modo seguro)" : ""}`,
+        `Acción solicitada: ${dl.action}`,
+        `Parámetros: ${Object.keys(dl.params).length > 0 ? JSON.stringify(dl.params) : "(ninguno)"}`,
+      ];
+      for (const r of rows) {
+        const div = document.createElement("div");
+        div.textContent = r;
+        detailsEl.appendChild(div);
+      }
+      const rememberChk = document.getElementById("deeplink-remember-trust") as HTMLInputElement | null;
+      if (rememberChk) rememberChk.checked = false;
+      dlgDeepLinkConfirm.returnValue = "";
+      dlgDeepLinkConfirm.showModal();
+      confirmed = await new Promise<boolean>((resolve) => {
+        dlgDeepLinkConfirm.addEventListener(
+          "close",
+          () => resolve(dlgDeepLinkConfirm.returnValue === "confirm"),
+          { once: true }
+        );
+      });
+      if (confirmed && rememberChk?.checked && trustKey) {
+        const nextTrusted = Array.from(
+          new Set([...(hostSettings.trusted_deeplink_actions ?? []), trustKey])
+        );
+        hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+          settings: { ...hostSettings, trusted_deeplink_actions: nextTrusted },
+        });
+      }
+    }
+    recordDl(confirmed);
     if (!confirmed) {
       showToast("info", "Enlace abierto sin ejecutar la acción automática.");
       return;
@@ -6320,8 +6809,189 @@ async function handleDeepLink(dl: ParsedDeepLink) {
     } catch (e: any) {
       showToast("warning", e?.message ?? String(e));
     }
+  } else {
+    recordDl(true);
   }
 }
+
+// Fase 5 #201/#208: Privacy lock screen curtain (Ctrl+L, button, tray, inactivity)
+function lockPrivacyScreen() {
+  const overlay = document.getElementById("privacy-lock-overlay") as HTMLElement | null;
+  if (!overlay) return;
+  screenLocked = true;
+  overlay.hidden = false;
+  (document.getElementById("btn-unlock-screen") as HTMLButtonElement | null)?.focus();
+}
+
+function unlockPrivacyScreen() {
+  const overlay = document.getElementById("privacy-lock-overlay") as HTMLElement | null;
+  if (!overlay) return;
+  screenLocked = false;
+  lastActivityAtMs = Date.now();
+  overlay.hidden = true;
+}
+
+document.getElementById("btn-lock-screen")?.addEventListener("click", () => lockPrivacyScreen());
+document.getElementById("btn-unlock-screen")?.addEventListener("click", () => unlockPrivacyScreen());
+window.addEventListener("keydown", (e: KeyboardEvent) => {
+  lastActivityAtMs = Date.now();
+  if (screenLocked && e.key === "Enter") {
+    e.preventDefault();
+    unlockPrivacyScreen();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "l") {
+    e.preventDefault();
+    if (screenLocked) unlockPrivacyScreen();
+    else lockPrivacyScreen();
+  }
+});
+window.addEventListener("pointerdown", () => {
+  lastActivityAtMs = Date.now();
+});
+setInterval(() => {
+  const mins = hostSettings.screen_lock_minutes ?? 0;
+  if (mins > 0 && !screenLocked && activeModuleId && Date.now() - lastActivityAtMs >= mins * 60_000) {
+    lockPrivacyScreen();
+  }
+}, 15_000);
+
+// Fase 5 #204: Reset dismissed notices & reminders
+document.getElementById("btn-reset-dismissed-notices")?.addEventListener("click", async () => {
+  hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+    settings: { ...hostSettings, dismissed_notices: [] },
+  });
+  showToast("success", "Avisos y recordatorios descartados restablecidos.");
+});
+
+// Fase 5 #221: Auto-backup OS keychain encryption controls
+document.getElementById("btn-autobackup-encrypt")?.addEventListener("click", async () => {
+  const suggested = generateSpanishPassphrase(4);
+  const pass = window.prompt(
+    "Ingresá una contraseña para cifrar los respaldos automáticos rotativos (se guarda solo en el llavero del SO, nunca en settings.json):",
+    suggested
+  );
+  if (!pass) return;
+  try {
+    hostSettings = await invoke<GlobalSettings>("set_auto_backup_passphrase_cmd", {
+      passphrase: pass,
+    });
+    showToast("success", "Cifrado automático activado (clave guardada en el llavero del SO).");
+    await refreshDataModal();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+document.getElementById("btn-autobackup-decrypt-disable")?.addEventListener("click", async () => {
+  try {
+    hostSettings = await invoke<GlobalSettings>("delete_auto_backup_passphrase_cmd");
+    showToast("info", "Cifrado automático desactivado y clave eliminada del llavero.");
+    await refreshDataModal();
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// Fase 5 #223: Rekey an existing .appbackup without restoring
+document.getElementById("btn-rekey-backup")?.addEventListener("click", async () => {
+  const oldPass = window.prompt(
+    "Contraseña actual del respaldo .appbackup (dejá vacío si el archivo no estaba cifrado):",
+    ""
+  );
+  if (oldPass === null) return;
+  const newPass = window.prompt(
+    "Nueva contraseña de cifrado (dejá vacío para guardar sin cifrar):",
+    generateSpanishPassphrase(4)
+  );
+  if (newPass === null) return;
+  try {
+    const res = await invoke<{ rekeyed: boolean; now_encrypted: boolean } | null>(
+      "rekey_backup_dialog",
+      {
+        oldPassphrase: oldPass || null,
+        newPassphrase: newPass || null,
+      }
+    );
+    if (!res) return;
+    showToast(
+      "success",
+      res.now_encrypted
+        ? "Respaldo recifrado con la nueva contraseña correctamente."
+        : "Respaldo reempaquetado sin cifrado correctamente."
+    );
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// Fase 5 #225: Export auditable profiles & quotas inventory JSON
+document.getElementById("btn-export-inventory")?.addEventListener("click", async () => {
+  try {
+    const saved = await invoke<boolean>("export_profiles_inventory_dialog");
+    if (saved) showToast("success", "Inventario de perfiles y cuotas exportado en JSON.");
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
+
+// Fase 5 #242: Integrated host.log viewer controls
+document.getElementById("btn-refresh-host-log")?.addEventListener("click", () => {
+  void refreshHostLogViewer();
+});
+document.getElementById("host-log-level-filter")?.addEventListener("change", () => {
+  void refreshHostLogViewer();
+});
+
+// Fase 5 #243: Restart all active Workers cleanly from Preferencias
+document.getElementById("btn-restart-all-workers")?.addEventListener("click", async () => {
+  const active = proxy.getActiveInstances();
+  for (const inst of active) {
+    await proxy.closeModule(inst.moduleId, inst.profileId);
+  }
+  await renderHostPrefsDynamicPanels();
+  if (activeModuleId) {
+    await openApp(activeModuleId, activeProfileId, false);
+  }
+  showToast("success", `Se reiniciaron ${active.length} Worker(s) limpiamente.`);
+});
+
+// Fase 5 #245: On-demand Pyodide SHA-256 integrity verification & 1-click repair
+document.getElementById("btn-verify-pyodide")?.addEventListener("click", async () => {
+  const out = document.getElementById("pyodide-verify-out") as HTMLElement | null;
+  const repairBtn = document.getElementById("btn-repair-pyodide") as HTMLButtonElement | null;
+  if (out) {
+    out.textContent = "Verificando sumas SHA-256 del entorno Pyodide...";
+    out.hidden = false;
+  }
+  try {
+    const rep = await invoke<{
+      pyodide_version: string;
+      all_ok: boolean;
+      ok_count: number;
+      missing_count: number;
+      corrupted_count: number;
+    }>("verify_pyodide_integrity_cmd", { purgeCorrupted: false });
+    if (out) {
+      out.textContent = rep.all_ok
+        ? `Pyodide ${rep.pyodide_version}: OK ✓ (${rep.ok_count} archivos verificados por SHA-256)`
+        : `⚠ Pyodide ${rep.pyodide_version}: ${rep.ok_count} OK · ${rep.missing_count} faltante(s) · ${rep.corrupted_count} dañado(s).`;
+      out.hidden = false;
+    }
+    if (repairBtn) repairBtn.hidden = rep.all_ok;
+  } catch (e: any) {
+    if (out) out.textContent = e?.message ?? String(e);
+  }
+});
+document.getElementById("btn-repair-pyodide")?.addEventListener("click", async () => {
+  try {
+    await invoke("verify_pyodide_integrity_cmd", { purgeCorrupted: true });
+    const bs = await invoke<BootstrapStatus>("bootstrap_status");
+    dlgHostPrefs.close();
+    openBootstrapModal(bs);
+  } catch (e: any) {
+    showToast("error", e?.message ?? String(e));
+  }
+});
 
 // Listen to host UI & Tauri Drag & Drop events
 async function initShell() {
@@ -6459,6 +7129,9 @@ async function initShell() {
   });
   await listen("paltaforma://open-palette", () => {
     commandPalette.open();
+  });
+  await listen("paltaforma://lock-screen", () => {
+    lockPrivacyScreen();
   });
   // QoL #16: Jump to active instance from System Tray menu
   await listen<{ module_id: string; profile_id: string }>(

@@ -2776,3 +2776,163 @@ summary:focus-visible,
   border-radius: var(--radius);
   background: var(--bg);
 }
+
+/* --- Fase 5 QoL (#201–#250) Styles --- */
+
+/* #201/#208 Privacy screen lock curtain */
+.privacy-lock-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9500;
+  background: color-mix(in srgb, var(--bg) 94%, transparent);
+  backdrop-filter: blur(16px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+}
+.privacy-lock-overlay[hidden] {
+  display: none;
+}
+.privacy-lock-card {
+  max-width: 420px;
+  text-align: center;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 2rem 1.75rem;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.25);
+  align-items: center;
+}
+.privacy-lock-icon {
+  font-size: 2.2rem;
+}
+
+/* #202 High-impact permission warning in orange/amber */
+.high-impact-box {
+  border: 2px solid #d97706;
+  background: color-mix(in srgb, #f59e0b 14%, var(--surface));
+  color: var(--text);
+  border-radius: var(--radius);
+  padding: 0.7rem 0.85rem;
+  margin-bottom: 0.75rem;
+}
+.high-impact-box strong {
+  color: #b45309;
+}
+[data-theme="dark"] .high-impact-box strong {
+  color: #fbbf24;
+}
+
+/* #205 Subtle top accent bar matching active profile color */
+.profile-accent-bar {
+  height: 4px;
+  width: 100%;
+  border-radius: 2px;
+  background: var(--profile-accent, var(--primary));
+  margin-bottom: 0.4rem;
+}
+
+/* #212 Masked cell toggle */
+.masked-cell-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.03em;
+  margin-right: 0.35rem;
+}
+.masked-toggle-btn {
+  padding: 0.05rem 0.35rem;
+  font-size: 0.8rem;
+}
+
+/* #216 In-session Markdown drafts dropdown */
+.md-drafts-picker {
+  position: relative;
+  display: inline-block;
+}
+.md-drafts-popover {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 12;
+  min-width: 260px;
+  max-height: 240px;
+  overflow-y: auto;
+  margin-top: 0.25rem;
+  padding: 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.16);
+}
+.md-draft-item {
+  text-align: left;
+  justify-content: flex-start;
+  font-size: 0.8rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* #217 Visual Markdown diff block */
+.diff-viewer {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+.diff-header {
+  padding: 0.45rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 0.84rem;
+}
+.diff-lines {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.84rem;
+  max-height: 420px;
+  overflow: auto;
+}
+.diff-line {
+  padding: 0.12rem 0.75rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.diff-line.diff-add {
+  background: color-mix(in srgb, #16a34a 14%, transparent);
+  color: var(--text);
+}
+.diff-line.diff-del {
+  background: color-mix(in srgb, #dc2626 14%, transparent);
+  color: var(--text);
+  text-decoration: line-through;
+}
+
+/* #218 KPI Sparkline */
+.kpi-sparkline {
+  width: 100%;
+  max-width: 120px;
+  height: 28px;
+  color: var(--primary);
+  margin-top: 0.25rem;
+}
+
+/* #220 Dashboard copy summary bar */
+.dashboard-tools {
+  justify-content: flex-end;
+  margin-bottom: 0.45rem;
+}
+
+/* #229 Grayscale simulated print preview */
+.preview-pages.is-grayscale {
+  filter: grayscale(100%);
+}
+
+/* #244 Responsive wide modals on smaller 1280x720 screens */
+@media (max-width: 1280px), (max-height: 760px) {
+  dialog.dialog-wide {
+    width: min(96vw, 960px);
+    max-width: 96vw;
+    max-height: 92vh;
+    padding: 0.9rem 1rem;
+  }
+}
