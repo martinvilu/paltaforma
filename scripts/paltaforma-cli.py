@@ -12,17 +12,23 @@ Comandos:
 from __future__ import annotations
 
 import argparse
+import ast
+import asyncio
 import hashlib
+import html as html_lib
+import importlib.util
 import json
 import os
+import random
 import re
+import sqlite3
 import struct
 import subprocess
 import sys
 import tomllib
 import zipfile
 import zlib
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -607,6 +613,11 @@ def validate_module_dir(mod_dir: Path) -> tuple[list[str], list[str], dict | Non
         if "host.exchange." in py_sources and "exchange" not in perms:
             warnings.append("El código Python invoca host.exchange.* pero falta [permissions.exchange] en module.toml.")
 
+    # Fase 4 #198: Validar textos en español rioplatense y claves faltantes en get_ui_schema()
+    if ui_mode == "declarative" and entry and (mod_dir / entry).is_file():
+        schema_warnings = inspect_module_ui_schema_warnings(mod_dir, entry, mod)
+        warnings.extend(schema_warnings)
+
     # Fase 1 #50: Validate total uncompressed size & file count against host package limits
     pkg_files = iter_package_files(mod_dir)
     total_uncompressed = sum(p.stat().st_size for p in pkg_files)
@@ -854,6 +865,462 @@ def render_module_docs(manifest: dict) -> str:
     return "\n".join(lines)
 
 
+def load_module_schema_in_simulator(mod_dir: Path, entry: str = "main.py") -> tuple[dict | None, dict[str, dict]]:
+    """Ejecuta init() y get_ui_schema() de un módulo usando host_simulator en memoria."""
+    sdk_dir = REPO_ROOT / "sdk"
+    if str(sdk_dir) not in sys.path:
+        sys.path.insert(0, str(sdk_dir))
+    from host_simulator import install_simulator  # type: ignore[import-not-found]
+
+    entry_path = (mod_dir / entry).resolve()
+    sample_data: dict[str, dict] = {}
+
+    async def _run() -> dict | None:
+        with install_simulator(profile_id="preview", profile_label="Vista Previa"):
+            spec = importlib.util.spec_from_file_location(
+                f"palta_preview_{abs(hash(str(entry_path)))}", entry_path
+            )
+            if spec is None or spec.loader is None:
+                return None
+            mod_obj = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod_obj)
+            if hasattr(mod_obj, "init"):
+                await mod_obj.init()
+            if not hasattr(mod_obj, "get_ui_schema"):
+                return None
+            schema = await mod_obj.get_ui_schema()
+            if isinstance(schema, dict) and hasattr(mod_obj, "run_action"):
+                for view in schema.get("views") or []:
+                    if not isinstance(view, dict):
+                        continue
+                    data_action = view.get("data_action")
+                    vid = str(view.get("id") or "")
+                    if data_action and vid:
+                        try:
+                            res = await mod_obj.run_action(str(data_action), {})
+                            if isinstance(res, dict):
+                                sample_data[vid] = res
+                        except Exception:
+                            pass
+            return schema if isinstance(schema, dict) else None
+
+    return asyncio.run(_run()), sample_data
+
+
+def inspect_module_ui_schema_warnings(mod_dir: Path, entry: str, mod_meta: dict) -> list[str]:
+    """Fase 4 #198: Reporta títulos vacíos, botones sin etiqueta, esquemas JSON sin title y slips no rioplatenses."""
+    warns: list[str] = []
+    if not str(mod_meta.get("summary", "")).strip():
+        warns.append("UI/Texto (#198): module.summary está vacío; agregá una descripción clara.")
+
+    non_rioplatense_re = re.compile(r"\b(tú|selecciona|guarda|elimina|haz clic)\b", re.IGNORECASE)
+
+    def _check_copy(text: str, ctx: str) -> None:
+        m = non_rioplatense_re.search(text)
+        if m:
+            warns.append(
+                f"Texto rioplatense (#198): '{m.group(0)}' en {ctx} (preferí voseo: vos / seleccioná / guardá / eliminá / hacé clic)."
+            )
+
+    try:
+        schema, _ = load_module_schema_in_simulator(mod_dir, entry)
+    except Exception:
+        return warns
+    if not isinstance(schema, dict):
+        return warns
+
+    for idx, view in enumerate(schema.get("views") or []):
+        if not isinstance(view, dict):
+            continue
+        vid = str(view.get("id") or f"vista_{idx + 1}")
+        title = str(view.get("title") or "").strip()
+        if not title:
+            warns.append(f"UI (#198): La vista '{vid}' tiene title vacío.")
+        else:
+            _check_copy(title, f"vista '{vid}'.title")
+
+        if view.get("type") == "form":
+            submit_lbl = view.get("submit_label")
+            if submit_lbl is not None and not str(submit_lbl).strip():
+                warns.append(f"UI (#198): El formulario '{vid}' tiene submit_label vacío.")
+            elif isinstance(submit_lbl, str):
+                _check_copy(submit_lbl, f"vista '{vid}'.submit_label")
+
+            input_schema = view.get("input_schema") or {}
+            props = input_schema.get("properties") if isinstance(input_schema, dict) else None
+            if isinstance(props, dict):
+                for prop_name, prop_def in props.items():
+                    if not isinstance(prop_def, dict):
+                        continue
+                    ptitle = str(prop_def.get("title") or "").strip()
+                    if not ptitle:
+                        warns.append(
+                            f"UI (#198): El campo '{prop_name}' en el formulario '{vid}' no tiene 'title' en input_schema."
+                        )
+                    else:
+                        _check_copy(ptitle, f"vista '{vid}'.properties.{prop_name}.title")
+
+        for act_key in ("actions", "row_actions"):
+            acts = view.get(act_key)
+            if isinstance(acts, list):
+                for a_idx, act in enumerate(acts):
+                    if isinstance(act, dict):
+                        lbl = str(act.get("label") or act.get("title") or "").strip()
+                        if not lbl:
+                            warns.append(
+                                f"UI (#198): Botón/acción #{a_idx + 1} en vista '{vid}' ({act_key}) no tiene etiqueta ('label')."
+                            )
+                        else:
+                            _check_copy(lbl, f"vista '{vid}'.{act_key}[{a_idx}].label")
+    return warns
+
+
+def render_preview_schema_html(manifest: dict, schema: dict, sample_data: dict[str, dict]) -> str:
+    """Fase 4 #196: Genera un simulador HTML standalone para probar get_ui_schema() en el navegador."""
+    mod = manifest.get("module") or {}
+    app_name = html_lib.escape(str(mod.get("name", "Paltapp")))
+    app_summary = html_lib.escape(str(mod.get("summary", "")))
+    views = schema.get("views") or []
+
+    nav_buttons: list[str] = []
+    sections_html: list[str] = []
+
+    for idx, view in enumerate(views):
+        if not isinstance(view, dict):
+            continue
+        vid = str(view.get("id") or f"v_{idx}")
+        vtitle = html_lib.escape(str(view.get("title") or vid))
+        vtype = str(view.get("type") or "unknown")
+        active_cls = " active" if idx == 0 else ""
+        hidden_attr = "" if idx == 0 else " hidden"
+        nav_buttons.append(
+            f'<button type="button" class="tab{active_cls}" data-tab="{html_lib.escape(vid)}">{vtitle}</button>'
+        )
+
+        body_parts = [f'<h2>{vtitle} <span class="badge">{html_lib.escape(vtype)}</span></h2>']
+        if vtype == "form":
+            props = (view.get("input_schema") or {}).get("properties") or {}
+            req = set((view.get("input_schema") or {}).get("required") or [])
+            fields = []
+            for pname, pdef in props.items():
+                if not isinstance(pdef, dict):
+                    continue
+                ptitle = html_lib.escape(str(pdef.get("title") or pname))
+                star = " *" if pname in req else ""
+                xui = str(pdef.get("x-ui") or pdef.get("format") or pdef.get("type") or "text")
+                if xui in ("textarea", "markdown-editor"):
+                    ctrl = f'<textarea name="{html_lib.escape(pname)}" rows="4" placeholder="{html_lib.escape(xui)}"></textarea>'
+                elif "enum" in pdef and isinstance(pdef["enum"], list):
+                    opts = "".join(
+                        f'<option value="{html_lib.escape(str(o))}">{html_lib.escape(str(o))}</option>'
+                        for o in pdef["enum"]
+                    )
+                    ctrl = f'<select name="{html_lib.escape(pname)}">{opts}</select>'
+                else:
+                    itype = "number" if pdef.get("type") in ("number", "integer") else ("date" if xui == "date" else "text")
+                    ctrl = f'<input type="{itype}" name="{html_lib.escape(pname)}" />'
+                fields.append(f'<label class="field"><span>{ptitle}{star}</span>{ctrl}</label>')
+            submit_lbl = html_lib.escape(str(view.get("submit_label") or "Enviar"))
+            body_parts.append(
+                f'<form class="preview-form" data-action="{html_lib.escape(str(view.get("action") or ""))}">'
+                + "".join(fields)
+                + f'<button type="submit" class="btn-primary">{submit_lbl}</button>'
+                + '<pre class="form-out" hidden></pre></form>'
+            )
+        elif vtype == "markdown":
+            body_parts.append(
+                f'<pre class="md-box">{html_lib.escape(str(view.get("content") or ""))}</pre>'
+            )
+        else:
+            sample = sample_data.get(vid)
+            if sample and sample.get("type") == "table":
+                cols = sample.get("columns") or []
+                rows = sample.get("rows") or []
+                th = "".join(f"<th>{html_lib.escape(str(c))}</th>" for c in cols)
+                trs = "".join(
+                    "<tr>" + "".join(f"<td>{html_lib.escape(str(cell))}</td>" for cell in row) + "</tr>"
+                    for row in rows[:50]
+                )
+                body_parts.append(f'<table class="preview-table"><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>')
+            else:
+                body_parts.append(
+                    f'<pre class="json-box">{html_lib.escape(json.dumps(sample or view, indent=2, ensure_ascii=False))}</pre>'
+                )
+
+        sections_html.append(
+            f'<section class="panel" data-panel="{html_lib.escape(vid)}"{hidden_attr}>'
+            + "".join(body_parts)
+            + "</section>"
+        )
+
+    return f"""<!doctype html>
+<html lang="es-AR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Vista previa de esquema · {app_name}</title>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #f6f8f7; color: #1b2620; }}
+    header {{ background: #1b4332; color: #fff; padding: 14px 20px; }}
+    header h1 {{ margin: 0; font-size: 1.2rem; }}
+    header p {{ margin: 4px 0 0; opacity: .88; font-size: .9rem; }}
+    nav {{ display: flex; gap: 6px; padding: 10px 20px; background: #e9f1ec; border-bottom: 1px solid #d4e2d9; flex-wrap: wrap; }}
+    .tab {{ border: 1px solid #b7cec0; background: #fff; padding: 6px 12px; border-radius: 8px; cursor: pointer; }}
+    .tab.active {{ background: #2d6a4f; color: #fff; border-color: #2d6a4f; }}
+    main {{ max-width: 960px; margin: 20px auto; padding: 0 20px; }}
+    .panel {{ background: #fff; border: 1px solid #d8e2dc; border-radius: 12px; padding: 18px; }}
+    .badge {{ font-size: .75rem; background: #e6f4ea; color: #1b4332; padding: 2px 8px; border-radius: 999px; font-weight: 500; }}
+    .field {{ display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; font-size: .92rem; }}
+    .field input, .field select, .field textarea {{ padding: 8px; border: 1px solid #c5d1ca; border-radius: 8px; font: inherit; }}
+    .btn-primary {{ background: #2d6a4f; color: #fff; border: none; padding: 9px 16px; border-radius: 8px; cursor: pointer; }}
+    .preview-table {{ width: 100%; border-collapse: collapse; margin-top: 8px; }}
+    .preview-table th, .preview-table td {{ border-bottom: 1px solid #e1e8e4; padding: 8px; text-align: left; }}
+    .md-box, .json-box, .form-out {{ background: #f4f7f5; padding: 12px; border-radius: 8px; overflow: auto; font-size: .85rem; }}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>{app_name} — Simulador de esquema UI</h1>
+    <p>{app_summary or "Generado con paltaforma-cli preview-schema"}</p>
+  </header>
+  <nav>{"".join(nav_buttons)}</nav>
+  <main>{"".join(sections_html) or "<p>El esquema no declaró vistas.</p>"}</main>
+  <script>
+    const tabs = document.querySelectorAll(".tab");
+    const panels = document.querySelectorAll(".panel");
+    tabs.forEach((btn) => btn.addEventListener("click", () => {{
+      const id = btn.dataset.tab;
+      tabs.forEach((t) => t.classList.toggle("active", t === btn));
+      panels.forEach((p) => p.hidden = p.dataset.panel !== id);
+    }}));
+    document.querySelectorAll(".preview-form").forEach((form) => {{
+      form.addEventListener("submit", (e) => {{
+        e.preventDefault();
+        const data = Object.fromEntries(new FormData(form).entries());
+        const out = form.querySelector(".form-out");
+        out.hidden = false;
+        out.textContent = "Payload simulado (" + (form.dataset.action || "action") + "):\\n" + JSON.stringify(data, null, 2);
+      }});
+    }});
+  </script>
+</body>
+</html>
+"""
+
+
+def cmd_preview_schema(args: argparse.Namespace) -> int:
+    """Fase 4 #196: Ejecuta get_ui_schema() y genera un simulador HTML navegable sin Tauri."""
+    mod_dir = Path(args.dir).resolve()
+    errors, _, manifest = validate_module_dir(mod_dir)
+    if errors or manifest is None:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    entry = str((manifest.get("module") or {}).get("entry", "main.py"))
+    schema, sample_data = load_module_schema_in_simulator(mod_dir, entry)
+    if schema is None:
+        print("ERROR: No se pudo obtener un diccionario válido desde get_ui_schema().", file=sys.stderr)
+        return 1
+    html_out = render_preview_schema_html(manifest, schema, sample_data)
+    out_path = Path(args.out).resolve() if args.out else (mod_dir / "preview-schema.html")
+    out_path.write_text(html_out, encoding="utf-8")
+    print(f"Simulador HTML generado ✓ {out_path} ({len(schema.get('views') or [])} vista(s))")
+    return 0
+
+
+def cmd_seed(args: argparse.Namespace) -> int:
+    """Fase 4 #197: Pobla una base SQLite de prueba con N filas realistas (default 500)."""
+    db_path = Path(args.db).resolve()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    rows_count = max(1, min(int(args.rows), 50_000))
+    table = str(args.table or "gastos").strip()
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", table):
+        print(f"ERROR: Nombre de tabla inválido: '{table}'.", file=sys.stderr)
+        return 1
+
+    rng = random.Random(int(args.seed))
+    categorias = ["Servicios", "Insumos", "Honorarios", "Impuestos", "Alquiler", "Equipamiento", "Viáticos"]
+    proveedores = [
+        "Cooperativa Eléctrica",
+        "Fibra Sur SRL",
+        "Librería Belgrano",
+        "Estudio Moreno & Asoc.",
+        "Distribuidora Pampa",
+        "Café del Puerto",
+        "Transporte Patagónico",
+    ]
+    conceptos = [
+        "Abono mensual",
+        "Compra de insumos de oficina",
+        "Liquidación de honorarios",
+        "Mantenimiento preventivo",
+        "Reposición de stock",
+        "Viáticos de visita técnica",
+        "Suscripción anual de respaldo",
+    ]
+    base_day = date(2026, 1, 1)
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS "{table}" (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fecha TEXT NOT NULL,
+                concepto TEXT NOT NULL,
+                categoria TEXT NOT NULL,
+                proveedor TEXT NOT NULL,
+                monto REAL NOT NULL,
+                moneda TEXT NOT NULL DEFAULT 'ARS',
+                pagado INTEGER NOT NULL DEFAULT 1
+            );
+            """
+        )
+        batch = []
+        for i in range(rows_count):
+            d = (base_day + timedelta(days=rng.randint(0, 355))).isoformat()
+            cat = rng.choice(categorias)
+            prov = rng.choice(proveedores)
+            conc = f"{rng.choice(conceptos)} #{i + 1}"
+            monto = round(rng.uniform(2500.0, 285000.0), 2)
+            moneda = "USD" if rng.random() < 0.12 else "ARS"
+            pagado = 1 if rng.random() < 0.85 else 0
+            batch.append((d, conc, cat, prov, monto, moneda, pagado))
+        conn.executemany(
+            f'INSERT INTO "{table}" (fecha, concepto, categoria, proveedor, monto, moneda, pagado) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            batch,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    print(f"Seed completado ✓ {rows_count} fila(s) insertadas en '{table}' ({db_path})")
+    return 0
+
+
+def render_sdk_docs_from_pyi(pyi_path: Path) -> str:
+    """Fase 4 #200: Genera docs/SDK.md sincronizado a partir del AST de sdk/host.pyi."""
+    source = pyi_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(pyi_path))
+
+    classes: dict[str, ast.ClassDef] = {}
+    top_funcs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    namespaces: list[tuple[str, str]] = []
+
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            classes[node.name] = node
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_funcs.append(node)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            ann = ast.unparse(node.annotation)
+            namespaces.append((node.target.id, ann))
+
+    def _fmt_sig(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+        prefix = "async def " if isinstance(fn, ast.AsyncFunctionDef) else "def "
+        args_parts: list[str] = []
+        all_args = fn.args.args
+        defaults = [None] * (len(all_args) - len(fn.args.defaults)) + list(fn.args.defaults)
+        for a, d in zip(all_args, defaults):
+            if a.arg == "self":
+                continue
+            part = a.arg
+            if a.annotation is not None:
+                part += f": {ast.unparse(a.annotation)}"
+            if d is not None:
+                part += f" = {ast.unparse(d)}"
+            args_parts.append(part)
+        if fn.args.kwarg:
+            ka = f"**{fn.args.kwarg.arg}"
+            if fn.args.kwarg.annotation is not None:
+                ka += f": {ast.unparse(fn.args.kwarg.annotation)}"
+            args_parts.append(ka)
+        ret = f" -> {ast.unparse(fn.returns)}" if fn.returns is not None else ""
+        return f"{prefix}{fn.name}({', '.join(args_parts)}){ret}"
+
+    lines = [
+        "# Referencia del SDK `host` (`paltaforma`)",
+        "",
+        "> Documento generado automáticamente desde [`sdk/host.pyi`](../sdk/host.pyi) con `python3 scripts/paltaforma-cli.py sdk-docs`.",
+        "> No edites las firmas a mano: actualizá `sdk/host.pyi` y volvé a regenerar.",
+        "",
+        "## Índice de espacios de nombres",
+        "",
+        "| Espacio | Acceso en Python | Métodos disponibles |",
+        "| --- | --- | --- |",
+    ]
+
+    if "_SqliteAlias" in classes:
+        mcount = sum(1 for n in classes["_SqliteAlias"].body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
+        lines.append(f"| SQLite | `host.sqlite(alias)` | {mcount} |")
+    for ns_name, cls_name in namespaces:
+        cdef = classes.get(cls_name)
+        mcount = sum(1 for n in (cdef.body if cdef else []) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
+        lines.append(f"| `{ns_name}` | `host.{ns_name}` | {mcount} |")
+    lines.append("")
+
+    if top_funcs:
+        lines.extend(["## Funciones de nivel superior", ""])
+        for fn in top_funcs:
+            lines.append(f"- `{_fmt_sig(fn)}`")
+        lines.append("")
+
+    if "_SqliteAlias" in classes:
+        lines.extend(["## `host.sqlite(alias)`", ""])
+        for item in classes["_SqliteAlias"].body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                lines.append(f"- `{_fmt_sig(item)}`")
+        lines.append("")
+
+    for ns_name, cls_name in namespaces:
+        cdef = classes.get(cls_name)
+        if not cdef:
+            continue
+        lines.extend([f"## `host.{ns_name}`", ""])
+        for item in cdef.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                lines.append(f"- `{_fmt_sig(item)}`")
+        lines.append("")
+
+    typed_dicts = [
+        c for cname, c in classes.items()
+        if not cname.startswith("_") and cname != "HostError"
+    ]
+    if typed_dicts:
+        lines.extend(["## Tipos de respuesta (`TypedDict`)", ""])
+        for td in typed_dicts:
+            lines.append(f"### `{td.name}`")
+            lines.append("")
+            for field in td.body:
+                if isinstance(field, ast.AnnAssign) and isinstance(field.target, ast.Name):
+                    lines.append(f"- `{field.target.id}: {ast.unparse(field.annotation)}`")
+            lines.append("")
+
+    if "HostError" in classes:
+        lines.extend([
+            "## Manejo de errores (`host.HostError`)",
+            "",
+            "Todas las llamadas a capacidades nativas rechazan con `host.HostError(code, message, recoverable, details)` cuando ocurre un fallo de permisos, cuota, validación o red.",
+            "",
+        ])
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def cmd_sdk_docs(args: argparse.Namespace) -> int:
+    """Fase 4 #200: Genera docs/SDK.md desde sdk/host.pyi."""
+    stub_path = Path(args.stub).resolve() if args.stub else (REPO_ROOT / "sdk" / "host.pyi")
+    if not stub_path.is_file():
+        print(f"ERROR: No se encontró el archivo stub '{stub_path}'.", file=sys.stderr)
+        return 1
+    md = render_sdk_docs_from_pyi(stub_path)
+    out_path = Path(args.out).resolve() if args.out else (REPO_ROOT / "docs" / "SDK.md")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(md, encoding="utf-8")
+    print(f"Documentación del SDK generada ✓ {out_path}")
+    return 0
+
+
 def cmd_docs(args: argparse.Namespace) -> int:
     mod_dir = Path(args.dir).resolve()
     errors, _, manifest = validate_module_dir(mod_dir)
@@ -915,6 +1382,23 @@ def main(argv: list[str] | None = None) -> int:
     p_docs.add_argument("dir", help="Carpeta del módulo.")
     p_docs.add_argument("--out", help="Ruta del archivo .md de salida (opcional).")
     p_docs.set_defaults(func=cmd_docs)
+
+    p_prev = sub.add_parser("preview-schema", help="Generar simulador HTML interactivo desde get_ui_schema() sin Tauri.")
+    p_prev.add_argument("dir", help="Carpeta del módulo.")
+    p_prev.add_argument("--out", help="Ruta del archivo HTML de salida (opcional).")
+    p_prev.set_defaults(func=cmd_preview_schema)
+
+    p_seed = sub.add_parser("seed", help="Poblar una base SQLite con filas realistas de prueba.")
+    p_seed.add_argument("db", help="Ruta al archivo .sqlite destino.")
+    p_seed.add_argument("--rows", type=int, default=500, help="Cantidad de filas a insertar (por defecto 500).")
+    p_seed.add_argument("--table", default="gastos", help="Nombre de la tabla destino (por defecto gastos).")
+    p_seed.add_argument("--seed", type=int, default=42, help="Semilla aleatoria reproducible.")
+    p_seed.set_defaults(func=cmd_seed)
+
+    p_sdk_docs = sub.add_parser("sdk-docs", help="Generar docs/SDK.md sincronizado desde sdk/host.pyi.")
+    p_sdk_docs.add_argument("--stub", help="Ruta a sdk/host.pyi (opcional).")
+    p_sdk_docs.add_argument("--out", help="Ruta de salida para SDK.md (por defecto docs/SDK.md).")
+    p_sdk_docs.set_defaults(func=cmd_sdk_docs)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

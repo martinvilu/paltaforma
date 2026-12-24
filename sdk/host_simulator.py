@@ -6,9 +6,12 @@ sin levantar Tauri ni Pyodide (QoL #96).
 from __future__ import annotations
 
 import contextlib
+import io
 import sqlite3
 import sys
 import types
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -218,6 +221,62 @@ class _SimFiles:
         headers = [c.strip() for c in first.split(delim)] if first else []
         rows = [[c.strip() for c in l.split(delim)] for l in lines[1:6]]
         return {"delimiter": delim, "detected_encoding": res["detected_encoding"], "headers": headers, "rows": rows}
+
+    async def preview_xlsx(self, file_handle: str):
+        """Fase 4 #181: Previsualización acotada de las primeras 5 filas de hojas .xlsx."""
+        if file_handle not in self._sim._handles:
+            raise HostError("E_FILE_HANDLE_EXPIRED", "Handle inexistente.")
+        _, raw = self._sim._handles[file_handle]
+        sheets_out: list[dict[str, Any]] = []
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            shared: list[str] = []
+            if "xl/sharedStrings.xml" in zf.namelist():
+                root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in root.iter():
+                    if si.tag.endswith("}si") or si.tag == "si":
+                        txt = "".join(t.text or "" for t in si.iter() if t.tag.endswith("}t") or t.tag == "t")
+                        shared.append(txt)
+            sheet_names: list[str] = []
+            if "xl/workbook.xml" in zf.namelist():
+                wb = ET.fromstring(zf.read("xl/workbook.xml"))
+                for sh in wb.iter():
+                    if (sh.tag.endswith("}sheet") or sh.tag == "sheet") and "name" in sh.attrib:
+                        sheet_names.append(sh.attrib["name"])
+            ws_paths = sorted(
+                n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+            )
+            for idx, ws_path in enumerate(ws_paths):
+                name = sheet_names[idx] if idx < len(sheet_names) else f"Hoja{idx + 1}"
+                ws_root = ET.fromstring(zf.read(ws_path))
+                rows: list[list[str]] = []
+                for row_el in ws_root.iter():
+                    if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                        continue
+                    vals: list[str] = []
+                    for c_el in row_el:
+                        if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                            continue
+                        ctype = c_el.attrib.get("t", "")
+                        val = ""
+                        if ctype == "inlineStr":
+                            val = "".join(t.text or "" for t in c_el.iter() if t.tag.endswith("}t") or t.tag == "t")
+                        else:
+                            for child in c_el:
+                                if child.tag.endswith("}v") or child.tag == "v":
+                                    vtxt = child.text or ""
+                                    if ctype == "s" and vtxt.isdigit() and int(vtxt) < len(shared):
+                                        val = shared[int(vtxt)]
+                                    else:
+                                        val = vtxt
+                                    break
+                        vals.append(val)
+                    rows.append(vals)
+                    if len(rows) >= 6:
+                        break
+                headers = rows[0] if rows else []
+                data_rows = rows[1:6] if len(rows) > 1 else []
+                sheets_out.append({"name": name, "headers": headers, "rows": data_rows})
+        return {"sheets": sheets_out}
 
     async def read_bytes(self, file_handle: str, offset: int = 0, length=None):
         _, raw = self._sim._handles[file_handle]
@@ -469,3 +528,21 @@ def install_simulator(profile_id: str = "default", profile_label: str = "Princip
             sys.modules["host"] = prev
         else:
             sys.modules.pop("host", None)
+
+
+# Fase 4 #199: Fixture reutilizable de pytest (`palta_host`) con fallback seguro si pytest no está instalado
+def _palta_host_generator():
+    with install_simulator() as sim:
+        yield sim
+
+
+try:
+    import pytest as _pytest  # type: ignore[import-not-found]
+
+    palta_host = _pytest.fixture(_palta_host_generator)
+except ImportError:
+    palta_host = _palta_host_generator
+    palta_host.__doc__ = (
+        "Fixture de pytest `palta_host` (en entornos sin pytest se puede usar como generador "
+        "o mediante `with install_simulator() as sim:`)."
+    )
