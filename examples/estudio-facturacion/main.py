@@ -221,6 +221,16 @@ async def get_ui_schema():
                     },
                 },
             },
+            {
+                "id": "gastos_vinculados",
+                "title": "Gastos vinculados",
+                "type": "data_table",
+                "data_action": "listar_gastos_vinculados",
+                "header_actions": [
+                    {"label": "Conectar fuente de gastos", "action": "conectar_gastos"},
+                    {"label": "Resumen por categoría", "action": "resumen_gastos_vinculados"},
+                ],
+            },
         ]
     }
 
@@ -586,6 +596,105 @@ async def run_action(action: str, payload: dict):
                 {"label": "URL final", "value": str(resp.get("final_url", url))},
             ],
             "notice": f"Respuesta recibida ({desde_cache}).",
+        }
+
+    if action == "conectar_gastos":
+        res = await host.exchange.request_link(
+            "palta.transaction/v1",
+            reason="Consultar gastos registrados en otra app para armar el balance del estudio.",
+        )
+        if res.get("linked"):
+            return {
+                "type": "notification",
+                "level": "success",
+                "message": "Fuente de gastos conectada en solo lectura.",
+                "refresh_views": ["gastos_vinculados"],
+            }
+        return {
+            "type": "notification",
+            "level": "info",
+            "message": "Conexión cancelada.",
+        }
+
+    if action == "listar_gastos_vinculados":
+        listed = await host.exchange.list_linked_feeds("palta.transaction/v1")
+        feeds = listed.get("feeds") or []
+        if not feeds:
+            return {
+                "type": "table",
+                "columns": ["Fuente", "Fecha", "Concepto", "Categoría", "Moneda", "Importe"],
+                "rows": [],
+                "notice": "Todavía no vinculaste ninguna fuente de gastos. Pulsá «Conectar fuente de gastos» para elegir una.",
+            }
+
+        combined_rows = []
+        warnings = []
+        for f in feeds:
+            label = f.get("label", "Fuente")
+            if f.get("status") == "paused":
+                warnings.append(f"{label} está pausada (reactivala en «Mis datos»).")
+                continue
+            try:
+                q = await host.exchange.query_feed(
+                    f["link_id"],
+                    order_by="date",
+                    order_dir="desc",
+                    limit=100,
+                )
+            except host.HostError as exc:
+                warnings.append(f"{label}: {exc.message}")
+                continue
+            col_idx = {c: i for i, c in enumerate(q.get("columns") or [])}
+            for r in q.get("rows") or []:
+                combined_rows.append([
+                    label,
+                    r[col_idx["date"]] if "date" in col_idx else "-",
+                    r[col_idx["concept"]] if "concept" in col_idx else "-",
+                    r[col_idx["category"]] if "category" in col_idx else "-",
+                    r[col_idx["currency"]] if "currency" in col_idx else "ARS",
+                    r[col_idx["amount"]] if "amount" in col_idx else 0,
+                ])
+
+        notice = f"Mostrando {len(combined_rows)} movimiento(s) en solo lectura desde {len(feeds)} fuente(s)."
+        if warnings:
+            notice += " Avisos: " + " · ".join(warnings)
+        return {
+            "type": "table",
+            "columns": ["Fuente", "Fecha", "Concepto", "Categoría", "Moneda", "Importe"],
+            "rows": combined_rows,
+            "notice": notice,
+        }
+
+    if action == "resumen_gastos_vinculados":
+        listed = await host.exchange.list_linked_feeds("palta.transaction/v1")
+        feeds = [f for f in (listed.get("feeds") or []) if f.get("status") == "active"]
+        if not feeds:
+            return {
+                "type": "notification",
+                "level": "info",
+                "message": "No hay fuentes activas vinculadas. Conectá primero una fuente de gastos.",
+            }
+        totales: dict[str, float] = {}
+        total_general = 0.0
+        for f in feeds:
+            try:
+                q = await host.exchange.query_feed(f["link_id"], limit=500)
+            except host.HostError:
+                continue
+            col_idx = {c: i for i, c in enumerate(q.get("columns") or [])}
+            for r in q.get("rows") or []:
+                cat = str(r[col_idx["category"]]) if "category" in col_idx else "General"
+                amt = float(r[col_idx["amount"]]) if "amount" in col_idx and r[col_idx["amount"]] is not None else 0.0
+                totales[cat] = totales.get(cat, 0.0) + amt
+                total_general += amt
+        items = [{"label": "Total general (solo lectura)", "value": f"$ {total_general:,.2f}"}]
+        for cat, val in sorted(totales.items(), key=lambda kv: kv[1], reverse=True):
+            items.append({"label": f"Categoría: {cat}", "value": f"$ {val:,.2f}"})
+        return {
+            "type": "key_value",
+            "title": "Resumen de gastos desde fuentes vinculadas",
+            "items": items,
+            "notice": f"Consolidado desde {len(feeds)} fuente(s) activa(s).",
         }
 
     return {"type": "notification", "level": "warning", "message": f"Acción desconocida: {action}"}

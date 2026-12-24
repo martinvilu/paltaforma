@@ -60,3 +60,8 @@ write_extensions = [".csv", ".txt", ".pdf"]
 max_file_size_mb = 25
 private_storage_mb = 20
 description = "Permite abrir archivos, exportar por bloques con write_handle, guardar adjuntos privados y cargar un logo de membrete."
+
+[permissions.exchange]
+consumes = ["palta.transaction/v1"]
+max_links = 5
+description = "Consulta gastos en solo lectura desde otras aplicaciones vinculadas (por ejemplo, Gestor de Gastos)."

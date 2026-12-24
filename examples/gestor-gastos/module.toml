@@ -44,3 +44,14 @@ read_extensions = [".csv", ".txt"]
 write_extensions = [".csv", ".pdf"]
 max_file_size_mb = 25
 description = "Permite elegir archivos CSV o TXT para importar y guardar informes."
+
+[exchange.feeds.gastos]
+schema = "palta.transaction/v1"
+mode = "sqlite_view"
+db = "principal"
+view = "v_exchange_gastos"
+columns = ["id", "date", "concept", "amount", "currency", "category"]
+filterable_fields = ["category", "date", "currency"]
+searchable_fields = ["concept", "category"]
+max_rows = 500
+description = "Historial de gastos en solo lectura (fecha, concepto, importe y categoría)."

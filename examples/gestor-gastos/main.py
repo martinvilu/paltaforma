@@ -30,7 +30,7 @@ class ImportarCsvInput(BaseModel):
 async def init() -> None:
     db = host.sqlite("principal")
     await db.migrate(
-        target_version=1,
+        target_version=2,
         migrations=[
             {
                 "version": 1,
@@ -44,7 +44,21 @@ async def init() -> None:
                         creado_en TEXT DEFAULT CURRENT_TIMESTAMP
                     );
                 """,
-            }
+            },
+            {
+                "version": 2,
+                "sql": """
+                    CREATE VIEW IF NOT EXISTS v_exchange_gastos AS
+                    SELECT
+                        id,
+                        fecha AS date,
+                        concepto AS concept,
+                        monto AS amount,
+                        'ARS' AS currency,
+                        categoria AS category
+                    FROM gastos;
+                """,
+            },
         ],
     )
 
