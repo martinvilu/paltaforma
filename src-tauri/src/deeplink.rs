@@ -192,6 +192,7 @@ pub fn create_app_shortcut(
 }
 
 /// Fase 5 #209: Creates a desktop shortcut optionally launching the target app in read-only Safe Mode.
+#[allow(unused_variables)]
 pub fn create_app_shortcut_with_mode(
     target_dir: &Path,
     module_id: &str,

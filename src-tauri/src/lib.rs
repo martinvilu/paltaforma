@@ -74,7 +74,7 @@ use crate::plugins::sqlite::{
     DbBackupEntry, SqliteTableStat,
 };
 use crate::plugins::typst_pdf::{
-    build_lp_print_args, compile_platform_pdf, compile_to_temp_pdf, delete_profile_template,
+    compile_platform_pdf, compile_to_temp_pdf, delete_profile_template,
     get_builtin_template_source, import_community_templates_pack, import_typst_package_from_zip,
     list_profile_templates, list_system_printers, list_template_history,
     list_verified_typst_packages, list_verified_typst_packages_detailed, preview_template_draft,
@@ -780,7 +780,7 @@ async fn print_typst_pdf(
         // Fase 6 #276 & #277: Pass destination printer, copies, and duplex options to `lp`
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let lp_args = build_lp_print_args(
+            let lp_args = crate::plugins::typst_pdf::build_lp_print_args(
                 &pdf_path,
                 printer_name.as_deref(),
                 copies,
