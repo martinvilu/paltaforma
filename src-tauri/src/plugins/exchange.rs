@@ -77,6 +77,84 @@ impl Default for ExchangeLinksStore {
     }
 }
 
+/// Enriched link summary for the Shell «Mis datos» UI (TCB only, SPEC.md §12.6).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExchangeLinkSummary {
+    pub link_id: String,
+    pub source_module_id: String,
+    pub source_module_name: String,
+    pub source_profile_id: String,
+    pub source_profile_label: String,
+    pub feed_id: String,
+    pub schema: String,
+    pub columns: Vec<String>,
+    pub target_module_id: String,
+    pub target_module_name: String,
+    pub target_profile_id: String,
+    pub target_profile_label: String,
+    pub status: ExchangeLinkStatus,
+    pub cross_profile: bool,
+    pub local_to_net_risk: bool,
+    pub local_to_net_acknowledged: bool,
+    pub created_at: String,
+}
+
+/// Lists all persisted links enriched with human-friendly names for the Shell UI (TCB only).
+pub fn list_all_links_enriched(paths: &AppPaths) -> HostResult<Vec<ExchangeLinkSummary>> {
+    let links_store = ExchangeLinksStore::load(&paths.exchange_links_path())?;
+    let perms = PermissionsStore::load(&paths.permissions_path())?;
+    let mut out = Vec::with_capacity(links_store.links.len());
+
+    for l in links_store.links {
+        let src_rec = perms.modules.get(&l.source_module_id);
+        let dst_rec = perms.modules.get(&l.target_module_id);
+        let src_name = src_rec
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| l.source_module_id.clone());
+        let src_prof = src_rec
+            .and_then(|r| r.profiles.get(&l.source_profile_id))
+            .map(|p| p.label.clone())
+            .unwrap_or_else(|| l.source_profile_id.clone());
+        let dst_name = dst_rec
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| l.target_module_id.clone());
+        let dst_prof = dst_rec
+            .and_then(|r| r.profiles.get(&l.target_profile_id))
+            .map(|p| p.label.clone())
+            .unwrap_or_else(|| l.target_profile_id.clone());
+        let columns = src_rec
+            .and_then(|r| r.exchange_feeds.get(&l.feed_id))
+            .map(|f| f.columns.clone())
+            .unwrap_or_default();
+        let src_has_net = src_rec
+            .map(|r| module_has_network_access(r).0)
+            .unwrap_or(false);
+        let dst_has_net = dst_rec
+            .map(|r| module_has_network_access(r).0)
+            .unwrap_or(false);
+        out.push(ExchangeLinkSummary {
+            link_id: l.link_id,
+            source_module_id: l.source_module_id,
+            source_module_name: src_name,
+            source_profile_id: l.source_profile_id,
+            source_profile_label: src_prof,
+            feed_id: l.feed_id,
+            schema: l.schema,
+            columns,
+            target_module_id: l.target_module_id,
+            target_module_name: dst_name,
+            target_profile_id: l.target_profile_id,
+            target_profile_label: dst_prof,
+            status: l.status,
+            cross_profile: l.cross_profile,
+            local_to_net_risk: !src_has_net && dst_has_net,
+            local_to_net_acknowledged: l.local_to_net_acknowledged,
+            created_at: l.created_at,
+        });
+    }
+    Ok(out)
+}
+
 /// Provider candidate shown ONLY to the Shell Powerbox UI (TCB), never to Python modules.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExchangeProviderCandidate {
@@ -448,6 +526,13 @@ struct ListLinkedFeedsParams {
 #[derive(Debug, Deserialize)]
 struct DescribeFeedParams {
     link_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RequestLinkParams {
+    schema: String,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1113,9 +1198,37 @@ pub async fn dispatch(
             .await
             .map_err(|_| HostError::backend("Error en hilo de consulta de intercambio."))?
         }
-        "request_link" => Err(HostError::not_found(
-            "request_link requiere el diálogo Powerbox del Shell (Hito B.2).",
-        )),
+        "request_link" => {
+            let req: RequestLinkParams = serde_json::from_value(params)
+                .map_err(|_| HostError::invalid_params("Parámetros inválidos en request_link."))?;
+            if !scope.consumes.contains(&req.schema) {
+                return Err(HostError::permission_denied(format!(
+                    "La aplicación no declara consumir el esquema '{}'.",
+                    req.schema
+                )));
+            }
+            let links_store = ExchangeLinksStore::load(&paths.exchange_links_path())?;
+            let current_count = links_store
+                .links
+                .iter()
+                .filter(|l| l.target_module_id == module_id && l.target_profile_id == profile_id)
+                .count();
+            if current_count >= scope.max_links as usize {
+                return Err(HostError::quota_exceeded(format!(
+                    "Se alcanzó el máximo de {} vínculo(s) permitido para esta aplicación.",
+                    scope.max_links
+                )));
+            }
+            let clean_reason = req
+                .reason
+                .map(|r| r.trim().chars().take(200).collect::<String>())
+                .filter(|r| !r.is_empty());
+            Ok(json!({
+                "requires_powerbox": true,
+                "schema": req.schema,
+                "reason": clean_reason,
+            }))
+        }
         other => Err(HostError::not_found(format!(
             "Método desconocido en native.exchange: '{other}'."
         ))),
@@ -1596,5 +1709,72 @@ mod tests {
         assert_eq!(res["truncated"], true);
         assert_eq!(res["total_returned"], 1);
         assert_eq!(res["next_offset"], 1);
+    }
+
+    #[tokio::test]
+    async fn validates_request_link_scopes_quota_and_enriches_link_summaries() {
+        let (_dir, paths, _link) = setup_provider_and_consumer(true);
+        let scope = Some(ExchangeScope {
+            consumes: vec!["palta.contact/v1".into()],
+            max_links: 2,
+        });
+
+        // Allowed schema -> returns requires_powerbox signal for Shell TCB
+        let ok = dispatch(
+            paths.clone(),
+            "org.ejemplo.facturacion".into(),
+            DEFAULT_PROFILE_ID.into(),
+            scope.clone(),
+            Arc::new(ExchangeLimiter::new()),
+            "request_link",
+            json!({ "schema": "palta.contact/v1", "reason": "  Elegir cliente para facturar  " }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["requires_powerbox"], true);
+        assert_eq!(ok["schema"], "palta.contact/v1");
+        assert_eq!(ok["reason"], "Elegir cliente para facturar");
+
+        // Undeclared schema -> E_PERMISSION_DENIED
+        let denied = dispatch(
+            paths.clone(),
+            "org.ejemplo.facturacion".into(),
+            DEFAULT_PROFILE_ID.into(),
+            scope,
+            Arc::new(ExchangeLimiter::new()),
+            "request_link",
+            json!({ "schema": "palta.note/v1" }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.code, crate::error::E_PERMISSION_DENIED);
+
+        // Quota exceeded when max_links == 1 and 1 link already exists
+        let quota_err = dispatch(
+            paths.clone(),
+            "org.ejemplo.facturacion".into(),
+            DEFAULT_PROFILE_ID.into(),
+            Some(ExchangeScope {
+                consumes: vec!["palta.contact/v1".into()],
+                max_links: 1,
+            }),
+            Arc::new(ExchangeLimiter::new()),
+            "request_link",
+            json!({ "schema": "palta.contact/v1" }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(quota_err.code, crate::error::E_QUOTA_EXCEEDED);
+
+        // Enriched link list carries human labels & risk flags for Shell UI
+        let enriched = list_all_links_enriched(&paths).unwrap();
+        assert_eq!(enriched.len(), 1);
+        assert_eq!(enriched[0].source_module_name, "Agenda");
+        assert_eq!(enriched[0].target_module_name, "Facturación");
+        assert!(enriched[0].local_to_net_risk);
+        assert!(enriched[0].local_to_net_acknowledged);
     }
 }

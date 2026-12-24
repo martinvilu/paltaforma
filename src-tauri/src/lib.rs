@@ -34,6 +34,10 @@ use crate::installer::{
 };
 use crate::logger::log_event;
 use crate::manifest::ModuleManifest;
+use crate::plugins::exchange::{
+    list_all_links_enriched, list_providers_for_schema, ExchangeLinkRecord, ExchangeLinkStatus,
+    ExchangeLinkSummary, ExchangeLinksStore, ExchangeProviderCandidate,
+};
 use crate::plugins::files::{
     delete_private_file_for_profile, delete_private_files_batch_for_profile,
     list_granted_folders_for_profile, list_private_files_for_profile,
@@ -461,6 +465,7 @@ fn revoke_module_permissions(
         "native.typst" => rec.granted_scopes.typst = None,
         "native.sqlite" => rec.granted_scopes.sqlite.clear(),
         "native.sidecar" => rec.granted_scopes.sidecar = None,
+        "native.exchange" => rec.granted_scopes.exchange = None,
         _ => {
             return Err(HostError::invalid_params(
                 "Capacidad inválida para revocar.",
@@ -1985,6 +1990,13 @@ fn restore_module_permission(
                 )
             })?);
         }
+        "native.exchange" => {
+            rec.granted_scopes.exchange = Some(declared.exchange.ok_or_else(|| {
+                HostError::invalid_params(
+                    "El manifiesto original no declara [permissions.exchange].",
+                )
+            })?);
+        }
         _ => return Err(HostError::invalid_params("Capacidad inválida.")),
     }
 
@@ -2022,7 +2034,86 @@ fn get_module_declared_capabilities(
     if declared.sidecar.is_some() {
         caps.push("native.sidecar".into());
     }
+    if declared.exchange.is_some() {
+        caps.push("native.exchange".into());
+    }
     Ok(caps)
+}
+
+// ===== Fase 4 — Intercambio Mediado entre Aplicaciones (Estrategia B, SPEC.md §12.5) =====
+
+#[tauri::command]
+fn exchange_list_providers_for_schema(
+    state: State<'_, HostState>,
+    schema: String,
+    target_module_id: String,
+    target_profile_id: String,
+) -> Result<Vec<ExchangeProviderCandidate>, HostError> {
+    list_providers_for_schema(
+        &state.broker.paths,
+        &schema,
+        &target_module_id,
+        &target_profile_id,
+    )
+}
+
+#[tauri::command]
+fn exchange_list_links(state: State<'_, HostState>) -> Result<Vec<ExchangeLinkSummary>, HostError> {
+    list_all_links_enriched(&state.broker.paths)
+}
+
+#[tauri::command]
+fn exchange_create_link(
+    state: State<'_, HostState>,
+    source_module_id: String,
+    source_profile_id: String,
+    feed_id: String,
+    target_module_id: String,
+    target_profile_id: String,
+    acknowledge_local_to_net: bool,
+) -> Result<ExchangeLinkRecord, HostError> {
+    let created = ExchangeLinksStore::create_link(
+        &state.broker.paths,
+        &source_module_id,
+        &source_profile_id,
+        &feed_id,
+        &target_module_id,
+        &target_profile_id,
+        acknowledge_local_to_net,
+    )?;
+    log_event(
+        &state.broker.paths,
+        "info",
+        "exchange",
+        &format!(
+            "Vínculo creado: {} ({}) [{}] -> {} ({})",
+            source_module_id, source_profile_id, feed_id, target_module_id, target_profile_id
+        ),
+    );
+    Ok(created)
+}
+
+#[tauri::command]
+fn exchange_set_link_status(
+    state: State<'_, HostState>,
+    link_id: String,
+    status: ExchangeLinkStatus,
+) -> Result<ExchangeLinkRecord, HostError> {
+    ExchangeLinksStore::set_link_status(&state.broker.paths, &link_id, status)
+}
+
+#[tauri::command]
+fn exchange_revoke_link(state: State<'_, HostState>, link_id: String) -> Result<bool, HostError> {
+    let removed = ExchangeLinksStore::revoke_link(&state.broker.paths, &link_id)?;
+    if removed {
+        log_event(
+            &state.broker.paths,
+            "info",
+            "exchange",
+            &format!("Vínculo revocado: {link_id}"),
+        );
+    }
+    Ok(removed)
 }
 
 // ===== QoL Category 9 & 10: Logs, Dev Hot Reload, Signed Registry, Sidecar Assistant, Host Update (#90, #92, #97-#99) =====
@@ -2606,6 +2697,11 @@ pub fn run() {
             force_exit_app,
             take_crash_sentinel,
             record_recent_session,
+            exchange_list_providers_for_schema,
+            exchange_list_links,
+            exchange_create_link,
+            exchange_set_link_status,
+            exchange_revoke_link,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar paltaforma");
