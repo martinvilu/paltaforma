@@ -193,7 +193,9 @@ export interface ChartSpec {
     | "stacked_area"
     | "scatter"
     | "combo"
-    | "waterfall";
+    | "waterfall"
+    | "flowchart"
+    | "bar-race";
   title?: string;
   unit?: string;
   x_label?: string;
@@ -201,6 +203,10 @@ export interface ChartSpec {
   /** Fase 9 #417: Optional logarithmic Y scale for bar and line charts */
   scale?: "linear" | "log";
   target?: number;
+  /** Fase 10 #467: Declarative SVG flowchart nodes/edges & bar-race frames */
+  nodes?: Array<{ id: string; label: string }>;
+  edges?: Array<{ from: string; to: string; label?: string }>;
+  frames?: Array<{ period: string; data: ChartDatum[] }>;
   target_label?: string;
   current_label?: string;
   previous_label?: string;
@@ -418,6 +424,163 @@ export function renderChart(
       headBar.appendChild(btnToggleTbl);
     }
   };
+
+  // Fase 10 #467: Pure safe SVG Flowchart diagram (`chart_type: "flowchart"`)
+  if (spec.chart_type === "flowchart") {
+    const nodes = spec.nodes ?? [];
+    const edges = spec.edges ?? [];
+    const boxW = 128;
+    const boxH = 42;
+    const gap = 46;
+    const width = Math.max(360, nodes.length * (boxW + gap) + 32);
+    const height = 140;
+    const svg = svgEl(doc, "svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      role: "img",
+      "aria-label": spec.title ?? "Diagrama de flujo",
+      class: "chart-svg chart-flowchart",
+    });
+    const defs = svgEl(doc, "defs");
+    const marker = svgEl(doc, "marker", {
+      id: "fc_arrow",
+      viewBox: "0 0 10 10",
+      refX: 8,
+      refY: 5,
+      markerWidth: 6,
+      markerHeight: 6,
+      orient: "auto-start-reverse",
+    });
+    marker.appendChild(svgEl(doc, "path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "var(--primary)" }));
+    defs.appendChild(marker);
+    svg.appendChild(defs);
+
+    const posMap = new Map<string, { x: number; y: number }>();
+    nodes.forEach((n, idx) => {
+      const x = 20 + idx * (boxW + gap);
+      const y = 46;
+      posMap.set(n.id, { x, y });
+      svg.appendChild(
+        svgEl(doc, "rect", {
+          x,
+          y,
+          width: boxW,
+          height: boxH,
+          rx: 8,
+          fill: "var(--surface)",
+          stroke: CHART_PALETTE[idx % CHART_PALETTE.length],
+          "stroke-width": 2,
+          class: "flowchart-node",
+        })
+      );
+      const txt = svgEl(doc, "text", {
+        x: x + boxW / 2,
+        y: y + boxH / 2 + 4,
+        "text-anchor": "middle",
+        class: "chart-axis-label",
+      });
+      txt.textContent = n.label;
+      svg.appendChild(txt);
+    });
+    for (const e of edges) {
+      const a = posMap.get(e.from);
+      const b = posMap.get(e.to);
+      if (!a || !b) continue;
+      svg.appendChild(
+        svgEl(doc, "line", {
+          x1: a.x + boxW,
+          y1: a.y + boxH / 2,
+          x2: b.x - 4,
+          y2: b.y + boxH / 2,
+          stroke: "var(--primary)",
+          "stroke-width": 1.8,
+          "marker-end": "url(#fc_arrow)",
+          class: "flowchart-edge",
+        })
+      );
+      if (e.label) {
+        const elbl = svgEl(doc, "text", {
+          x: (a.x + boxW + b.x) / 2,
+          y: a.y + boxH / 2 - 6,
+          "text-anchor": "middle",
+          class: "chart-axis-label",
+        });
+        elbl.textContent = e.label;
+        svg.appendChild(elbl);
+      }
+    }
+    card.append(svg, tooltip);
+    appendSrChartTable(
+      ["Paso", "Etiqueta"],
+      nodes.map((n, i) => [i + 1, n.label])
+    );
+    return card;
+  }
+
+  // Fase 10 #467: Pure safe SVG Bar-Race chart with interactive period slider (`chart_type: "bar-race"`)
+  if (spec.chart_type === "bar-race" && Array.isArray(spec.frames) && spec.frames.length > 0) {
+    const frames = spec.frames;
+    const unit = spec.unit ? ` ${spec.unit}` : "";
+    let frameIdx = 0;
+    const ctrl = doc.createElement("div");
+    ctrl.className = "inline-actions bar-race-controls";
+    const slider = doc.createElement("input");
+    slider.type = "range";
+    slider.min = "0";
+    slider.max = String(frames.length - 1);
+    slider.value = "0";
+    slider.setAttribute("aria-label", "Período del gráfico bar-race");
+    const periodBadge = doc.createElement("strong");
+    periodBadge.className = "badge";
+    ctrl.append(periodBadge, slider);
+    headBar.appendChild(ctrl);
+
+    const svg = svgEl(doc, "svg", {
+      viewBox: "0 0 540 220",
+      role: "img",
+      "aria-label": spec.title ?? "Bar race",
+      class: "chart-svg chart-bar-race",
+    });
+    const renderFrame = () => {
+      const fr = frames[frameIdx] ?? frames[0];
+      periodBadge.textContent = fr.period;
+      svg.replaceChildren();
+      const sorted = [...fr.data].sort((a, b) => b.value - a.value).slice(0, 6);
+      const maxV = Math.max(...sorted.map((d) => Math.abs(d.value)), 1);
+      sorted.forEach((d, i) => {
+        const y = 16 + i * 32;
+        const w = Math.max(4, (Math.max(0, d.value) / maxV) * 340);
+        const lbl = svgEl(doc, "text", { x: 112, y: y + 15, "text-anchor": "end", class: "chart-axis-label" });
+        lbl.textContent = d.label.slice(0, 16);
+        svg.appendChild(lbl);
+        svg.appendChild(
+          svgEl(doc, "rect", {
+            x: 120,
+            y,
+            width: w,
+            height: 22,
+            rx: 4,
+            fill: d.color ?? CHART_PALETTE[i % CHART_PALETTE.length],
+            class: "chart-bar",
+          })
+        );
+        const val = svgEl(doc, "text", { x: 126 + w, y: y + 15, class: "chart-axis-label" });
+        val.textContent = `${d.value}${unit}`;
+        svg.appendChild(val);
+      });
+    };
+    slider.addEventListener("input", () => {
+      frameIdx = Number(slider.value) || 0;
+      renderFrame();
+    });
+    renderFrame();
+    card.append(svg, tooltip);
+    const lastFrame = frames[frames.length - 1];
+    appendSrChartTable(
+      ["Período", "Etiqueta", "Valor"],
+      lastFrame.data.map((d) => [lastFrame.period, d.label, `${d.value}${unit}`])
+    );
+    return card;
+  }
 
   // Fase 9 #416: Waterfall SVG chart for cash flows & income/expense step breakdowns
   if (spec.chart_type === "waterfall") {
@@ -1931,9 +2094,66 @@ export function renderSortableTable(
     bulkBar.appendChild(b);
   }
 
+  // Fase 10 #465: Visual 2-row diff comparator button when exactly 2 rows are selected
+  const btnCompareTwo = doc.createElement("button");
+  btnCompareTwo.type = "button";
+  btnCompareTwo.className = "btn btn-sm btn-primary table-compare-two-btn";
+  btnCompareTwo.textContent = "Comparar 2 filas";
+  btnCompareTwo.hidden = true;
+  btnCompareTwo.addEventListener("click", () => {
+    const picked = Array.from(selectedRowIndices).sort((a, b) => a - b);
+    if (picked.length !== 2) return;
+    const rowA = rows[picked[0]];
+    const rowB = rows[picked[1]];
+    if (!rowA || !rowB) return;
+    drawer.replaceChildren();
+    const head = doc.createElement("div");
+    head.className = "drawer-head";
+    const h = doc.createElement("strong");
+    h.textContent = `Comparación: Fila #${picked[0] + 1} vs. Fila #${picked[1] + 1}`;
+    const btnClose = doc.createElement("button");
+    btnClose.type = "button";
+    btnClose.className = "btn btn-sm btn-ghost";
+    btnClose.textContent = "Cerrar";
+    btnClose.addEventListener("click", () => {
+      drawer.hidden = true;
+    });
+    head.append(h, btnClose);
+    const cmpTbl = doc.createElement("table");
+    cmpTbl.className = "data-table row-compare-table";
+    const thd = doc.createElement("thead");
+    const htr = doc.createElement("tr");
+    for (const lbl of ["Campo", `Fila #${picked[0] + 1}`, `Fila #${picked[1] + 1}`]) {
+      const th = doc.createElement("th");
+      th.textContent = lbl;
+      htr.appendChild(th);
+    }
+    thd.appendChild(htr);
+    const tbd = doc.createElement("tbody");
+    colDefs.forEach((c, idx) => {
+      const va = formatCellValue(rowA[idx], c);
+      const vb = formatCellValue(rowB[idx], c);
+      const tr = doc.createElement("tr");
+      if (va !== vb) tr.className = "row-compare-diff";
+      const tdK = doc.createElement("td");
+      tdK.textContent = c.label;
+      const tdA = doc.createElement("td");
+      tdA.textContent = va;
+      const tdB = doc.createElement("td");
+      tdB.textContent = vb;
+      tr.append(tdK, tdA, tdB);
+      tbd.appendChild(tr);
+    });
+    cmpTbl.append(thd, tbd);
+    drawer.append(head, cmpTbl);
+    drawer.hidden = false;
+  });
+  bulkBar.appendChild(btnCompareTwo);
+
   const syncBulkBar = () => {
     if (!hasBulk) return;
     bulkCountLbl.textContent = `${selectedRowIndices.size} seleccionada(s)`;
+    btnCompareTwo.hidden = selectedRowIndices.size !== 2;
     bulkBar.hidden = selectedRowIndices.size === 0;
   };
 
@@ -3770,30 +3990,124 @@ export function renderVisualizationBlock(
       const isCompare =
         block.layout === "compare" || (rawBlocks.length === 2 && chartCount === 2);
       grid.className = isCompare ? "dashboard-stack dashboard-compare-grid" : "dashboard-stack";
-      for (const child of rawBlocks) {
-        const childEl = renderVisualizationBlock(doc, child, tableOpts);
-        // Fase 7 #320: Allow pinning a summary block (KPIs / key_value) at the top of the dashboard
-        if (child?.pinned === true) {
-          childEl.classList.add("viz-block-pinned");
-        }
-        if (child?.type === "cards" || child?.type === "key_value") {
-          const pinBtn = doc.createElement("button");
-          pinBtn.type = "button";
-          pinBtn.className = "btn btn-sm btn-ghost viz-pin-btn";
-          const syncPinLabel = () => {
-            const pinned = childEl.classList.contains("viz-block-pinned");
-            pinBtn.textContent = pinned ? "📌 Anclado arriba" : "📌 Anclar arriba";
-            pinBtn.setAttribute("aria-pressed", pinned ? "true" : "false");
-          };
-          syncPinLabel();
-          pinBtn.addEventListener("click", () => {
-            childEl.classList.toggle("viz-block-pinned");
-            syncPinLabel();
-          });
-          childEl.insertBefore(pinBtn, childEl.firstChild);
-        }
-        grid.appendChild(childEl);
+
+      // Fase 10 #470: Customizable dashboard order & hide/show cards remembered in localStorage
+      const dashStorageKey = `palta_dash_layout:${String(block.id ?? block.title ?? "default")}`;
+      interface DashLayoutState {
+        order: number[];
+        hidden: number[];
       }
+      const loadLayout = (): DashLayoutState => {
+        try {
+          const raw = globalThis.localStorage?.getItem(dashStorageKey);
+          const parsed = raw ? JSON.parse(raw) : null;
+          if (parsed && Array.isArray(parsed.order) && Array.isArray(parsed.hidden)) {
+            return parsed;
+          }
+        } catch {
+          // ignore
+        }
+        return { order: rawBlocks.map((_, i) => i), hidden: [] };
+      };
+      const saveLayout = (st: DashLayoutState) => {
+        try {
+          globalThis.localStorage?.setItem(dashStorageKey, JSON.stringify(st));
+        } catch {
+          // ignore
+        }
+      };
+      const layoutState = loadLayout();
+      for (let i = 0; i < rawBlocks.length; i += 1) {
+        if (!layoutState.order.includes(i)) layoutState.order.push(i);
+      }
+      layoutState.order = layoutState.order.filter((i) => i >= 0 && i < rawBlocks.length);
+
+      const btnRestoreHidden = doc.createElement("button");
+      btnRestoreHidden.type = "button";
+      btnRestoreHidden.className = "btn btn-sm btn-ghost dashboard-restore-btn";
+      btnRestoreHidden.textContent = "Mostrar todas las tarjetas";
+      btnRestoreHidden.hidden = layoutState.hidden.length === 0;
+      btnRestoreHidden.addEventListener("click", () => {
+        layoutState.hidden = [];
+        layoutState.order = rawBlocks.map((_, i) => i);
+        saveLayout(layoutState);
+        renderDashboardCards();
+      });
+      dashTools.appendChild(btnRestoreHidden);
+
+      const renderDashboardCards = () => {
+        grid.replaceChildren();
+        btnRestoreHidden.hidden = layoutState.hidden.length === 0;
+        layoutState.order.forEach((origIdx, pos) => {
+          if (layoutState.hidden.includes(origIdx)) return;
+          const child = rawBlocks[origIdx];
+          const childEl = renderVisualizationBlock(doc, child, tableOpts);
+          if (child?.pinned === true) {
+            childEl.classList.add("viz-block-pinned");
+          }
+          const cardCtrl = doc.createElement("div");
+          cardCtrl.className = "inline-actions dashboard-card-controls";
+          if (pos > 0) {
+            const btnUp = doc.createElement("button");
+            btnUp.type = "button";
+            btnUp.className = "btn btn-sm btn-ghost";
+            btnUp.textContent = "↑";
+            btnUp.setAttribute("aria-label", "Subir tarjeta");
+            btnUp.addEventListener("click", () => {
+              const tmp = layoutState.order[pos - 1];
+              layoutState.order[pos - 1] = origIdx;
+              layoutState.order[pos] = tmp;
+              saveLayout(layoutState);
+              renderDashboardCards();
+            });
+            cardCtrl.appendChild(btnUp);
+          }
+          if (pos + 1 < layoutState.order.length) {
+            const btnDown = doc.createElement("button");
+            btnDown.type = "button";
+            btnDown.className = "btn btn-sm btn-ghost";
+            btnDown.textContent = "↓";
+            btnDown.setAttribute("aria-label", "Bajar tarjeta");
+            btnDown.addEventListener("click", () => {
+              const tmp = layoutState.order[pos + 1];
+              layoutState.order[pos + 1] = origIdx;
+              layoutState.order[pos] = tmp;
+              saveLayout(layoutState);
+              renderDashboardCards();
+            });
+            cardCtrl.appendChild(btnDown);
+          }
+          const btnHide = doc.createElement("button");
+          btnHide.type = "button";
+          btnHide.className = "btn btn-sm btn-ghost";
+          btnHide.textContent = "Ocultar";
+          btnHide.addEventListener("click", () => {
+            layoutState.hidden.push(origIdx);
+            saveLayout(layoutState);
+            renderDashboardCards();
+          });
+          cardCtrl.appendChild(btnHide);
+          if (child?.type === "cards" || child?.type === "key_value") {
+            const pinBtn = doc.createElement("button");
+            pinBtn.type = "button";
+            pinBtn.className = "btn btn-sm btn-ghost viz-pin-btn";
+            const syncPinLabel = () => {
+              const pinned = childEl.classList.contains("viz-block-pinned");
+              pinBtn.textContent = pinned ? "📌 Anclado arriba" : "📌 Anclar arriba";
+              pinBtn.setAttribute("aria-pressed", pinned ? "true" : "false");
+            };
+            syncPinLabel();
+            pinBtn.addEventListener("click", () => {
+              childEl.classList.toggle("viz-block-pinned");
+              syncPinLabel();
+            });
+            cardCtrl.appendChild(pinBtn);
+          }
+          childEl.insertBefore(cardCtrl, childEl.firstChild);
+          grid.appendChild(childEl);
+        });
+      };
+      renderDashboardCards();
       section.appendChild(grid);
       break;
     }
@@ -3806,4 +4120,266 @@ export function renderVisualizationBlock(
   }
 
   return section;
+}
+
+// ===== Fase 10 #461 & #462: Declarative Kanban Board & Monthly Calendar Views =====
+
+export interface KanbanCardItem {
+  id: string;
+  title: string;
+  column: string;
+  subtitle?: string;
+  badge?: string;
+}
+
+export interface KanbanBoardSpec {
+  title?: string;
+  columns: Array<{ id: string; title: string }>;
+  cards: KanbanCardItem[];
+}
+
+export function renderKanbanBoard(
+  doc: Document,
+  spec: KanbanBoardSpec,
+  onMoveCard?: (cardId: string, toColumn: string) => void | Promise<void>
+): HTMLElement {
+  const board = doc.createElement("section");
+  board.className = "kanban-board";
+  board.setAttribute("aria-label", spec.title ?? "Tablero Kanban");
+
+  const cards = spec.cards.map((c) => ({ ...c }));
+  let draggedCardId: string | null = null;
+
+  const draw = () => {
+    board.replaceChildren();
+    const cols = spec.columns;
+    cols.forEach((col, colIdx) => {
+      const colEl = doc.createElement("div");
+      colEl.className = "kanban-column";
+      colEl.dataset.columnId = col.id;
+      colEl.addEventListener("dragover", (ev) => {
+        ev.preventDefault();
+        colEl.classList.add("is-drag-over");
+      });
+      colEl.addEventListener("dragleave", () => colEl.classList.remove("is-drag-over"));
+      colEl.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        colEl.classList.remove("is-drag-over");
+        if (!draggedCardId) return;
+        const card = cards.find((c) => c.id === draggedCardId);
+        if (card && card.column !== col.id) {
+          card.column = col.id;
+          void onMoveCard?.(card.id, col.id);
+          draw();
+        }
+        draggedCardId = null;
+      });
+
+      const colCards = cards.filter((c) => c.column === col.id);
+      const hdr = doc.createElement("header");
+      hdr.className = "kanban-column-head";
+      const h = doc.createElement("strong");
+      h.textContent = col.title;
+      const cnt = doc.createElement("span");
+      cnt.className = "badge";
+      cnt.textContent = String(colCards.length);
+      hdr.append(h, cnt);
+
+      const list = doc.createElement("div");
+      list.className = "kanban-card-list";
+      for (const item of colCards) {
+        const cardEl = doc.createElement("article");
+        cardEl.className = "kanban-card";
+        cardEl.draggable = true;
+        cardEl.tabIndex = 0;
+        cardEl.dataset.cardId = item.id;
+        cardEl.addEventListener("dragstart", () => {
+          draggedCardId = item.id;
+        });
+
+        const t = doc.createElement("div");
+        t.className = "kanban-card-title";
+        t.textContent = item.title;
+        cardEl.appendChild(t);
+
+        if (item.subtitle) {
+          const sub = doc.createElement("p");
+          sub.className = "muted";
+          sub.textContent = item.subtitle;
+          cardEl.appendChild(sub);
+        }
+
+        const moveRow = doc.createElement("div");
+        moveRow.className = "inline-actions kanban-card-actions";
+        if (item.badge) {
+          const bdg = doc.createElement("span");
+          bdg.className = "badge";
+          bdg.textContent = item.badge;
+          moveRow.appendChild(bdg);
+        }
+        if (colIdx > 0) {
+          const btnL = doc.createElement("button");
+          btnL.type = "button";
+          btnL.className = "btn btn-sm btn-ghost kanban-move-left";
+          btnL.textContent = "←";
+          btnL.setAttribute("aria-label", `Mover ${item.title} a ${cols[colIdx - 1].title}`);
+          btnL.addEventListener("click", () => {
+            item.column = cols[colIdx - 1].id;
+            void onMoveCard?.(item.id, item.column);
+            draw();
+          });
+          moveRow.appendChild(btnL);
+        }
+        if (colIdx + 1 < cols.length) {
+          const btnR = doc.createElement("button");
+          btnR.type = "button";
+          btnR.className = "btn btn-sm btn-ghost kanban-move-right";
+          btnR.textContent = "→";
+          btnR.setAttribute("aria-label", `Mover ${item.title} a ${cols[colIdx + 1].title}`);
+          btnR.addEventListener("click", () => {
+            item.column = cols[colIdx + 1].id;
+            void onMoveCard?.(item.id, item.column);
+            draw();
+          });
+          moveRow.appendChild(btnR);
+        }
+        cardEl.appendChild(moveRow);
+        list.appendChild(cardEl);
+      }
+
+      colEl.append(hdr, list);
+      board.appendChild(colEl);
+    });
+  };
+
+  draw();
+  return board;
+}
+
+export interface CalendarEventItem {
+  id?: string;
+  date: string; // YYYY-MM-DD
+  title: string;
+  detail?: string;
+  tone?: "info" | "warning" | "danger" | "success";
+}
+
+export interface CalendarViewSpec {
+  title?: string;
+  year?: number;
+  month?: number; // 1..=12
+  events: CalendarEventItem[];
+}
+
+export function renderCalendarView(
+  doc: Document,
+  spec: CalendarViewSpec,
+  onSelectEvent?: (ev: CalendarEventItem) => void
+): HTMLElement {
+  const now = new Date();
+  let curYear = spec.year ?? now.getFullYear();
+  let curMonth = (spec.month ?? now.getMonth() + 1) - 1; // 0-indexed
+
+  const wrap = doc.createElement("section");
+  wrap.className = "calendar-view stack";
+  wrap.setAttribute("aria-label", spec.title ?? "Calendario mensual");
+
+  const header = doc.createElement("div");
+  header.className = "inline-actions calendar-header";
+  const btnPrev = doc.createElement("button");
+  btnPrev.type = "button";
+  btnPrev.className = "btn btn-sm";
+  btnPrev.textContent = "‹ Mes anterior";
+  const monthLabel = doc.createElement("strong");
+  monthLabel.className = "calendar-month-label";
+  const btnNext = doc.createElement("button");
+  btnNext.type = "button";
+  btnNext.className = "btn btn-sm";
+  btnNext.textContent = "Mes siguiente ›";
+  header.append(btnPrev, monthLabel, btnNext);
+
+  const grid = doc.createElement("div");
+  grid.className = "calendar-grid";
+  grid.setAttribute("role", "grid");
+
+  const detailBox = doc.createElement("div");
+  detailBox.className = "inspect-box calendar-detail-box";
+  detailBox.hidden = true;
+
+  const draw = () => {
+    grid.replaceChildren();
+    const firstDay = new Date(curYear, curMonth, 1);
+    const daysInMonth = new Date(curYear, curMonth + 1, 0).getDate();
+    monthLabel.textContent = new Intl.DateTimeFormat("es-AR", {
+      month: "long",
+      year: "numeric",
+    }).format(firstDay);
+
+    for (const wd of ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]) {
+      const h = doc.createElement("div");
+      h.className = "calendar-weekday muted";
+      h.textContent = wd;
+      grid.appendChild(h);
+    }
+
+    const startOffset = (firstDay.getDay() + 6) % 7; // Monday = 0
+    for (let i = 0; i < startOffset; i += 1) {
+      const pad = doc.createElement("div");
+      pad.className = "calendar-cell is-empty";
+      grid.appendChild(pad);
+    }
+
+    const ymPrefix = `${curYear}-${String(curMonth + 1).padStart(2, "0")}-`;
+    for (let d = 1; d <= daysInMonth; d += 1) {
+      const iso = `${ymPrefix}${String(d).padStart(2, "0")}`;
+      const cell = doc.createElement("div");
+      cell.className = "calendar-cell";
+      const num = doc.createElement("span");
+      num.className = "calendar-day-num";
+      num.textContent = String(d);
+      cell.appendChild(num);
+
+      const dayEvents = (spec.events ?? []).filter((e) => e.date === iso);
+      for (const ev of dayEvents) {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = `calendar-event-pill tone-${ev.tone ?? "info"}`;
+        btn.textContent = ev.title;
+        btn.addEventListener("click", () => {
+          detailBox.replaceChildren();
+          const st = doc.createElement("strong");
+          st.textContent = `${ev.date} — ${ev.title}`;
+          const p = doc.createElement("p");
+          p.className = "muted";
+          p.textContent = ev.detail || "Sin detalle adicional.";
+          detailBox.append(st, p);
+          detailBox.hidden = false;
+          onSelectEvent?.(ev);
+        });
+        cell.appendChild(btn);
+      }
+      grid.appendChild(cell);
+    }
+  };
+
+  btnPrev.addEventListener("click", () => {
+    curMonth -= 1;
+    if (curMonth < 0) {
+      curMonth = 11;
+      curYear -= 1;
+    }
+    draw();
+  });
+  btnNext.addEventListener("click", () => {
+    curMonth += 1;
+    if (curMonth > 11) {
+      curMonth = 0;
+      curYear += 1;
+    }
+    draw();
+  });
+
+  draw();
+  wrap.append(header, grid, detailBox);
+  return wrap;
 }

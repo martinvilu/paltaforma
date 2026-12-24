@@ -130,6 +130,48 @@ export function parseTsvTable(raw: string): { headers: string[]; rows: string[][
   return { headers, rows };
 }
 
+/** Fase 10 #482: Converts decimal separators (`,` <-> `.`) safely on numeric tokens inside CSV rows. */
+export function convertCsvDecimalSeparator(
+  csvText: string,
+  mode: "comma_to_dot" | "dot_to_comma"
+): string {
+  const lines = csvText.replace(/\r\n/g, "\n").split("\n");
+  const sep = lines[0]?.includes(";") ? ";" : ",";
+  return lines
+    .map((line, lineIdx) => {
+      if (lineIdx === 0 || !line.trim()) return line;
+      return line
+        .split(sep)
+        .map((cell) => {
+          const t = cell.trim();
+          if (mode === "comma_to_dot" && /^-?\d{1,3}(\.\d{3})*,\d+$|^-?\d+,\d+$/.test(t)) {
+            return t.replace(/\./g, "").replace(",", ".");
+          }
+          if (mode === "dot_to_comma" && /^-?\d+\.\d+$/.test(t)) {
+            return t.replace(".", ",");
+          }
+          return cell;
+        })
+        .join(sep);
+    })
+    .join("\n");
+}
+
+/** Fase 10 #483: Generates a ready-to-fill sample CSV string from declared expected columns. */
+export function buildSampleCsvFromColumns(columns: string[]): string {
+  const cols = columns.length > 0 ? columns : ["fecha", "concepto", "monto"];
+  const exampleRow = cols.map((c) => {
+    const low = c.toLowerCase();
+    if (low.includes("fecha") || low.includes("date")) return "2026-12-24";
+    if (low.includes("monto") || low.includes("importe") || low.includes("precio") || low.includes("amount")) {
+      return "1500.50";
+    }
+    if (low.includes("cant") || low.includes("qty")) return "1";
+    return `Ejemplo ${c}`;
+  });
+  return `${cols.join(",")}\n${exampleRow.join(",")}\n`;
+}
+
 function createTagsControl(
   doc: Document,
   id: string,
@@ -661,6 +703,32 @@ export function renderDeclarativeForm(
       btnClear.textContent = "Quitar todos";
       btnClear.hidden = true;
 
+      // Fase 10 #483: Download sample CSV template automatically from declared expected columns or .csv accept
+      const acceptsCsv =
+        !Array.isArray(accept) ||
+        accept.length === 0 ||
+        accept.some((ext) => String(ext).toLowerCase() === ".csv");
+      let btnSampleCsv: HTMLButtonElement | null = null;
+      if (acceptsCsv) {
+        const expectedCols: string[] = Array.isArray(prop["x-csv-columns"])
+          ? prop["x-csv-columns"].map(String)
+          : ["fecha", "concepto", "monto"];
+        btnSampleCsv = doc.createElement("button");
+        btnSampleCsv.type = "button";
+        btnSampleCsv.className = "btn btn-sm btn-ghost csv-sample-btn";
+        btnSampleCsv.textContent = "Descargar CSV de ejemplo";
+        btnSampleCsv.addEventListener("click", () => {
+          const sampleText = buildSampleCsvFromColumns(expectedCols);
+          const blob = new Blob([sampleText], { type: "text/csv;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = doc.createElement("a");
+          a.href = url;
+          a.download = `plantilla-${key}.csv`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        });
+      }
+
       const listEl = doc.createElement("div");
       listEl.className = "file-chips-list";
       listEl.hidden = true;
@@ -1074,7 +1142,8 @@ export function renderDeclarativeForm(
         });
         actions.append(btnPick, btnPasteTbl, btnClear);
       } else {
-        actions.append(btnPick, btnClear);
+        if (btnSampleCsv) actions.appendChild(btnSampleCsv);
+      actions.append(btnPick, btnClear);
       }
       card.append(info, actions);
       wrap.append(card, pasteBox, expiryWarn, listEl, csvPreviewBox);
@@ -1739,6 +1808,111 @@ export function renderDeclarativeForm(
         currentSeg = schemaDefault;
         renderSeg();
       });
+    } else if (xui === "signature-pad") {
+      // Fase 10 #463: Local handwritten signature pad capturing strokes on canvas -> PNG data URL
+      let currentSigDataUrl =
+        typeof initialOverride === "string"
+          ? initialOverride
+          : typeof prop.default === "string"
+            ? prop.default
+            : "";
+      const sigWrap = doc.createElement("div");
+      sigWrap.className = "signature-pad-wrap stack";
+      sigWrap.id = inputId;
+
+      const canvas = doc.createElement("canvas");
+      canvas.className = "signature-pad-canvas";
+      canvas.width = 420;
+      canvas.height = 130;
+      canvas.setAttribute("role", "img");
+      canvas.setAttribute("aria-label", `Panel de firma: ${title}`);
+
+      const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+      let drawing = false;
+      let hasStroke = Boolean(currentSigDataUrl);
+
+      const sigStatus = doc.createElement("span");
+      sigStatus.className = "muted";
+      sigStatus.textContent = hasStroke ? "Firma capturada ✓" : "Firmá con el mouse o pantalla táctil";
+
+      const getPos = (ev: MouseEvent | PointerEvent) => {
+        const rect = canvas.getBoundingClientRect();
+        const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
+        const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+        return {
+          x: (ev.clientX - rect.left) * scaleX,
+          y: (ev.clientY - rect.top) * scaleY,
+        };
+      };
+
+      const startDraw = (ev: MouseEvent) => {
+        if (!ctx) return;
+        drawing = true;
+        const p = getPos(ev);
+        ctx.strokeStyle = "#1b2620";
+        ctx.lineWidth = 2.2;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+      };
+      const moveDraw = (ev: MouseEvent) => {
+        if (!drawing || !ctx) return;
+        const p = getPos(ev);
+        ctx.lineTo(p.x, p.y);
+        ctx.stroke();
+        hasStroke = true;
+      };
+      const endDraw = () => {
+        if (!drawing) return;
+        drawing = false;
+        if (hasStroke) {
+          try {
+            currentSigDataUrl = canvas.toDataURL("image/png");
+          } catch {
+            currentSigDataUrl = "data:image/png;base64,iVBORw0KGgo=";
+          }
+          sigStatus.textContent = "Firma capturada ✓";
+          onFieldInteraction(key);
+        }
+      };
+
+      canvas.addEventListener("mousedown", startDraw);
+      canvas.addEventListener("mousemove", moveDraw);
+      canvas.addEventListener("mouseup", endDraw);
+      canvas.addEventListener("mouseleave", endDraw);
+
+      const btnClearSig = doc.createElement("button");
+      btnClearSig.type = "button";
+      btnClearSig.className = "btn btn-sm btn-ghost signature-clear-btn";
+      btnClearSig.textContent = "Limpiar firma";
+      btnClearSig.addEventListener("click", () => {
+        if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+        currentSigDataUrl = "";
+        hasStroke = false;
+        sigStatus.textContent = "Firmá con el mouse o pantalla táctil";
+        onFieldInteraction(key);
+      });
+
+      const sigBar = doc.createElement("div");
+      sigBar.className = "inline-actions";
+      sigBar.style.justifyContent = "space-between";
+      sigBar.append(sigStatus, btnClearSig);
+
+      sigWrap.append(canvas, sigBar);
+      field.appendChild(sigWrap);
+      fieldInputEls.set(key, btnClearSig);
+      valueReaders.set(key, () => currentSigDataUrl);
+      valueSetters.set(key, (v) => {
+        currentSigDataUrl = String(v ?? "");
+        hasStroke = Boolean(currentSigDataUrl);
+        sigStatus.textContent = hasStroke ? "Firma capturada ✓" : "Firmá con el mouse o pantalla táctil";
+      });
+      valueResetters.set(key, () => {
+        if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+        currentSigDataUrl = "";
+        hasStroke = false;
+        sigStatus.textContent = "Firmá con el mouse o pantalla táctil";
+      });
     } else if (xui === "json-viewer") {
       // Fase 9 #415: Read-only collapsible JSON inspector built with safe DOM nodes (no innerHTML)
       let currentJsonVal: unknown =
@@ -2270,6 +2444,79 @@ export function renderDeclarativeForm(
     actionsRow.append(btnStepPrev, btnStepNext);
     applyStepperView();
   }
+
+  // Fase 10 #464: Saved form data presets selector (save & apply frequent form values in 1 click)
+  const formPresetsKey = `palta_form_presets:${draftKey ?? "__default_form__"}`;
+  interface FormPresetEntry {
+    name: string;
+    values: Record<string, unknown>;
+  }
+  const loadFormPresets = (): FormPresetEntry[] => {
+    try {
+      const raw = globalThis.localStorage?.getItem(formPresetsKey);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+  const saveFormPresets = (list: FormPresetEntry[]) => {
+    try {
+      globalThis.localStorage?.setItem(formPresetsKey, JSON.stringify(list));
+    } catch {
+      // ignore storage restrictions
+    }
+  };
+  const presetsWrap = doc.createElement("div");
+  presetsWrap.className = "form-presets-bar inline-actions";
+  const presetSelect = doc.createElement("select");
+  presetSelect.className = "form-preset-select";
+  presetSelect.setAttribute("aria-label", "Aplicar plantilla de datos de formulario");
+  const rebuildPresetSelect = () => {
+    presetSelect.replaceChildren();
+    const defOpt = doc.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "Plantillas de datos…";
+    presetSelect.appendChild(defOpt);
+    for (const pr of loadFormPresets()) {
+      const opt = doc.createElement("option");
+      opt.value = pr.name;
+      opt.textContent = pr.name;
+      presetSelect.appendChild(opt);
+    }
+  };
+  rebuildPresetSelect();
+  presetSelect.addEventListener("change", () => {
+    const chosen = loadFormPresets().find((p) => p.name === presetSelect.value);
+    if (!chosen) return;
+    for (const [k, setter] of valueSetters) {
+      if (k in chosen.values) setter(chosen.values[k]);
+    }
+    syncConditionalFields();
+    persistDraft();
+    formOpts?.onDirtyChange?.(true);
+    presetSelect.value = "";
+  });
+  const btnSaveFormPreset = doc.createElement("button");
+  btnSaveFormPreset.type = "button";
+  btnSaveFormPreset.className = "btn btn-sm btn-ghost form-preset-save-btn";
+  btnSaveFormPreset.textContent = "+ Guardar preset";
+  btnSaveFormPreset.addEventListener("click", () => {
+    const name = doc.defaultView?.prompt?.("Nombre para esta plantilla de datos (ej.: Proveedor habitual):")?.trim();
+    if (!name) return;
+    const snap: Record<string, unknown> = {};
+    for (const [k, prop] of Object.entries(properties)) {
+      if (prop["x-ui"] === "file-picker") continue;
+      const reader = valueReaders.get(k);
+      if (reader) snap[k] = reader();
+    }
+    const next = loadFormPresets().filter((p) => p.name !== name);
+    next.push({ name, values: snap });
+    saveFormPresets(next);
+    rebuildPresetSelect();
+  });
+  presetsWrap.append(presetSelect, btnSaveFormPreset);
+  actionsRow.appendChild(presetsWrap);
 
   // Fase 2 #65: Duplicate last submitted record button
   const dupBtn = doc.createElement("button");

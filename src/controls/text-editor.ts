@@ -526,6 +526,76 @@ export function renderSearchableMarkdown(
     count.textContent = `${matches} coincidencia(s)`;
   });
 
+  // Fase 10 #466: Slide presentation mode when Markdown contains horizontal rules (`---`)
+  const slideParts = source
+    .replace(/\r\n/g, "\n")
+    .split(/\n---+\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (slideParts.length > 1) {
+    const btnSlides = doc.createElement("button");
+    btnSlides.type = "button";
+    btnSlides.className = "btn btn-sm md-slides-btn";
+    btnSlides.textContent = `▶ Presentación (${slideParts.length})`;
+    btnSlides.addEventListener("click", () => {
+      let curSlide = 0;
+      const overlay = doc.createElement("div");
+      overlay.className = "md-slides-overlay";
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.setAttribute("aria-label", "Presentación de diapositivas");
+
+      const top = doc.createElement("div");
+      top.className = "md-slides-bar inline-actions";
+      const counter = doc.createElement("span");
+      counter.className = "badge";
+      const btnPrev = doc.createElement("button");
+      btnPrev.type = "button";
+      btnPrev.className = "btn btn-sm";
+      btnPrev.textContent = "← Anterior";
+      const btnNext = doc.createElement("button");
+      btnNext.type = "button";
+      btnNext.className = "btn btn-sm";
+      btnNext.textContent = "Siguiente →";
+      const btnClose = doc.createElement("button");
+      btnClose.type = "button";
+      btnClose.className = "btn btn-sm btn-primary";
+      btnClose.textContent = "Salir (Esc)";
+      top.append(counter, btnPrev, btnNext, btnClose);
+
+      const stage = doc.createElement("div");
+      stage.className = "md-slides-stage md-preview";
+
+      const showSlide = (idx: number) => {
+        curSlide = Math.max(0, Math.min(slideParts.length - 1, idx));
+        counter.textContent = `Diapositiva ${curSlide + 1} / ${slideParts.length}`;
+        btnPrev.disabled = curSlide === 0;
+        btnNext.disabled = curSlide === slideParts.length - 1;
+        stage.replaceChildren(renderSafeMarkdown(doc, slideParts[curSlide]));
+      };
+
+      const closeOverlay = () => {
+        doc.removeEventListener("keydown", onKey);
+        overlay.remove();
+      };
+      const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") closeOverlay();
+        else if (ev.key === "ArrowRight" || ev.key === "PageDown") showSlide(curSlide + 1);
+        else if (ev.key === "ArrowLeft" || ev.key === "PageUp") showSlide(curSlide - 1);
+      };
+      btnPrev.addEventListener("click", () => showSlide(curSlide - 1));
+      btnNext.addEventListener("click", () => showSlide(curSlide + 1));
+      btnClose.addEventListener("click", closeOverlay);
+      doc.addEventListener("keydown", onKey);
+
+      showSlide(0);
+      overlay.append(top, stage);
+      doc.body.appendChild(overlay);
+      btnClose.focus();
+    });
+    bar.appendChild(btnSlides);
+  }
+
   wrap.append(bar, layout);
   return wrap;
 }
@@ -937,6 +1007,7 @@ export function createMarkdownEditorControl(
     required?: boolean;
     defaultMode?: MarkdownEditorMode;
     spellcheck?: boolean;
+    wordGoal?: number;
   }
 ): TextControlHandle {
   const wrap = doc.createElement("div");
@@ -1251,6 +1322,76 @@ export function createMarkdownEditorControl(
   textarea.addEventListener("keyup", centerActiveLine);
   textarea.addEventListener("click", centerActiveLine);
   toolbar.appendChild(btnTypewriter);
+
+  // Fase 10 #468: Paragraph Focus Mode dimming surrounding paragraphs in preview/editor
+  let focusModeOn = false;
+  const btnFocus = doc.createElement("button");
+  btnFocus.type = "button";
+  btnFocus.className = "btn btn-sm md-focus-btn";
+  btnFocus.textContent = "Enfoque";
+  btnFocus.title = "Modo enfoque de párrafo (atenúa el resto del documento)";
+  btnFocus.setAttribute("aria-pressed", "false");
+  const syncFocusHighlight = () => {
+    wrap.classList.toggle("is-focus-mode", focusModeOn);
+    if (!focusModeOn) return;
+    const pos = textarea.selectionStart ?? 0;
+    const paraIdx = Math.max(0, textarea.value.slice(0, pos).split(/\n\s*\n/).length - 1);
+    const blocks = Array.from(preview.children) as HTMLElement[];
+    blocks.forEach((b, i) => b.classList.toggle("is-active-para", i === paraIdx));
+  };
+  btnFocus.addEventListener("click", () => {
+    focusModeOn = !focusModeOn;
+    btnFocus.setAttribute("aria-pressed", focusModeOn ? "true" : "false");
+    btnFocus.classList.toggle("active", focusModeOn);
+    syncFocusHighlight();
+  });
+  textarea.addEventListener("keyup", syncFocusHighlight);
+  textarea.addEventListener("click", syncFocusHighlight);
+  toolbar.appendChild(btnFocus);
+
+  // Fase 10 #469: Optional word count goal progress bar
+  let wordGoal =
+    typeof (opts as any).wordGoal === "number"
+      ? Math.max(0, Math.round((opts as any).wordGoal))
+      : 0;
+  const goalWrap = doc.createElement("div");
+  goalWrap.className = "md-word-goal-wrap inline-actions";
+  goalWrap.hidden = wordGoal <= 0;
+  const goalBar = doc.createElement("progress");
+  goalBar.className = "md-word-goal-bar";
+  const goalLbl = doc.createElement("span");
+  goalLbl.className = "muted md-word-goal-label";
+  goalWrap.append(goalBar, goalLbl);
+
+  const syncWordGoal = () => {
+    if (wordGoal <= 0) {
+      goalWrap.hidden = true;
+      return;
+    }
+    const curWords = countWords(textarea.value);
+    goalWrap.hidden = false;
+    goalBar.max = wordGoal;
+    goalBar.value = Math.min(wordGoal, curWords);
+    const pct = Math.min(100, Math.round((curWords / wordGoal) * 100));
+    goalLbl.textContent = `Meta: ${curWords} / ${wordGoal} palabras (${pct}%)`;
+  };
+  const btnGoal = doc.createElement("button");
+  btnGoal.type = "button";
+  btnGoal.className = "btn btn-sm md-goal-btn";
+  btnGoal.textContent = "Meta pal.";
+  btnGoal.title = "Definir meta de palabras con barra de progreso";
+  btnGoal.addEventListener("click", () => {
+    const raw = doc.defaultView?.prompt?.(
+      "Meta de palabras (0 para desactivar):",
+      String(wordGoal || 500)
+    );
+    if (raw === null || raw === undefined) return;
+    wordGoal = Math.max(0, Math.floor(Number(raw) || 0));
+    syncWordGoal();
+  });
+  toolbar.appendChild(btnGoal);
+  textarea.addEventListener("input", syncWordGoal);
+  syncWordGoal();
 
   // Fase 9 #419: Quick download of Markdown draft as local `.md` file
   const btnDownloadMd = doc.createElement("button");
@@ -1723,7 +1864,7 @@ export function createMarkdownEditorControl(
   applyMode(mode);
 
   workspace.append(textarea, resizer, preview);
-  wrap.append(toolbar, findReplace.bar, slashMenu, workspace, stats);
+  wrap.append(toolbar, findReplace.bar, slashMenu, workspace, goalWrap, stats);
   return {
     element: wrap,
     getValue: () => textarea.value,

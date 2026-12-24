@@ -294,6 +294,9 @@ export function bindCommandPalette(
   let selectedIdx = 0;
   // Fase 6 #258: Sub-menu drill-down state (ArrowRight expands an app's profiles; ArrowLeft returns)
   let activeSubScope: { title: string; commands: PaletteCommand[] } | null = null;
+  // Fase 10 #459: Navigable search query history via Alt+ArrowUp / Alt+ArrowDown
+  const queryHistory: string[] = [];
+  let queryHistCursor = -1;
 
   // Fase 8 #356: Accessible aria-live status announcing filtered result count to screen readers
   let liveRegion = dialog.querySelector<HTMLElement>(".palette-aria-live");
@@ -458,6 +461,14 @@ export function bindCommandPalette(
   async function executeIndex(idx: number, secondary = false) {
     const cmd = filtered[idx];
     if (!cmd) return;
+    const trimmedQ = input.value.trim();
+    if (trimmedQ) {
+      const existingIdx = queryHistory.indexOf(trimmedQ);
+      if (existingIdx !== -1) queryHistory.splice(existingIdx, 1);
+      queryHistory.unshift(trimmedQ);
+      if (queryHistory.length > 20) queryHistory.length = 20;
+    }
+    queryHistCursor = -1;
     tracker.record(cmd.id);
     dialog.close();
     if (secondary && cmd.runSecondary) {
@@ -484,6 +495,27 @@ export function bindCommandPalette(
   });
 
   input.addEventListener("keydown", (e: KeyboardEvent) => {
+    // Fase 10 #459: Navigate previous palette search queries with Alt+ArrowUp / Alt+ArrowDown
+    if (e.altKey && e.key === "ArrowUp") {
+      if (queryHistory.length > 0) {
+        e.preventDefault();
+        queryHistCursor = Math.min(queryHistory.length - 1, queryHistCursor + 1);
+        input.value = queryHistory[queryHistCursor] ?? "";
+        selectedIdx = 0;
+        render();
+      }
+      return;
+    }
+    if (e.altKey && e.key === "ArrowDown") {
+      if (queryHistory.length > 0 && queryHistCursor >= 0) {
+        e.preventDefault();
+        queryHistCursor -= 1;
+        input.value = queryHistCursor >= 0 ? (queryHistory[queryHistCursor] ?? "") : "";
+        selectedIdx = 0;
+        render();
+      }
+      return;
+    }
     if (e.key === "ArrowDown") {
       e.preventDefault();
       if (filtered.length > 0) {
