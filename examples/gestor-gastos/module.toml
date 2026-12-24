@@ -7,7 +7,7 @@ keywords = ["gastos", "csv", "pdf"]
 version = "1.0.0"
 author = "Equipo Ejemplo"
 license = "MIT"
-min_host_version = "0.1.0"
+min_host_version = "0.3.0"
 entry = "main.py"
 icon = "assets/icon.png"
 

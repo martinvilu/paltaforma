@@ -491,6 +491,7 @@ pub fn preview_builtin_template_sample(template_id: &str) -> HostResult<Value> {
         paper: "a4".to_string(),
         ..Default::default()
     };
+    let started = std::time::Instant::now();
     let doc = compile_document(
         template_id,
         &sample_data,
@@ -504,7 +505,14 @@ pub fn preview_builtin_template_sample(template_id: &str) -> HostResult<Value> {
         true,
         MAX_TYPST_JSON_BYTES,
     )?;
-    render_svg_preview_pages(&doc, Some([1, 3]), None)
+    let mut rendered = render_svg_preview_pages(&doc, Some([1, 3]), None)?;
+    if let Some(obj) = rendered.as_object_mut() {
+        obj.insert(
+            "compile_ms".to_string(),
+            json!(started.elapsed().as_millis() as u64),
+        );
+    }
+    Ok(rendered)
 }
 
 /// Returns the editable Typst source of any built-in `@platform/*:1.0` template so users can clone it (QoL #55).

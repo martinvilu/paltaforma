@@ -489,16 +489,29 @@ pub fn decrypt_backup_bytes(raw: &[u8], passphrase: &str) -> HostResult<Vec<u8>>
             "Versión de cifrado no soportada: {version}."
         )));
     }
-    let m_kib = u32::from_le_bytes(raw[9..13].try_into().unwrap());
-    let t = u32::from_le_bytes(raw[13..17].try_into().unwrap());
-    let p = u32::from_le_bytes(raw[17..21].try_into().unwrap());
+    let read_u32 = |start: usize| -> HostResult<u32> {
+        let bytes: [u8; 4] = raw
+            .get(start..start + 4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| HostError::invalid_params("Encabezado KDF truncado."))?;
+        Ok(u32::from_le_bytes(bytes))
+    };
+    let m_kib = read_u32(9)?;
+    let t = read_u32(13)?;
+    let p = read_u32(17)?;
     if m_kib > 262_144 || t == 0 || t > 20 || p == 0 || p > 8 {
         return Err(HostError::invalid_params(
             "Parámetros KDF fuera de rango permitido.",
         ));
     }
-    let salt: [u8; 16] = raw[21..37].try_into().unwrap();
-    let nonce_bytes: [u8; 24] = raw[37..61].try_into().unwrap();
+    let salt: [u8; 16] = raw
+        .get(21..37)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| HostError::invalid_params("Salt de respaldo truncado."))?;
+    let nonce_bytes: [u8; 24] = raw
+        .get(37..61)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| HostError::invalid_params("Nonce de respaldo truncado."))?;
     let header = &raw[..ENC_HEADER_LEN];
     let ciphertext = &raw[ENC_HEADER_LEN..];
 
