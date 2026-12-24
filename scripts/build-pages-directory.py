@@ -13,10 +13,9 @@ import argparse
 import hashlib
 import json
 import shutil
-import sys
 import tomllib
 import zipfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -112,7 +111,7 @@ def build_pages_directory(base_url: str, output_dir: Path) -> None:
 
     registry_modules = []
     metadata_modules = []
-    published_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    published_at = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
     for mod_dir in discover_module_dirs():
         manifest = tomllib.loads((mod_dir / "module.toml").read_text(encoding="utf-8"))

@@ -13,8 +13,9 @@ Ejercita:
   `auth_profiles` (llavero del SO) y `download_and_save`
 """
 
-from datetime import date
 import json
+from datetime import date
+
 import host
 
 db = host.sqlite("principal")

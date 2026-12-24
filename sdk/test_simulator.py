@@ -360,6 +360,7 @@ class TestHostSimulatorAndCli(unittest.TestCase):
         import io
         import sqlite3
         import zipfile
+
         from host_simulator import palta_host
 
         # #181 & #199: palta_host fixture + preview_xlsx in host_simulator
@@ -802,6 +803,7 @@ class TestHostSimulatorAndCli(unittest.TestCase):
     def test_fase9_cli_logs_min_host_pytest_tsv_and_fuzzer(self):
         """Fase 9 (#434, #435, #446, #448, #449, #450): TSV/max_rows preview, logs, fuzzer, pytest pyproject & min_host_version."""
         import json
+
         from host_simulator import fuzz_run_action
 
         # #434, #435, #448: Configurable preview_csv rows, .tsv auto-delimiter & run_action fuzzer
@@ -881,6 +883,7 @@ class TestHostSimulatorAndCli(unittest.TestCase):
     def test_fase10_cli_vscode_sign_bundle_audit_and_cookbook(self):
         """Fase 10 (#496, #497, #498, #499, #500): --vscode, sign, cookbook, bundle-offline y audit-module."""
         import json
+
         import cookbook
 
         # #498: Cookbook executable recipes (FTS5, Windows-1252 CSV, Typst from SQLite, Sidecar RPC)

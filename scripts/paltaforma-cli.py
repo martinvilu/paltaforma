@@ -30,7 +30,7 @@ import time
 import tomllib
 import zipfile
 import zlib
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -239,18 +239,18 @@ dependencies = []
 mode = "sandboxed_iframe"
 entry = "ui/index.html"
 '''
-        main_py = f'''async def init():
+        main_py = '''async def init():
     return None
 
 
 async def get_ui_schema():
-    return {{"views": []}}
+    return {"views": []}
 
 
 async def run_action(action: str, payload: dict):
     if action == "ping":
-        return {{"ok": True, "echo": payload.get("texto", "hola desde Python")}}
-    return {{"ok": False, "error": f"Acción desconocida: {{action}}"}}
+        return {"ok": True, "echo": payload.get("texto", "hola desde Python")}
+    return {"ok": False, "error": f"Acción desconocida: {action}"}
 '''
         iframe_html = f'''<!doctype html>
 <html lang="es-AR">
@@ -303,7 +303,7 @@ mode = "declarative"
 mode = "read_write"
 max_size_mb = 50
 '''
-        main_py = f'''import host
+        main_py = '''import host
 
 
 async def init():
@@ -311,7 +311,7 @@ async def init():
     await db.migrate(
         1,
         [
-            {{
+            {
                 "version": 1,
                 "sql": """
                     CREATE TABLE IF NOT EXISTS notas (
@@ -320,36 +320,36 @@ async def init():
                         creado_en TEXT DEFAULT (datetime('now'))
                     );
                 """,
-            }}
+            }
         ],
     )
 
 
 async def get_ui_schema():
-    return {{
+    return {
         "views": [
-            {{
+            {
                 "id": "nueva",
                 "title": "Nueva nota",
                 "type": "form",
                 "action": "crear_nota",
                 "submit_label": "Guardar nota",
-                "input_schema": {{
+                "input_schema": {
                     "type": "object",
                     "required": ["titulo"],
-                    "properties": {{
-                        "titulo": {{"type": "string", "title": "Título", "minLength": 2}}
-                    }},
-                }},
-            }},
-            {{
+                    "properties": {
+                        "titulo": {"type": "string", "title": "Título", "minLength": 2}
+                    },
+                },
+            },
+            {
                 "id": "listado",
                 "title": "Listado",
                 "type": "data_table",
                 "data_action": "listar_notas",
-            }},
+            },
         ]
-    }}
+    }
 
 
 async def run_action(action: str, payload: dict):
@@ -357,20 +357,20 @@ async def run_action(action: str, payload: dict):
     if action == "crear_nota":
         titulo = str(payload.get("titulo", "")).strip()
         await db.execute("INSERT INTO notas (titulo) VALUES (?1)", [titulo])
-        return {{
+        return {
             "type": "notification",
             "level": "success",
-            "message": f"Nota '{{titulo}}' guardada.",
+            "message": f"Nota '{titulo}' guardada.",
             "refresh_views": ["listado"],
-        }}
+        }
     if action == "listar_notas":
         res = await db.query("SELECT id, titulo, creado_en FROM notas ORDER BY id DESC")
-        return {{
+        return {
             "type": "table",
             "columns": ["ID", "Título", "Creado"],
             "rows": res["rows"],
-        }}
-    return {{"type": "notification", "level": "warning", "message": f"Acción desconocida: {{action}}"}}
+        }
+    return {"type": "notification", "level": "warning", "message": f"Acción desconocida: {action}"}
 '''
 
     (target / "module.toml").write_text(manifest, encoding="utf-8")
@@ -753,16 +753,13 @@ def validate_module_dir(mod_dir: Path) -> tuple[list[str], list[str], dict | Non
         req_ver = (0, 1, 0)
         req_reasons: list[str] = []
         if "sidecar" in perms or "folders" in perms or ui_mode == "sandboxed_iframe":
-            if req_ver < (0, 3, 0):
-                req_ver = (0, 3, 0)
+            req_ver = max(req_ver, (0, 3, 0))
             req_reasons.append("Fase 3 (sidecars/carpetas/sandboxed_iframe)")
         if "exchange" in perms or bool(ex_feeds) or "host.exchange." in py_sources:
-            if req_ver < (0, 3, 0):
-                req_ver = (0, 3, 0)
+            req_ver = max(req_ver, (0, 3, 0))
             req_reasons.append("Intercambio mediado (host.exchange)")
         if "export_batch" in py_sources or "preview_xlsx" in py_sources or "preview_zip" in py_sources:
-            if req_ver < (0, 3, 0):
-                req_ver = (0, 3, 0)
+            req_ver = max(req_ver, (0, 3, 0))
             req_reasons.append("APIs avanzadas (export_batch/preview_xlsx/preview_zip)")
         if min_ver_t < req_ver and req_reasons:
             warnings.append(
@@ -968,7 +965,7 @@ def cmd_registry(args: argparse.Namespace) -> int:
         )
     registry = {
         "schema_version": 1,
-        "published_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "published_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "modules": entries,
     }
     out_path = Path(args.out).resolve() if args.out else (src_dir / "registry.json")
@@ -2235,7 +2232,7 @@ for mod in sorted(APPS_DIR.iterdir()):
 '''
     (target / "scripts" / "pack-all.py").write_text(pack_all_py, encoding="utf-8")
 
-    readme_md = f"""# Espacio de trabajo multi-módulo (`paltaforma`)
+    readme_md = """# Espacio de trabajo multi-módulo (`paltaforma`)
 
 Estructura inicializada con `paltaforma init-workspace`:
 

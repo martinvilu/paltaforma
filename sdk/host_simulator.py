@@ -14,8 +14,9 @@ import time
 import types
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 # Fase 8 #397 & #398: Real Rust broker limits reproduced in simulator
 MAX_IPC_JSON_BYTES = 2 * 1024 * 1024
@@ -311,7 +312,7 @@ class SimulatedHost:
             "from host_simulator import install_simulator",
             "",
             "",
-            f"class RecordedSessionTests(unittest.IsolatedAsyncioTestCase):",
+            "class RecordedSessionTests(unittest.IsolatedAsyncioTestCase):",
             f"    async def {test_name}(self):",
             f"        events = {self.recorded_calls!r}",
             "        with install_simulator() as sim:",
