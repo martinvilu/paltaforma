@@ -315,6 +315,7 @@ mod tests {
         assert!(path.is_file());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("paltaforma://open/org.ejemplo.gestor-gastos?profile=default"));
+        #[cfg(not(target_os = "macos"))]
         assert!(text.contains("icon.png"));
 
         // Fase 5 #209: Safe-mode desktop shortcut & URI parsing

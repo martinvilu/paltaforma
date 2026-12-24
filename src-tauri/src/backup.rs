@@ -231,7 +231,7 @@ pub fn inspect_appbackup(
             }
             data.extend_from_slice(&buf[..n]);
         }
-        extracted.insert(clean.to_string_lossy().to_string(), data);
+        extracted.insert(clean.to_string_lossy().replace('\\', "/"), data);
     }
 
     let meta_raw = extracted.get("backup.json").ok_or_else(|| {
@@ -729,7 +729,7 @@ pub fn restore_appbackup_selective(
             }
             data.extend_from_slice(&buf[..n]);
         }
-        extracted.insert(clean.to_string_lossy().to_string(), data);
+        extracted.insert(clean.to_string_lossy().replace('\\', "/"), data);
     }
 
     let meta_raw = extracted.get("backup.json").ok_or_else(|| {

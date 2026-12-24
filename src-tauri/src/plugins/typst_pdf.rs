@@ -1582,8 +1582,12 @@ impl World for PlatformWorld {
             let bytes = self.load_verified_preview_file(id)?;
             return Ok(Bytes::new(bytes));
         }
-        let path = id.vpath().as_rooted_path().to_string_lossy();
-        match path.as_ref() {
+        let path = id
+            .vpath()
+            .as_rooted_path()
+            .to_string_lossy()
+            .replace('\\', "/");
+        match path.as_str() {
             "/_ctx/data.json" => Ok(self.data_bytes.clone()),
             "/_ctx/meta.json" => Ok(self.meta_bytes.clone()),
             other if other.starts_with("/_assets/") => {

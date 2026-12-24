@@ -277,11 +277,25 @@ mod tests {
         let paths = AppPaths::new(dir.path().to_path_buf());
         paths.ensure_base_dirs().unwrap();
 
-        // Locate python3 executable to run a tiny deterministic JSON-RPC 2.0 echo script
-        let py_bin = ["/usr/bin/python3", "/usr/local/bin/python3"]
+        // Locate Python executable cross-platform (Linux, macOS, Windows) to run a tiny JSON-RPC 2.0 echo script
+        let py_bin = ["python3", "python"]
             .into_iter()
-            .find(|p| Path::new(p).is_file())
-            .expect("python3 required for sidecar unit test");
+            .find_map(|cmd| {
+                std::process::Command::new(cmd)
+                    .args(["-c", "import sys; print(sys.executable)"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| {
+                        let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if !p.is_empty() && Path::new(&p).is_file() {
+                            Some(p)
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .expect("python3/python required for sidecar unit test");
 
         let script = dir.path().join("echo_rpc.py");
         fs::write(
@@ -290,13 +304,13 @@ mod tests {
         )
         .unwrap();
 
-        let py_hash = sha256_file_hex(Path::new(py_bin)).unwrap();
+        let py_hash = sha256_file_hex(Path::new(&py_bin)).unwrap();
         let mut reg = SidecarRegistry::default();
         reg.sidecars.insert(
             "calc-helper".into(),
             SidecarRegistryEntry {
                 name: "calc-helper".into(),
-                executable: py_bin.into(),
+                executable: py_bin,
                 args: vec![script.to_string_lossy().to_string()],
                 sha256: py_hash,
                 trust_level: SidecarTrustLevel::Sandboxed,
