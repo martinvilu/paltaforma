@@ -160,6 +160,7 @@ export function renderKeyValue(doc: Document, items: KeyValueItem[]): HTMLElemen
 export interface ChartDatum {
   label: string;
   value: number;
+  previous_value?: number;
   color?: string;
 }
 
@@ -198,6 +199,8 @@ export interface ChartSpec {
   y_label?: string;
   target?: number;
   target_label?: string;
+  current_label?: string;
+  previous_label?: string;
   show_values?: boolean;
   data?: ChartDatum[];
   labels?: string[];
@@ -956,7 +959,9 @@ export function renderChart(
       .filter(({ idx }) => !hiddenBars.has(idx));
 
     const maxVal = Math.max(
-      ...visibleItems.map(({ d }) => Math.max(0, d.value)),
+      ...visibleItems.map(({ d }) =>
+        Math.max(0, d.value, typeof d.previous_value === "number" ? d.previous_value : 0)
+      ),
       targetVal ?? 0,
       1
     );
@@ -1070,14 +1075,55 @@ export function renderChart(
         }
       }
     } else if (visibleItems.length > 0) {
-      // Vertical bar chart
+      // Vertical bar chart (with Fase 7 #319 paired previous-period comparison bars when previous_value is present)
+      const hasComparison = visibleItems.some(
+        ({ d }) => typeof d.previous_value === "number" && Number.isFinite(d.previous_value)
+      );
       const slotW = plotW / visibleItems.length;
-      const barW = Math.max(12, Math.min(48, slotW * 0.62));
+      const barW = hasComparison
+        ? Math.max(8, Math.min(26, slotW * 0.34))
+        : Math.max(12, Math.min(48, slotW * 0.62));
+      const curSeriesLbl = spec.current_label ?? "Actual";
+      const prevSeriesLbl = spec.previous_label ?? "Anterior";
+
       visibleItems.forEach(({ d, idx }, pos) => {
         const barH = (Math.max(0, d.value) / maxVal) * plotH;
-        const x = padL + pos * slotW + (slotW - barW) / 2;
+        const groupCenterX = padL + pos * slotW + slotW / 2;
+        const x = hasComparison ? groupCenterX + 2 : groupCenterX - barW / 2;
         const y = padT + plotH - barH;
-        const tipText = `${d.label}: ${d.value}${unit}`;
+        let tipText = `${d.label}: ${d.value}${unit}`;
+
+        if (hasComparison && typeof d.previous_value === "number" && Number.isFinite(d.previous_value)) {
+          const prevVal = Math.max(0, d.previous_value);
+          const prevH = (prevVal / maxVal) * plotH;
+          const prevX = groupCenterX - barW - 2;
+          const prevY = padT + plotH - prevH;
+          const pctDelta =
+            prevVal > 0
+              ? (((d.value - prevVal) / prevVal) * 100).toFixed(1)
+              : d.value > 0
+                ? "+100.0"
+                : "0.0";
+          const signedDelta = Number(pctDelta) > 0 && !pctDelta.startsWith("+") ? `+${pctDelta}%` : `${pctDelta}%`;
+          tipText = `${d.label} · ${curSeriesLbl}: ${d.value}${unit} vs. ${prevSeriesLbl}: ${prevVal}${unit} (${signedDelta})`;
+
+          const prevRect = svgEl(doc, "rect", {
+            x: prevX,
+            y: prevY,
+            width: barW,
+            height: Math.max(1, prevH),
+            rx: 3,
+            fill: "#94a3b8",
+            opacity: "0.75",
+            class: "chart-bar chart-bar-previous",
+          });
+          prevRect.addEventListener("mouseenter", () => showTip(tipText));
+          prevRect.addEventListener("mouseleave", hideTip);
+          const pt = svgEl(doc, "title");
+          pt.textContent = tipText;
+          prevRect.appendChild(pt);
+          svg.appendChild(prevRect);
+        }
 
         const rect = svgEl(doc, "rect", {
           x,
@@ -1108,7 +1154,7 @@ export function renderChart(
         }
 
         const xLbl = svgEl(doc, "text", {
-          x: x + barW / 2,
+          x: groupCenterX,
           y: height - 10,
           "text-anchor": "middle",
           class: "chart-axis-label",
@@ -1356,6 +1402,8 @@ export interface TableColumnDef {
   summary?: "sum" | "avg";
   badge_map?: Record<string, "positive" | "warning" | "danger" | "neutral">;
   masked?: boolean;
+  editable?: boolean;
+  edit_action?: string;
 }
 
 export interface RowStyleRule {
@@ -1379,10 +1427,23 @@ export interface SortableTableOptions {
   storageKey?: string;
   stickyFirstColumn?: boolean;
   groupBy?: string | number;
+  editable?: boolean;
+  editAction?: string;
+  pageSize?: number;
+  paginated?: boolean;
   rowStyle?: RowStyleRule[];
   badgeMap?: Record<string, "positive" | "warning" | "danger" | "neutral">;
   rowActions?: RowActionSpec[];
   bulkActions?: RowActionSpec[];
+  onCellEdit?: (payload: {
+    row_index: number;
+    column: string;
+    column_index: number;
+    old_value: unknown;
+    new_value: unknown;
+    row: Record<string, unknown>;
+    action?: string;
+  }) => void | Promise<void>;
   onRowAction?: (action: string, payload: Record<string, unknown>) => void | Promise<void>;
   onBulkAction?: (
     action: string,
@@ -1548,10 +1609,18 @@ export function renderSortableTable(
   let globalSearchText = "";
   const selectedRowIndices = new Set<number>();
 
-  // Fase 3 #141: Row virtualization window when dataset exceeds 200 rows
+  // Fase 3 #141 & Fase 7 #315: Pagination (25/50/100 + jump to page N) for medium tables or explicit paginated/pageSize,
+  // preserving automatic row virtualization when dataset exceeds 200 rows without explicit pagination.
   const VIRTUAL_THRESHOLD = 200;
   const VIRTUAL_PAGE_SIZE = 100;
-  const isVirtualized = rows.length > VIRTUAL_THRESHOLD;
+  const enablePagination =
+    opts?.paginated === true ||
+    typeof opts?.pageSize === "number" ||
+    (opts?.paginated !== false && rows.length > 25 && rows.length <= VIRTUAL_THRESHOLD);
+  let pageSize = opts?.pageSize ?? (enablePagination ? 25 : 0); // 0 = show all
+  let currentPage = 1;
+  let paginationBar: HTMLElement | null = null;
+  const isVirtualized = !enablePagination && rows.length > VIRTUAL_THRESHOLD;
   let virtualLimit = VIRTUAL_PAGE_SIZE;
 
   const rowRecords: Array<{ rowIdx: number; row: unknown[]; tr: HTMLTableRowElement; cb?: HTMLInputElement }> = [];
@@ -1738,12 +1807,30 @@ export function renderSortableTable(
 
   const applyAllFilters = () => {
     const matchedIndices: number[] = [];
+    for (const rec of rowRecords) {
+      if (rowMatchesFilters(rec.row, (rec.tr.textContent ?? "").toLowerCase())) {
+        matchedIndices.push(rec.rowIdx);
+      }
+    }
+    const totalMatched = matchedIndices.length;
+    const totalPages = pageSize > 0 ? Math.max(1, Math.ceil(totalMatched / pageSize)) : 1;
+    if (currentPage > totalPages) currentPage = totalPages;
+    if (currentPage < 1) currentPage = 1;
+    const pageStart = pageSize > 0 ? (currentPage - 1) * pageSize : 0;
+    const pageEnd = pageSize > 0 ? pageStart + pageSize : totalMatched;
+
+    const matchedSet = new Set(matchedIndices);
+    const pagedVisibleSet = new Set(
+      pageSize > 0 ? matchedIndices.slice(pageStart, pageEnd) : matchedIndices
+    );
+
     let renderedCount = 0;
     for (const rec of rowRecords) {
-      const hit = rowMatchesFilters(rec.row, (rec.tr.textContent ?? "").toLowerCase());
-      if (hit) {
-        matchedIndices.push(rec.rowIdx);
-        const withinWindow = !isVirtualized || renderedCount < virtualLimit;
+      if (matchedSet.has(rec.rowIdx)) {
+        const withinWindow =
+          pageSize > 0
+            ? pagedVisibleSet.has(rec.rowIdx)
+            : !isVirtualized || renderedCount < virtualLimit;
         rec.tr.hidden = !withinWindow;
         if (withinWindow) renderedCount += 1;
       } else {
@@ -1754,6 +1841,102 @@ export function renderSortableTable(
     status.textContent = `${matchedIndices.length} fila(s) visible(s)`;
     updateSummaryFooter();
     applyGrouping();
+
+    if (paginationBar) {
+      paginationBar.replaceChildren();
+      if (totalMatched === 0) {
+        paginationBar.hidden = true;
+      } else {
+        paginationBar.hidden = false;
+        const sizeLbl = doc.createElement("label");
+        sizeLbl.className = "inline-option";
+        sizeLbl.appendChild(doc.createTextNode("Filas/pág.:"));
+        const sizeSel = doc.createElement("select");
+        sizeSel.className = "table-page-size";
+        sizeSel.setAttribute("aria-label", "Filas por página");
+        for (const [val, txt] of [
+          ["25", "25"],
+          ["50", "50"],
+          ["100", "100"],
+          ["0", "Todas"],
+        ]) {
+          const opt = doc.createElement("option");
+          opt.value = val;
+          opt.textContent = txt;
+          sizeSel.appendChild(opt);
+        }
+        sizeSel.value = String(pageSize);
+        sizeSel.addEventListener("change", () => {
+          pageSize = Number(sizeSel.value) || 0;
+          currentPage = 1;
+          applyAllFilters();
+        });
+        sizeLbl.appendChild(sizeSel);
+
+        const infoSpan = doc.createElement("span");
+        infoSpan.className = "muted table-page-info";
+        infoSpan.textContent =
+          pageSize > 0
+            ? `Página ${currentPage} de ${totalPages} (${totalMatched} fila(s))`
+            : `Mostrando todas (${totalMatched} fila(s))`;
+
+        const btnPrev = doc.createElement("button");
+        btnPrev.type = "button";
+        btnPrev.className = "btn btn-sm";
+        btnPrev.textContent = "‹ Anterior";
+        btnPrev.disabled = pageSize === 0 || currentPage <= 1;
+        btnPrev.addEventListener("click", () => {
+          if (currentPage > 1) {
+            currentPage -= 1;
+            applyAllFilters();
+          }
+        });
+
+        const btnNext = doc.createElement("button");
+        btnNext.type = "button";
+        btnNext.className = "btn btn-sm";
+        btnNext.textContent = "Siguiente ›";
+        btnNext.disabled = pageSize === 0 || currentPage >= totalPages;
+        btnNext.addEventListener("click", () => {
+          if (currentPage < totalPages) {
+            currentPage += 1;
+            applyAllFilters();
+          }
+        });
+
+        const jumpLbl = doc.createElement("label");
+        jumpLbl.className = "inline-option";
+        jumpLbl.appendChild(doc.createTextNode("Ir a:"));
+        const jumpIn = doc.createElement("input");
+        jumpIn.type = "number";
+        jumpIn.className = "table-page-jump";
+        jumpIn.min = "1";
+        jumpIn.max = String(totalPages);
+        jumpIn.value = String(currentPage);
+        jumpIn.disabled = pageSize === 0 || totalPages <= 1;
+        jumpIn.setAttribute("aria-label", "Ir a página número");
+        const commitJump = () => {
+          const target = Math.max(1, Math.min(totalPages, Math.floor(Number(jumpIn.value) || 1)));
+          if (target !== currentPage) {
+            currentPage = target;
+            applyAllFilters();
+          } else {
+            jumpIn.value = String(currentPage);
+          }
+        };
+        jumpIn.addEventListener("change", commitJump);
+        jumpIn.addEventListener("keydown", (e: KeyboardEvent) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commitJump();
+          }
+        });
+        jumpLbl.appendChild(jumpIn);
+
+        paginationBar.append(sizeLbl, btnPrev, infoSpan, btnNext, jumpLbl);
+      }
+    }
+
     if (virtualInfoBar) {
       virtualInfoBar.replaceChildren();
       if (isVirtualized && matchedIndices.length > renderedCount) {
@@ -2319,12 +2502,78 @@ export function renderSortableTable(
       if (isRight) td.classList.add("cell-num");
       else if (col.align === "center") td.classList.add("cell-center");
 
-      // #26 Double-click cell to copy value
-      td.title = "Doble clic para copiar esta celda";
-      td.addEventListener("dblclick", () => {
-        void copyTextSafe(formatted, opts?.onCopy);
-        status.textContent = "Celda copiada al portapapeles";
-      });
+      // Fase 7 #311: Optional inline cell editing (`editable: true`) or #26 double-click copy
+      const isEditableCell = Boolean(col.editable || opts?.editable) && !col.masked;
+      if (isEditableCell) {
+        td.classList.add("cell-editable");
+        td.title = "Doble clic para editar esta celda (Enter guarda, Escape cancela)";
+        td.addEventListener("dblclick", (ev) => {
+          ev.stopPropagation();
+          if (td.querySelector("input.cell-inline-editor")) return;
+          const prevRaw = row[i];
+          const input = doc.createElement("input");
+          input.type = colTypes[i] === "number" ? "number" : "text";
+          input.className = "cell-inline-editor";
+          input.value = prevRaw === null || prevRaw === undefined ? "" : String(prevRaw);
+          input.setAttribute("aria-label", `Editar ${col.label}`);
+          let finalized = false;
+
+          const finish = (commit: boolean) => {
+            if (finalized) return;
+            finalized = true;
+            const nextVal: unknown =
+              commit && colTypes[i] === "number" && input.value.trim() !== ""
+                ? Number(input.value)
+                : commit
+                  ? input.value
+                  : prevRaw;
+            row[i] = nextVal;
+            td.textContent = formatCellValue(nextVal, col);
+            if (typeof nextVal === "number") td.dataset.value = String(nextVal);
+            if (commit && nextVal !== prevRaw) {
+              const rowMap: Record<string, unknown> = {};
+              colDefs.forEach((c, idx) => {
+                rowMap[c.key ?? c.label] = row[idx];
+              });
+              const editPayload = {
+                row_index: rowIdx,
+                column: col.key ?? col.label,
+                column_index: i,
+                old_value: prevRaw,
+                new_value: nextVal,
+                row: rowMap,
+                action: col.edit_action ?? opts?.editAction,
+              };
+              status.textContent = `Celda «${col.label}» actualizada`;
+              void opts?.onCellEdit?.(editPayload);
+              if (editPayload.action && !opts?.onCellEdit) {
+                void opts?.onRowAction?.(editPayload.action, editPayload);
+              }
+              updateSummaryFooter();
+            }
+          };
+
+          input.addEventListener("keydown", (e: KeyboardEvent) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              finish(true);
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              finish(false);
+            }
+          });
+          input.addEventListener("blur", () => finish(true));
+          td.replaceChildren(input);
+          input.focus();
+          input.select();
+        });
+      } else {
+        td.title = "Doble clic para copiar esta celda";
+        td.addEventListener("dblclick", () => {
+          void copyTextSafe(formatted, opts?.onCopy);
+          status.textContent = "Celda copiada al portapapeles";
+        });
+      }
       tr.appendChild(td);
     }
 
@@ -2614,6 +2863,11 @@ export function renderSortableTable(
 
   region.appendChild(table);
 
+  if (enablePagination) {
+    paginationBar = doc.createElement("div");
+    paginationBar.className = "table-pagination-bar inline-actions";
+  }
+
   if (isVirtualized) {
     virtualInfoBar = doc.createElement("div");
     virtualInfoBar.className = "table-virtual-bar inline-actions";
@@ -2637,6 +2891,7 @@ export function renderSortableTable(
   }
 
   wrapper.append(region);
+  if (paginationBar) wrapper.appendChild(paginationBar);
   if (virtualInfoBar) wrapper.appendChild(virtualInfoBar);
   wrapper.appendChild(drawer);
   return wrapper;
@@ -3082,6 +3337,10 @@ export function renderVisualizationBlock(
           block.rows ?? [],
           {
             ...tableOpts,
+            editable: block.editable ?? tableOpts?.editable,
+            editAction: block.edit_action ?? block.editAction ?? tableOpts?.editAction,
+            pageSize: typeof block.page_size === "number" ? block.page_size : tableOpts?.pageSize,
+            paginated: block.paginated ?? tableOpts?.paginated,
             groupBy: block.group_by ?? block.groupBy ?? tableOpts?.groupBy,
             stickyFirstColumn:
               block.sticky_first_column ?? block.stickyFirstColumn ?? tableOpts?.stickyFirstColumn,
@@ -3122,7 +3381,28 @@ export function renderVisualizationBlock(
       const grid = doc.createElement("div");
       grid.className = "dashboard-stack";
       for (const child of block.blocks ?? []) {
-        grid.appendChild(renderVisualizationBlock(doc, child, tableOpts));
+        const childEl = renderVisualizationBlock(doc, child, tableOpts);
+        // Fase 7 #320: Allow pinning a summary block (KPIs / key_value) at the top of the dashboard
+        if (child?.pinned === true) {
+          childEl.classList.add("viz-block-pinned");
+        }
+        if (child?.type === "cards" || child?.type === "key_value") {
+          const pinBtn = doc.createElement("button");
+          pinBtn.type = "button";
+          pinBtn.className = "btn btn-sm btn-ghost viz-pin-btn";
+          const syncPinLabel = () => {
+            const pinned = childEl.classList.contains("viz-block-pinned");
+            pinBtn.textContent = pinned ? "📌 Anclado arriba" : "📌 Anclar arriba";
+            pinBtn.setAttribute("aria-pressed", pinned ? "true" : "false");
+          };
+          syncPinLabel();
+          pinBtn.addEventListener("click", () => {
+            childEl.classList.toggle("viz-block-pinned");
+            syncPinLabel();
+          });
+          childEl.insertBefore(pinBtn, childEl.firstChild);
+        }
+        grid.appendChild(childEl);
       }
       section.appendChild(grid);
       break;

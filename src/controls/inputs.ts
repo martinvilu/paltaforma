@@ -104,6 +104,26 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/** Fase 7 #314: Parses tab-separated (TSV) or CSV spreadsheet text pasted from Excel / Google Sheets. */
+export function parseTsvTable(raw: string): { headers: string[]; rows: string[][] } {
+  const lines = raw
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0);
+  if (lines.length === 0) return { headers: [], rows: [] };
+  const sep = lines[0].includes("\t") ? "\t" : lines[0].includes(";") ? ";" : ",";
+  const splitLine = (ln: string) => ln.split(sep).map((cell) => cell.trim());
+  const headers = splitLine(lines[0]);
+  const rows = lines.slice(1).map((ln) => {
+    const cells = splitLine(ln);
+    while (cells.length < headers.length) cells.push("");
+    return cells.slice(0, headers.length);
+  });
+  return { headers, rows };
+}
+
 function createTagsControl(
   doc: Document,
   id: string,
@@ -306,6 +326,7 @@ export function renderDeclarativeForm(
   const required = new Set<string>(schema?.required ?? []);
   const activeFileHandles = new Map<string, PickedFilePayload[]>();
   const csvColumnMaps = new Map<string, Record<string, string>>();
+  const pastedTables = new Map<string, { headers: string[]; rows: string[][]; raw: string }>();
   const valueReaders = new Map<string, () => unknown>();
   const valueSetters = new Map<string, (val: unknown) => void>();
   const valueResetters = new Map<string, () => void>();
@@ -864,6 +885,7 @@ export function renderDeclarativeForm(
         const prev = activeFileHandles.get(key) ?? [];
         activeFileHandles.delete(key);
         csvColumnMaps.delete(key);
+        pastedTables.delete(key);
         for (const p of prev) {
           void fileHost.release(p.file_handle);
         }
@@ -872,14 +894,109 @@ export function renderDeclarativeForm(
 
       btnClear.addEventListener("click", clearPicked);
 
-      actions.append(btnPick, btnClear);
+      // Fase 7 #314: "Pegar tabla desde Excel/Sheets" button for CSV / tabular importers
+      const acceptsTabular =
+        prop["x-allow-paste-table"] === true ||
+        !accept ||
+        accept.some((ext) => [".csv", ".tsv", ".txt", ".xlsx"].includes(ext.toLowerCase()));
+      const pasteBox = doc.createElement("div");
+      pasteBox.className = "tsv-paste-box";
+      pasteBox.hidden = true;
+      if (acceptsTabular) {
+        const btnPasteTbl = doc.createElement("button");
+        btnPasteTbl.type = "button";
+        btnPasteTbl.className = "btn btn-sm";
+        btnPasteTbl.textContent = "Pegar tabla (Excel/Sheets)";
+        btnPasteTbl.title = "Pegá filas copiadas desde Excel o Google Sheets (formato TSV)";
+
+        const applyPastedTsv = (raw: string) => {
+          const parsed = parseTsvTable(raw);
+          if (parsed.headers.length === 0) return;
+          pastedTables.set(key, { ...parsed, raw });
+          info.textContent = `Tabla pegada (${parsed.rows.length} fila(s), ${parsed.headers.length} col.)`;
+          btnClear.hidden = false;
+          csvPreviewBox.replaceChildren();
+          const cap = doc.createElement("div");
+          cap.className = "csv-preview-meta muted";
+          cap.textContent = `Tabla pegada desde portapapeles · ${parsed.rows.length} fila(s)`;
+          const tbl = doc.createElement("table");
+          tbl.className = "data-table csv-preview-table";
+          const thead = doc.createElement("thead");
+          const htr = doc.createElement("tr");
+          for (const h of parsed.headers) {
+            const th = doc.createElement("th");
+            th.textContent = h;
+            htr.appendChild(th);
+          }
+          thead.appendChild(htr);
+          const tbody = doc.createElement("tbody");
+          for (const r of parsed.rows.slice(0, 6)) {
+            const tr = doc.createElement("tr");
+            for (const c of r) {
+              const td = doc.createElement("td");
+              td.textContent = c;
+              tr.appendChild(td);
+            }
+            tbody.appendChild(tr);
+          }
+          tbl.append(thead, tbody);
+          csvPreviewBox.append(cap, tbl);
+          csvPreviewBox.hidden = false;
+          setFieldError(key, null);
+          formOpts?.onDirtyChange?.(true);
+        };
+
+        const pasteArea = doc.createElement("textarea");
+        pasteArea.rows = 3;
+        pasteArea.placeholder = "Pegá acá con Ctrl+V las celdas copiadas de Excel o Google Sheets…";
+        pasteArea.setAttribute("aria-label", "Pegar tabla TSV desde Excel o Google Sheets");
+        const btnConfirmPaste = doc.createElement("button");
+        btnConfirmPaste.type = "button";
+        btnConfirmPaste.className = "btn btn-sm btn-primary";
+        btnConfirmPaste.textContent = "Aplicar tabla pegada";
+        btnConfirmPaste.addEventListener("click", () => {
+          applyPastedTsv(pasteArea.value);
+          pasteBox.hidden = true;
+        });
+        pasteArea.addEventListener("paste", () => {
+          setTimeout(() => {
+            if (pasteArea.value.trim()) {
+              applyPastedTsv(pasteArea.value);
+              pasteBox.hidden = true;
+            }
+          }, 0);
+        });
+        pasteBox.append(pasteArea, btnConfirmPaste);
+
+        btnPasteTbl.addEventListener("click", async () => {
+          try {
+            if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+              const txt = await navigator.clipboard.readText();
+              if (txt && txt.trim()) {
+                applyPastedTsv(txt);
+                return;
+              }
+            }
+          } catch {
+            // fallback to manual paste box
+          }
+          pasteBox.hidden = !pasteBox.hidden;
+          if (!pasteBox.hidden) pasteArea.focus();
+        });
+        actions.append(btnPick, btnPasteTbl, btnClear);
+      } else {
+        actions.append(btnPick, btnClear);
+      }
       card.append(info, actions);
-      wrap.append(card, expiryWarn, listEl, csvPreviewBox);
+      wrap.append(card, pasteBox, expiryWarn, listEl, csvPreviewBox);
       field.appendChild(wrap);
       fieldInputEls.set(key, btnPick);
 
       valueReaders.set(key, () => {
         const items = activeFileHandles.get(key) ?? [];
+        if (items.length === 0 && pastedTables.has(key)) {
+          return { pasted_table: pastedTables.get(key) };
+        }
         return isMultiple ? items : (items[0] ?? null);
       });
       valueResetters.set(key, () => {
@@ -893,6 +1010,7 @@ export function renderDeclarativeForm(
         placeholder: prop["x-placeholder"] ? String(prop["x-placeholder"]) : undefined,
         rows: typeof prop["x-rows"] === "number" ? prop["x-rows"] : 8,
         required: required.has(key),
+        spellcheck: prop["x-spellcheck"] !== false,
       });
       ctrl.element.addEventListener("input", () => onFieldInteraction(key));
       field.appendChild(ctrl.element);
@@ -1050,6 +1168,7 @@ export function renderDeclarativeForm(
         rows: typeof prop["x-rows"] === "number" ? prop["x-rows"] : 4,
         maxLength: typeof prop.maxLength === "number" ? prop.maxLength : undefined,
         required: required.has(key),
+        spellcheck: prop["x-spellcheck"] !== false,
       });
       ctrl.element.addEventListener("input", () => onFieldInteraction(key));
       field.appendChild(ctrl.element);
@@ -1461,6 +1580,177 @@ export function renderDeclarativeForm(
       valueResetters.set(key, () => {
         input.value = schemaDefault;
       });
+    } else if (xui === "rating") {
+      // Fase 7 #312: Accessible keyboard-navigable 1-5 star rating control
+      const maxStars = Math.max(
+        2,
+        Math.min(10, typeof prop.maximum === "number" ? Math.round(prop.maximum) : 5)
+      );
+      const schemaDefault =
+        typeof prop.default === "number" ? Math.max(0, Math.min(maxStars, Math.round(prop.default))) : 0;
+      let currentRating =
+        typeof initialOverride === "number"
+          ? Math.max(0, Math.min(maxStars, Math.round(initialOverride)))
+          : schemaDefault;
+
+      const ratingWrap = doc.createElement("div");
+      ratingWrap.className = "rating-control";
+      ratingWrap.id = inputId;
+      ratingWrap.setAttribute("role", "radiogroup");
+      ratingWrap.setAttribute("aria-label", title);
+
+      const starButtons: HTMLButtonElement[] = [];
+      const ratingOut = doc.createElement("output");
+      ratingOut.className = "rating-output muted";
+
+      const renderStars = () => {
+        starButtons.forEach((btn, idx) => {
+          const starVal = idx + 1;
+          const active = starVal <= currentRating;
+          btn.textContent = active ? "★" : "☆";
+          btn.classList.toggle("is-filled", active);
+          btn.setAttribute("aria-checked", starVal === currentRating ? "true" : "false");
+          btn.tabIndex =
+            currentRating === starVal || (currentRating === 0 && starVal === 1) ? 0 : -1;
+        });
+        ratingOut.textContent = currentRating > 0 ? `${currentRating} / ${maxStars}` : "Sin puntuar";
+      };
+
+      const setRating = (val: number, focusIdx?: number) => {
+        currentRating = Math.max(0, Math.min(maxStars, Math.round(val)));
+        renderStars();
+        if (typeof focusIdx === "number" && starButtons[focusIdx]) {
+          starButtons[focusIdx].focus();
+        }
+        onFieldInteraction(key);
+      };
+
+      for (let i = 1; i <= maxStars; i += 1) {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = "rating-star-btn";
+        btn.setAttribute("role", "radio");
+        btn.setAttribute("aria-label", `${i} de ${maxStars} estrellas`);
+        btn.addEventListener("click", () => setRating(i));
+        btn.addEventListener("keydown", (e: KeyboardEvent) => {
+          if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+            e.preventDefault();
+            const next = Math.min(maxStars, (currentRating || i) + 1);
+            setRating(next, next - 1);
+          } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+            e.preventDefault();
+            const prev = Math.max(1, (currentRating || i) - 1);
+            setRating(prev, prev - 1);
+          } else if (e.key === "Home") {
+            e.preventDefault();
+            setRating(1, 0);
+          } else if (e.key === "End") {
+            e.preventDefault();
+            setRating(maxStars, maxStars - 1);
+          } else if (/^[1-9]$/.test(e.key) && Number(e.key) <= maxStars) {
+            e.preventDefault();
+            const n = Number(e.key);
+            setRating(n, n - 1);
+          }
+        });
+        starButtons.push(btn);
+        ratingWrap.appendChild(btn);
+      }
+
+      renderStars();
+      ratingWrap.appendChild(ratingOut);
+      field.appendChild(ratingWrap);
+      fieldInputEls.set(key, starButtons[0] ?? ratingWrap);
+      valueReaders.set(key, () => currentRating);
+      valueSetters.set(key, (v) => {
+        currentRating = Math.max(0, Math.min(maxStars, Number(v) || 0));
+        renderStars();
+      });
+      valueResetters.set(key, () => {
+        currentRating = schemaDefault;
+        renderStars();
+      });
+    } else if (xui === "duration") {
+      // Fase 7 #313: Hours & minutes (HH:MM) duration input
+      const parseDuration = (v: unknown): { h: number; m: number } => {
+        if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+          const total = Math.round(v);
+          return { h: Math.floor(total / 60), m: total % 60 };
+        }
+        const match = String(v ?? "").trim().match(/^(\d{1,3}):(\d{1,2})$/);
+        if (match) {
+          return {
+            h: Math.max(0, Math.min(999, Number(match[1]))),
+            m: Math.max(0, Math.min(59, Number(match[2]))),
+          };
+        }
+        return { h: 0, m: 0 };
+      };
+      const schemaDef = parseDuration(prop.default ?? "00:00");
+      const startDur =
+        initialOverride !== undefined ? parseDuration(initialOverride) : schemaDef;
+
+      const durWrap = doc.createElement("div");
+      durWrap.className = "duration-control inline-actions";
+
+      const hoursIn = doc.createElement("input");
+      hoursIn.type = "number";
+      hoursIn.id = inputId;
+      hoursIn.min = "0";
+      hoursIn.max = "999";
+      hoursIn.step = "1";
+      hoursIn.value = String(startDur.h);
+      hoursIn.className = "duration-hours";
+      hoursIn.setAttribute("aria-label", `${title} — horas`);
+
+      const sep = doc.createElement("span");
+      sep.className = "duration-sep";
+      sep.textContent = "h :";
+
+      const minsIn = doc.createElement("input");
+      minsIn.type = "number";
+      minsIn.min = "0";
+      minsIn.max = "59";
+      minsIn.step = "1";
+      minsIn.value = String(startDur.m);
+      minsIn.className = "duration-minutes";
+      minsIn.setAttribute("aria-label", `${title} — minutos`);
+
+      const minLbl = doc.createElement("span");
+      minLbl.className = "muted";
+      minLbl.textContent = "min";
+
+      const formatDur = () => {
+        const h = Math.max(0, Math.min(999, Math.floor(Number(hoursIn.value) || 0)));
+        const m = Math.max(0, Math.min(59, Math.floor(Number(minsIn.value) || 0)));
+        return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+      };
+
+      const onDurChange = () => onFieldInteraction(key);
+      hoursIn.addEventListener("input", onDurChange);
+      minsIn.addEventListener("input", onDurChange);
+
+      durWrap.append(hoursIn, sep, minsIn, minLbl);
+      field.appendChild(durWrap);
+      fieldInputEls.set(key, hoursIn);
+
+      valueReaders.set(key, () => {
+        if (prop.type === "integer" || prop.type === "number" || prop["x-format"] === "minutes") {
+          const h = Math.max(0, Math.floor(Number(hoursIn.value) || 0));
+          const m = Math.max(0, Math.min(59, Math.floor(Number(minsIn.value) || 0)));
+          return h * 60 + m;
+        }
+        return formatDur();
+      });
+      valueSetters.set(key, (v) => {
+        const d = parseDuration(v);
+        hoursIn.value = String(d.h);
+        minsIn.value = String(d.m);
+      });
+      valueResetters.set(key, () => {
+        hoursIn.value = String(schemaDef.h);
+        minsIn.value = String(schemaDef.m);
+      });
     } else if (xui === "range") {
       const row = doc.createElement("div");
       row.className = "range-row";
@@ -1840,6 +2130,9 @@ export function renderDeclarativeForm(
       payload[key] = val;
       if (csvColumnMaps.has(key)) {
         payload[`${key}_column_map`] = { ...csvColumnMaps.get(key)! };
+      }
+      if (pastedTables.has(key)) {
+        payload[`${key}_pasted_table`] = pastedTables.get(key);
       }
     }
 

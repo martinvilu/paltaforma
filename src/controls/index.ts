@@ -3,6 +3,7 @@ export {
   formatBytes,
   parseCurrencyAr,
   formatCurrencyAr,
+  parseTsvTable,
   clearLastSubmittedPayloads,
   type DeclarativeFormOptions,
   type FilePickerHost,
@@ -22,7 +23,10 @@ export {
   createTextareaControl,
   createMarkdownEditorControl,
   createCodeEditorControl,
+  loadMarkdownSnippets,
+  saveMarkdownSnippets,
   type MarkdownEditorMode,
+  type MarkdownSnippet,
   type TextControlHandle,
 } from "./text-editor";
 export {

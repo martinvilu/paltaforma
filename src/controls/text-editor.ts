@@ -548,8 +548,192 @@ export interface TextControlHandle {
   setValue: (next: string) => void;
 }
 
+export interface MarkdownSnippet {
+  id: string;
+  label: string;
+  content: string;
+}
+
+const DEFAULT_MD_SNIPPETS: MarkdownSnippet[] = [
+  {
+    id: "acta",
+    label: "Acta de reunión",
+    content: "## Acta de reunión\n\n- **Fecha:** \n- **Participantes:** \n- **Temas tratados:** \n- **Acuerdos y próximos pasos:**\n  - [ ] \n",
+  },
+  {
+    id: "respuesta",
+    label: "Respuesta estándar",
+    content: "Hola,\n\nGracias por comunicarte. Recibimos tu consulta y quedamos atentos ante cualquier duda.\n\nSaludos cordiales,\n",
+  },
+  {
+    id: "firma",
+    label: "Firma profesional",
+    content: "\n---\n**Nombre y Apellido** · Área / Estudio  \nTel.: · Correo: ",
+  },
+  {
+    id: "tabla",
+    label: "Tabla resumen 3×2",
+    content: "\n| Concepto | Cantidad | Importe |\n| --- | ---: | ---: |\n| Ítem 1 | 1 | $ 0,00 |\n| Ítem 2 | 1 | $ 0,00 |\n",
+  },
+];
+
+const SNIPPETS_STORAGE_KEY = "palta_md_snippets_v1";
+const MD_SPLIT_RATIO_KEY = "palta_md_split_ratio";
+
+export function loadMarkdownSnippets(): MarkdownSnippet[] {
+  try {
+    const raw = globalThis.localStorage?.getItem(SNIPPETS_STORAGE_KEY);
+    if (!raw) return [...DEFAULT_MD_SNIPPETS];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed.filter(
+        (s: any) => s && typeof s.label === "string" && typeof s.content === "string"
+      );
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [...DEFAULT_MD_SNIPPETS];
+}
+
+export function saveMarkdownSnippets(list: MarkdownSnippet[]): void {
+  try {
+    globalThis.localStorage?.setItem(SNIPPETS_STORAGE_KEY, JSON.stringify(list.slice(0, 30)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/** Fase 7 #318: Inline Find & Replace bar (`Ctrl+H`) shared by textarea and markdown-editor. */
+function attachFindReplaceBar(
+  doc: Document,
+  textarea: HTMLTextAreaElement,
+  onChanged: () => void
+): { bar: HTMLElement; open: () => void; toggle: () => void } {
+  const bar = doc.createElement("div");
+  bar.className = "editor-find-bar inline-actions";
+  bar.setAttribute("role", "search");
+  bar.setAttribute("aria-label", "Buscar y reemplazar");
+  bar.hidden = true;
+
+  const findIn = doc.createElement("input");
+  findIn.type = "text";
+  findIn.className = "editor-find-input";
+  findIn.placeholder = "Buscar…";
+  findIn.setAttribute("aria-label", "Texto a buscar");
+
+  const replIn = doc.createElement("input");
+  replIn.type = "text";
+  replIn.className = "editor-replace-input";
+  replIn.placeholder = "Reemplazar por…";
+  replIn.setAttribute("aria-label", "Texto de reemplazo");
+
+  const caseLbl = doc.createElement("label");
+  caseLbl.className = "inline-option";
+  const caseCb = doc.createElement("input");
+  caseCb.type = "checkbox";
+  caseLbl.append(caseCb, doc.createTextNode("Aa"));
+  caseLbl.title = "Distinguir mayúsculas y minúsculas";
+
+  const countOut = doc.createElement("span");
+  countOut.className = "muted editor-find-count";
+
+  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const countMatches = () => {
+    const q = findIn.value;
+    if (!q) {
+      countOut.textContent = "";
+      return 0;
+    }
+    const flags = caseCb.checked ? "g" : "gi";
+    const matches = textarea.value.match(new RegExp(escapeRe(q), flags));
+    const n = matches ? matches.length : 0;
+    countOut.textContent = `${n} coinc.`;
+    return n;
+  };
+
+  const btnReplaceOne = doc.createElement("button");
+  btnReplaceOne.type = "button";
+  btnReplaceOne.className = "btn btn-sm";
+  btnReplaceOne.textContent = "Reemplazar";
+  btnReplaceOne.addEventListener("click", () => {
+    const q = findIn.value;
+    if (!q) return;
+    const re = new RegExp(escapeRe(q), caseCb.checked ? "" : "i");
+    if (re.test(textarea.value)) {
+      textarea.value = textarea.value.replace(re, replIn.value);
+      onChanged();
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      countMatches();
+    }
+  });
+
+  const btnReplaceAll = doc.createElement("button");
+  btnReplaceAll.type = "button";
+  btnReplaceAll.className = "btn btn-sm btn-primary";
+  btnReplaceAll.textContent = "Reemplazar todo";
+  btnReplaceAll.addEventListener("click", () => {
+    const q = findIn.value;
+    if (!q) return;
+    const re = new RegExp(escapeRe(q), caseCb.checked ? "g" : "gi");
+    const next = textarea.value.replace(re, replIn.value);
+    if (next !== textarea.value) {
+      textarea.value = next;
+      onChanged();
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    countMatches();
+  });
+
+  const btnClose = doc.createElement("button");
+  btnClose.type = "button";
+  btnClose.className = "btn btn-sm btn-ghost";
+  btnClose.textContent = "×";
+  btnClose.setAttribute("aria-label", "Cerrar buscador");
+  btnClose.addEventListener("click", () => {
+    bar.hidden = true;
+    textarea.focus();
+  });
+
+  findIn.addEventListener("input", countMatches);
+  caseCb.addEventListener("change", countMatches);
+  bar.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      bar.hidden = true;
+      textarea.focus();
+    }
+  });
+
+  bar.append(findIn, replIn, caseLbl, btnReplaceOne, btnReplaceAll, countOut, btnClose);
+
+  const open = () => {
+    bar.hidden = false;
+    const sel = textarea.value.slice(textarea.selectionStart ?? 0, textarea.selectionEnd ?? 0);
+    if (sel && !sel.includes("\n") && !findIn.value) findIn.value = sel;
+    countMatches();
+    findIn.focus();
+  };
+  const toggle = () => {
+    if (bar.hidden) open();
+    else {
+      bar.hidden = true;
+      textarea.focus();
+    }
+  };
+
+  textarea.addEventListener("keydown", (e: KeyboardEvent) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "h") {
+      e.preventDefault();
+      open();
+    }
+  });
+
+  return { bar, open, toggle };
+}
+
 /**
- * Multiline textarea with live character & word counter.
+ * Multiline textarea with live character & word counter, spellcheck toggle (#317), and Ctrl+H find/replace (#318).
  */
 export function createTextareaControl(
   doc: Document,
@@ -561,6 +745,7 @@ export function createTextareaControl(
     rows?: number;
     maxLength?: number;
     required?: boolean;
+    spellcheck?: boolean;
   }
 ): TextControlHandle {
   const wrap = doc.createElement("div");
@@ -570,6 +755,8 @@ export function createTextareaControl(
   textarea.id = id;
   textarea.name = name;
   textarea.rows = opts.rows ?? 4;
+  textarea.lang = "es-AR";
+  textarea.spellcheck = opts.spellcheck !== false;
   textarea.value = opts.defaultValue ?? "";
   if (opts.placeholder) textarea.placeholder = opts.placeholder;
   if (opts.maxLength) textarea.maxLength = opts.maxLength;
@@ -588,7 +775,28 @@ export function createTextareaControl(
   textarea.addEventListener("input", updateStats);
   updateStats();
 
-  wrap.append(textarea, counter);
+  const findReplace = attachFindReplaceBar(doc, textarea, updateStats);
+
+  const footRow = doc.createElement("div");
+  footRow.className = "inline-actions textarea-tools-row";
+  const btnSpell = doc.createElement("button");
+  btnSpell.type = "button";
+  btnSpell.className = "btn btn-sm btn-ghost";
+  btnSpell.textContent = textarea.spellcheck ? "Ortografía es-AR ✓" : "Ortografía desactivada";
+  btnSpell.setAttribute("aria-pressed", textarea.spellcheck ? "true" : "false");
+  btnSpell.addEventListener("click", () => {
+    textarea.spellcheck = !textarea.spellcheck;
+    btnSpell.setAttribute("aria-pressed", textarea.spellcheck ? "true" : "false");
+    btnSpell.textContent = textarea.spellcheck ? "Ortografía es-AR ✓" : "Ortografía desactivada";
+  });
+  const btnFind = doc.createElement("button");
+  btnFind.type = "button";
+  btnFind.className = "btn btn-sm btn-ghost";
+  btnFind.textContent = "Buscar/Reemplazar (Ctrl+H)";
+  btnFind.addEventListener("click", findReplace.toggle);
+  footRow.append(counter, btnSpell, btnFind);
+
+  wrap.append(findReplace.bar, textarea, footRow);
   return {
     element: wrap,
     getValue: () => textarea.value,
@@ -615,6 +823,7 @@ export function createMarkdownEditorControl(
     rows?: number;
     required?: boolean;
     defaultMode?: MarkdownEditorMode;
+    spellcheck?: boolean;
   }
 ): TextControlHandle {
   const wrap = doc.createElement("div");
@@ -633,6 +842,8 @@ export function createMarkdownEditorControl(
   textarea.name = name;
   textarea.className = "md-textarea";
   textarea.rows = opts.rows ?? 10;
+  textarea.lang = "es-AR";
+  textarea.spellcheck = opts.spellcheck !== false;
   textarea.value = opts.defaultValue ?? "";
   if (opts.placeholder) textarea.placeholder = opts.placeholder;
   if (opts.required) textarea.required = true;
@@ -914,6 +1125,121 @@ export function createMarkdownEditorControl(
   textarea.addEventListener("click", centerActiveLine);
   toolbar.appendChild(btnTypewriter);
 
+  // Fase 7 #316: Personal text snippets menu + slash `/` trigger
+  const snippetsWrap = doc.createElement("details");
+  snippetsWrap.className = "md-snippets-picker";
+  const snippetsSum = doc.createElement("summary");
+  snippetsSum.className = "btn btn-sm";
+  snippetsSum.textContent = "Snippets /";
+  snippetsSum.title = "Insertar plantillas de texto rápido (o escribí / en el editor)";
+  const snippetsPop = doc.createElement("div");
+  snippetsPop.className = "md-drafts-popover stack";
+
+  const slashMenu = doc.createElement("div");
+  slashMenu.className = "md-slash-menu stack";
+  slashMenu.setAttribute("role", "listbox");
+  slashMenu.setAttribute("aria-label", "Insertar snippet");
+  slashMenu.hidden = true;
+
+  const insertSnippetText = (content: string, stripSlashPrefix = false) => {
+    const start = textarea.selectionStart ?? textarea.value.length;
+    const end = textarea.selectionEnd ?? textarea.value.length;
+    const replaceStart =
+      stripSlashPrefix && start > 0 && textarea.value[start - 1] === "/" ? start - 1 : start;
+    replaceRangeWithUndo(
+      replaceStart,
+      end,
+      content,
+      replaceStart + content.length,
+      replaceStart + content.length
+    );
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    snippetsWrap.open = false;
+    slashMenu.hidden = true;
+  };
+
+  const renderSnippetsMenus = () => {
+    const list = loadMarkdownSnippets();
+    snippetsPop.replaceChildren();
+    slashMenu.replaceChildren();
+    for (const sn of list) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm btn-ghost md-snippet-item";
+      btn.textContent = sn.label;
+      btn.addEventListener("click", () => insertSnippetText(sn.content, false));
+      snippetsPop.appendChild(btn);
+
+      const sBtn = doc.createElement("button");
+      sBtn.type = "button";
+      sBtn.className = "btn btn-sm btn-ghost md-snippet-item";
+      sBtn.setAttribute("role", "option");
+      sBtn.textContent = `/${sn.id} — ${sn.label}`;
+      sBtn.addEventListener("click", () => insertSnippetText(sn.content, true));
+      slashMenu.appendChild(sBtn);
+    }
+
+    const addRow = doc.createElement("div");
+    addRow.className = "stack md-snippet-add";
+    const lblIn = doc.createElement("input");
+    lblIn.type = "text";
+    lblIn.placeholder = "Nuevo snippet (nombre)…";
+    const txtIn = doc.createElement("input");
+    txtIn.type = "text";
+    txtIn.placeholder = "Texto del snippet…";
+    const btnAdd = doc.createElement("button");
+    btnAdd.type = "button";
+    btnAdd.className = "btn btn-sm btn-primary";
+    btnAdd.textContent = "Guardar snippet";
+    btnAdd.addEventListener("click", () => {
+      const label = lblIn.value.trim();
+      const content = txtIn.value;
+      if (!label || !content.trim()) return;
+      const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "snippet";
+      const cur = loadMarkdownSnippets().filter((s) => s.id !== slug);
+      cur.push({ id: slug, label, content });
+      saveMarkdownSnippets(cur);
+      renderSnippetsMenus();
+    });
+    addRow.append(lblIn, txtIn, btnAdd);
+    snippetsPop.appendChild(addRow);
+  };
+  renderSnippetsMenus();
+  snippetsWrap.append(snippetsSum, snippetsPop);
+  toolbar.appendChild(snippetsWrap);
+
+  // Open slash snippet menu when user types `/` at start of line or after whitespace
+  textarea.addEventListener("input", () => {
+    const pos = textarea.selectionStart ?? 0;
+    const before = textarea.value.slice(0, pos);
+    const showSlash = /(^|\s)\/$/.test(before);
+    slashMenu.hidden = !showSlash;
+  });
+
+  // Fase 7 #317: Spellcheck toggle (`es-AR`) in Markdown toolbar
+  const btnMdSpell = doc.createElement("button");
+  btnMdSpell.type = "button";
+  btnMdSpell.className = "btn btn-sm";
+  btnMdSpell.textContent = textarea.spellcheck ? "Ortografía ✓" : "Ortografía";
+  btnMdSpell.title = "Activar o desactivar corrector ortográfico es-AR";
+  btnMdSpell.setAttribute("aria-pressed", textarea.spellcheck ? "true" : "false");
+  btnMdSpell.addEventListener("click", () => {
+    textarea.spellcheck = !textarea.spellcheck;
+    btnMdSpell.setAttribute("aria-pressed", textarea.spellcheck ? "true" : "false");
+    btnMdSpell.textContent = textarea.spellcheck ? "Ortografía ✓" : "Ortografía";
+  });
+  toolbar.appendChild(btnMdSpell);
+
+  // Fase 7 #318: Inline Find & Replace (`Ctrl+H`) in Markdown editor
+  const findReplace = attachFindReplaceBar(doc, textarea, onContentChanged);
+  const btnMdFind = doc.createElement("button");
+  btnMdFind.type = "button";
+  btnMdFind.className = "btn btn-sm";
+  btnMdFind.textContent = "Buscar (Ctrl+H)";
+  btnMdFind.title = "Buscar y reemplazar texto (Ctrl+H)";
+  btnMdFind.addEventListener("click", findReplace.toggle);
+  toolbar.appendChild(btnMdFind);
+
   const spacer = doc.createElement("span");
   spacer.className = "toolbar-spacer";
   toolbar.appendChild(spacer);
@@ -1153,12 +1479,65 @@ export function createMarkdownEditorControl(
     onContentChanged();
   });
 
+  // Fase 7 #305: Draggable split divider with persisted left/right proportion in localStorage
+  const resizer = doc.createElement("div");
+  resizer.className = "md-split-resizer";
+  resizer.setAttribute("role", "separator");
+  resizer.setAttribute("aria-orientation", "vertical");
+  resizer.setAttribute("aria-label", "Ajustar proporción entre editor y vista previa");
+  resizer.tabIndex = 0;
+
+  const applySplitRatio = (ratio: number, persist: boolean) => {
+    const clamped = Math.max(0.25, Math.min(0.75, ratio));
+    workspace.style.setProperty("--md-split-left", `${(clamped * 100).toFixed(1)}%`);
+    workspace.style.setProperty("--md-split-right", `${((1 - clamped) * 100).toFixed(1)}%`);
+    if (persist) {
+      try {
+        globalThis.localStorage?.setItem(MD_SPLIT_RATIO_KEY, clamped.toFixed(3));
+      } catch {
+        // ignore storage errors
+      }
+    }
+  };
+  try {
+    const saved = Number(globalThis.localStorage?.getItem(MD_SPLIT_RATIO_KEY));
+    if (Number.isFinite(saved) && saved >= 0.25 && saved <= 0.75) {
+      applySplitRatio(saved, false);
+    }
+  } catch {
+    // ignore
+  }
+  resizer.addEventListener("mousedown", (ev: MouseEvent) => {
+    ev.preventDefault();
+    const rect = workspace.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const onMove = (mEv: MouseEvent) => {
+      applySplitRatio((mEv.clientX - rect.left) / rect.width, true);
+    };
+    const onUp = () => {
+      doc.removeEventListener("mousemove", onMove);
+      doc.removeEventListener("mouseup", onUp);
+    };
+    doc.addEventListener("mousemove", onMove);
+    doc.addEventListener("mouseup", onUp);
+  });
+  resizer.addEventListener("keydown", (e: KeyboardEvent) => {
+    const cur = parseFloat(workspace.style.getPropertyValue("--md-split-left")) / 100 || 0.5;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      applySplitRatio(cur - 0.05, true);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      applySplitRatio(cur + 0.05, true);
+    }
+  });
+
   textarea.addEventListener("input", onContentChanged);
   updateStats();
   applyMode(mode);
 
-  workspace.append(textarea, preview);
-  wrap.append(toolbar, workspace, stats);
+  workspace.append(textarea, resizer, preview);
+  wrap.append(toolbar, findReplace.bar, slashMenu, workspace, stats);
   return {
     element: wrap,
     getValue: () => textarea.value,
