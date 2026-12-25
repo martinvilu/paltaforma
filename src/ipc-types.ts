@@ -5,6 +5,7 @@
  * Verified statically against Rust `serde` structs by `src/__tests__/ipc-contract.test.ts`.
  */
 
+import type { RowStyleRule, TableColumnSpec } from "./controls/visualization";
 import type { CurrencyCode, RegionalNumberLocale } from "./i18n";
 
 export interface ProfileRecord {
@@ -423,4 +424,94 @@ export interface ActivePrintJob {
   title: string;
   startPage: number;
   totalPages: number;
+}
+
+export interface DeclarativeHeaderAction {
+  label: string;
+  action: string;
+}
+
+export interface DeclarativePaletteAction {
+  action: string;
+  label: string;
+  token?: string;
+  keywords?: string[];
+  payload?: Record<string, unknown>;
+}
+
+export interface DeclarativeViewSpec {
+  id: string;
+  title?: string;
+  type: string;
+  badge?: number | string | null;
+  action?: string;
+  data_action?: string;
+  move_action?: string;
+  select_action?: string;
+  submit_label?: string;
+  input_schema?: Record<string, unknown>;
+  header_actions?: DeclarativeHeaderAction[];
+  row_actions?: Array<{ label: string; action: string; confirm?: string }>;
+  bulk_actions?: Array<{ label: string; action: string; confirm?: string }>;
+  content?: string;
+  data?: Record<string, unknown>;
+  columns?: unknown[];
+  cards?: unknown[];
+  events?: unknown[];
+  initial_month?: string;
+  [key: string]: unknown;
+}
+
+export interface DeclarativeSchema {
+  views: DeclarativeViewSpec[];
+  palette_actions?: DeclarativePaletteAction[];
+}
+
+export interface DeclarativeActionResult {
+  type?: string;
+  level?: string;
+  message?: string;
+  notice?: string;
+  undo_action?: string;
+  undo_label?: string;
+  undo_payload?: Record<string, unknown>;
+  refresh_views?: string[];
+  template?: string;
+  data?: Record<string, unknown>;
+  suggested_name?: string;
+  options?: { title?: string; [key: string]: unknown };
+  columns?: TableColumnSpec[];
+  rows?: Array<Array<string | number | boolean | null>>;
+  row_style?: RowStyleRule[];
+  badge_map?: Record<string, "positive" | "warning" | "danger" | "neutral">;
+  row_actions?: Array<{ label: string; action: string; confirm?: string }>;
+  bulk_actions?: Array<{ label: string; action: string; confirm?: string }>;
+  has_more?: boolean;
+  content?: string;
+  suggestions?: Array<string | { value: string; label?: string }>;
+  items?: Array<string | { value: string; label?: string }>;
+  events?: unknown[];
+  year?: number;
+  month?: number | string;
+  [key: string]: unknown;
+}
+
+/** Extracts a safe display message from an unknown thrown value without `any` escapes. */
+export function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === "object" && "message" in err) {
+    const m = (err as { message?: unknown }).message;
+    if (typeof m === "string" && m.length > 0) return m;
+  }
+  return String(err);
+}
+
+/** Checks whether an unknown error carries `recoverable === true`. */
+export function isRecoverableError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === "object" &&
+      "recoverable" in err &&
+      (err as { recoverable?: unknown }).recoverable === true
+  );
 }

@@ -309,10 +309,17 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     }
   }
 
-  function callWorkerRpc(entry: ManagedWorker, kind: string, payload?: unknown): Promise<any> {
-    return new Promise((resolve, reject) => {
+  function callWorkerRpc<T = unknown>(
+    entry: ManagedWorker,
+    kind: string,
+    payload?: unknown
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
       const rpcId = nextId("rpc");
-      entry.pendingRpc.set(rpcId, { resolve, reject });
+      entry.pendingRpc.set(rpcId, {
+        resolve: (val: unknown) => resolve(val as T),
+        reject,
+      });
       entry.worker.postMessage({ type: "host_rpc", rpc_id: rpcId, kind, payload });
     });
   }
@@ -368,7 +375,7 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     };
 
     worker.addEventListener("message", (event: { data?: unknown }) => {
-      const msg = event.data as Record<string, any> | null | undefined;
+      const msg = event.data as Record<string, unknown> | null | undefined;
       if (!msg || typeof msg !== "object") return;
 
       markAlive();
@@ -384,11 +391,15 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       }
 
       if (msg.type === "worker_rpc_result") {
-        const waiter = entry.pendingRpc.get(msg.rpc_id);
+        const rpcId = typeof msg.rpc_id === "string" ? msg.rpc_id : "";
+        const waiter = entry.pendingRpc.get(rpcId);
         if (waiter) {
-          entry.pendingRpc.delete(msg.rpc_id);
+          entry.pendingRpc.delete(rpcId);
           if (msg.ok) waiter.resolve(msg.data);
-          else waiter.reject(new Error(msg.error ?? "Error en el Worker Python."));
+          else
+            waiter.reject(
+              new Error(typeof msg.error === "string" ? msg.error : "Error en el Worker Python.")
+            );
         }
         return;
       }
@@ -619,7 +630,21 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
       }
     }
 
-    const bootRes = await callWorkerRpc(entry, "boot", {
+    interface BootRpcResponse {
+      booted?: boolean;
+      pyc_cache_hit?: boolean;
+      generated_bytecode_b64?: string | null;
+      telemetry?: {
+        cold_boot: boolean;
+        wheels_load_ms: number;
+        module_import_ms: number;
+        total_ms: number;
+        pyc_cache_hit: boolean;
+        wheels_count: number;
+      };
+    }
+
+    const bootRes = await callWorkerRpc<BootRpcResponse>(entry, "boot", {
       runtimeBaseUrl: options.runtimeBaseUrl,
       ephemeralPrefix: launch.ephemeral_prefix,
       entryFile: launch.entry,
@@ -663,21 +688,24 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     return entry;
   }
 
-  async function getUiSchema(moduleId: string, profileId: string = "default"): Promise<any> {
+  async function getUiSchema<T = Record<string, unknown>>(
+    moduleId: string,
+    profileId: string = "default"
+  ): Promise<T> {
     const entry = resolveEntry(moduleId, profileId);
-    return callWorkerRpc(entry, "get_ui_schema");
+    return callWorkerRpc<T>(entry, "get_ui_schema");
   }
 
-  async function runAction(
+  async function runAction<T = Record<string, unknown>>(
     moduleId: string,
     action: string,
     payload: unknown,
     profileId: string = "default"
-  ): Promise<any> {
+  ): Promise<T> {
     const entry = resolveEntry(moduleId, profileId);
     const t0 = Date.now();
     try {
-      return await callWorkerRpc(entry, "run_action", { action, payload });
+      return await callWorkerRpc<T>(entry, "run_action", { action, payload });
     } finally {
       // Fase 2 #99: Record action duration in milliseconds
       options.onActionTiming?.(moduleId, profileId, action, Math.max(0, Date.now() - t0));
@@ -721,17 +749,17 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     };
   }
 
-  async function handleFileDrop(
+  async function handleFileDrop<T = unknown>(
     moduleId: string,
     filePaths: string[],
     profileId: string = "default"
-  ): Promise<any> {
+  ): Promise<T> {
     const entry = resolveEntry(moduleId, profileId);
     if (!options.bridge.handleFileDrop) {
       throw new Error("Drag & Drop no disponible en este entorno.");
     }
     const files = await options.bridge.handleFileDrop(entry.launch.instance_token, filePaths);
-    return callWorkerRpc(entry, "on_open_file", { files });
+    return callWorkerRpc<T>(entry, "on_open_file", { files });
   }
 
   async function handleFileDropDetailed(
@@ -811,14 +839,14 @@ export function createWorkerProxyManager(options: WorkerProxyOptions) {
     }
   }
 
-  async function runPrefetch(
+  async function runPrefetch<T = Record<string, unknown>>(
     moduleId: string,
     profileId: string = "default"
-  ): Promise<any> {
+  ): Promise<T> {
     const entry = managedByKey.get(instanceKey(moduleId, profileId));
     if (!entry) throw new Error("Aplicación no abierta.");
     entry.lastUsedAt = Date.now();
-    return callWorkerRpc(entry, "on_prefetch");
+    return callWorkerRpc<T>(entry, "on_prefetch");
   }
 
   async function cancelActiveRequests(

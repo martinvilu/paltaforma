@@ -42,33 +42,36 @@ import { mountSandboxedIframe } from "./sandbox-iframe";
 import { evaluatePasswordStrength, generateSpanishPassphrase } from "./password-strength";
 import type { CsvPreviewData } from "./controls/inputs";
 import { setEncryptedSessionDraftsEnabled } from "./controls";
+import { initExchangeUi } from "./exchange-ui";
 import { initFase9Diagnostics } from "./fase9-diagnostics";
 import { initFase10Ecosystem } from "./fase10-ecosystem";
+import { initTemplatesUi } from "./templates-ui";
 
-import type {
-  ActivePrintJob,
-  BackupInspection,
-  BootstrapStatus,
-  DbBackupEntry,
-  ExchangeAuditEntry,
-  ExchangeLinkSummary,
-  ExchangeProviderCandidate,
-  GlobalSettings,
-  HostNetStats,
-  InstallInspection,
-  InstalledModule,
-  NetAuditEntry,
-  ParsedDeepLink,
-  PersistentFolderRecord,
-  PrintPreset,
-  PrintProfile,
-  PrivateFileInfo,
-  ProfileStorageComparison,
-  ProfileStorageStats,
-  RegistryIndex,
-  SidecarRegistryEntry,
-  TypstTemplateInfo,
-  VerifiedTypstPackageStatus,
+import {
+  errorMessage,
+  isRecoverableError,
+  type ActivePrintJob,
+  type BackupInspection,
+  type BootstrapStatus,
+  type DbBackupEntry,
+  type DeclarativeActionResult,
+  type DeclarativeHeaderAction,
+  type DeclarativeSchema,
+  type DeclarativeViewSpec,
+  type GlobalSettings,
+  type HostNetStats,
+  type InstallInspection,
+  type InstalledModule,
+  type NetAuditEntry,
+  type ParsedDeepLink,
+  type PersistentFolderRecord,
+  type PrintPreset,
+  type PrintProfile,
+  type PrivateFileInfo,
+  type ProfileStorageComparison,
+  type ProfileStorageStats,
+  type RegistryIndex,
+  type SidecarRegistryEntry,
 } from "./ipc-types";
 
 const elLauncherView = document.getElementById("launcher-view") as HTMLElement;
@@ -151,10 +154,8 @@ const elTplLiveError = document.getElementById("tpl-live-error") as HTMLElement;
 const elPreviewMetaBadge = document.getElementById("preview-meta-badge") as HTMLElement;
 
 const previewRenderer = createSafeSvgPreviewHost(document, elPreviewPagesContainer);
-const tplDraftPreviewRenderer = createSafeSvgPreviewHost(document, elTplLivePreview);
 const messageHistory = createMessageHistory();
 let activePrintProfile: PrintProfile | null = null;
-let tplDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 let modules: InstalledModule[] = [];
 let hostSettings: GlobalSettings = {
@@ -529,7 +530,7 @@ async function ensureModuleIconsLoaded(mods: InstalledModule[]) {
 let activeProfileId = "default";
 let currentViewId: string | null = null;
 let currentViewCleanup: (() => Promise<void>) | null = null;
-let activeSchema: { views: any[] } = { views: [] };
+let activeSchema: DeclarativeSchema = { views: [] };
 let activePrintJob: ActivePrintJob | null = null;
 let lastReadHistoryCount = 0;
 let selectedCollection = "ALL";
@@ -920,8 +921,8 @@ const proxy = createWorkerProxyManager({
         showToast("success", `Dominio '${host}' aprobado para ${modName}.`);
       }
       return true;
-    } catch (e: any) {
-      showToast("error", e?.message ?? String(e));
+    } catch (e: unknown) {
+      showToast("error", errorMessage(e));
       return false;
     }
   },
@@ -1753,8 +1754,8 @@ async function openApp(
               renderProfileSelector();
               updateAppBreadcrumb();
               showToast("success", `Perfil inicial etiquetado como «${nextLabel.trim()}».`, mod.name);
-            } catch (e: any) {
-              showToast("error", e?.message ?? String(e));
+            } catch (e: unknown) {
+              showToast("error", errorMessage(e));
             }
           },
         }
@@ -1808,7 +1809,7 @@ async function openApp(
       });
       currentViewCleanup = async () => frameHandle.cleanup();
     } else {
-      activeSchema = await proxy.getUiSchema(moduleId, profileId);
+      activeSchema = await proxy.getUiSchema<DeclarativeSchema>(moduleId, profileId);
       renderAppTabs();
       if (activeSchema.views.length > 0) {
         // QoL #84 + Fase 3 #103: Pinned initial view or last active tab
@@ -1820,8 +1821,8 @@ async function openApp(
         await selectTabByIndex(savedIdx >= 0 ? savedIdx : 0);
       }
     }
-  } catch (err: any) {
-    showToast("error", `No se pudo abrir ${mod.name}: ${err?.message ?? err}`, mod.name);
+  } catch (err: unknown) {
+    showToast("error", `No se pudo abrir ${mod.name}: ${errorMessage(err)}`, mod.name);
   } finally {
     hideProgress();
   }
@@ -1982,12 +1983,14 @@ async function renderSecondarySplitView() {
           })
         );
       } else {
-        secPane.appendChild(renderVisualizationBlock(document, data));
+        secPane.appendChild(
+          renderVisualizationBlock(document, data as Parameters<typeof renderVisualizationBlock>[1])
+        );
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       const err = document.createElement("p");
       err.className = "field-error";
-      err.textContent = e?.message ?? String(e);
+      err.textContent = errorMessage(e);
       secPane.appendChild(err);
     }
   } else if (view.type === "markdown") {
@@ -2019,16 +2022,19 @@ document.getElementById("btn-prefetch-offline")?.addEventListener("click", async
   if (!activeModuleId) return;
   showProgress(0.3, "Precargando datos para trabajar sin conexión...");
   try {
-    const res = await proxy.runPrefetch(activeModuleId, activeProfileId);
+    const res = await proxy.runPrefetch<{ unsupported?: boolean; message?: string }>(
+      activeModuleId,
+      activeProfileId
+    );
     hideProgress();
     if (res?.unsupported) {
       showToast("info", "Esta aplicación no declara un hook on_prefetch(); sus consultas GET ya se cachean automáticamente.");
     } else {
       showToast("success", res?.message ?? "Datos precargados en caché local para modo sin conexión.");
     }
-  } catch (e: any) {
+  } catch (e: unknown) {
     hideProgress();
-    showToast("error", e?.message ?? String(e));
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -2077,8 +2083,8 @@ async function executeAction(
   modId: string,
   action: string,
   payload: unknown,
-  onRetryResult?: (res: any) => Promise<void>
-): Promise<any> {
+  onRetryResult?: (res: DeclarativeActionResult) => Promise<void>
+): Promise<DeclarativeActionResult> {
   const startedAt = Date.now();
   let shownDelayed = false;
   const delayTimer = setTimeout(() => {
@@ -2093,7 +2099,7 @@ async function executeAction(
     }
   }, 400);
   try {
-    const res = await proxy.runAction(modId, action, payload, activeProfileId);
+    const res = await proxy.runAction<DeclarativeActionResult>(modId, action, payload, activeProfileId);
     const elapsedMs = Date.now() - startedAt;
     recordActionPerfTiming(modId, action, elapsedMs, true);
     // Fase 3 #109: Optional native desktop notification when long task (>10 s) finishes while hidden
@@ -2105,12 +2111,12 @@ async function executeAction(
       }
     }
     return res;
-  } catch (err: any) {
+  } catch (err: unknown) {
     recordActionPerfTiming(modId, action, Date.now() - startedAt, false);
     // Fase 2 #92: Recoverable error toast with direct "Reintentar" button
-    const msg = err?.message ?? String(err);
+    const msg = errorMessage(err);
     const isRecoverable =
-      err?.recoverable === true ||
+      isRecoverableError(err) ||
       /timeout|tiempo límite|offline|conexión|reintent|cancelad/i.test(msg);
     if (isRecoverable) {
       showToast("error", msg, activeSourceLabel(modId), {
@@ -2133,7 +2139,7 @@ async function executeAction(
   }
 }
 
-async function renderView(view: any, tablePage: number = 1) {
+async function renderView(view: DeclarativeViewSpec, tablePage: number = 1) {
   // Fase 1 #45: Save vertical scroll position of current view before switching
   if (activeModuleId && currentViewId) {
     scrollByViewKey.set(`${activeModuleId}:${activeProfileId}:${currentViewId}`, window.scrollY);
@@ -2210,10 +2216,10 @@ async function renderView(view: any, tablePage: number = 1) {
       },
       async (payload) => {
         try {
-          const res = await executeAction(modId, view.action, payload);
+          const res = await executeAction(modId, String(view.action ?? ""), payload);
           await handleActionResponse(res, outputSlot);
-        } catch (err: any) {
-          showToast("error", err?.message ?? String(err));
+        } catch (err: unknown) {
+          showToast("error", errorMessage(err));
         }
       },
       {
@@ -2226,7 +2232,9 @@ async function renderView(view: any, tablePage: number = 1) {
         // Fase 6 #262: Python-action-backed autocomplete suggestions
         onAutocomplete: async (actionName, query) => {
           const res = await executeAction(modId, actionName, { query });
-          if (Array.isArray(res)) return res;
+          if (Array.isArray(res)) {
+            return res as Array<string | { value: string; label?: string }>;
+          }
           if (Array.isArray(res?.suggestions)) return res.suggestions;
           if (Array.isArray(res?.items)) return res.items;
           return [];
@@ -2253,14 +2261,14 @@ async function renderView(view: any, tablePage: number = 1) {
       const cacheKey = `${modId}:${activeProfileId}:${view.id}:p${tablePage}`;
       const res = tablePagePrefetchCache.has(cacheKey)
         ? tablePagePrefetchCache.get(cacheKey)
-        : await executeAction(modId, view.data_action, { page: tablePage });
+        : await executeAction(modId, String(view.data_action ?? ""), { page: tablePage });
       tablePagePrefetchCache.delete(cacheKey);
 
       if (res?.type === "table") {
         const tbl = renderSortableTable(
           document,
           String(view.title ?? "Tabla"),
-          res.columns ?? [],
+          (res.columns ?? []) as Parameters<typeof renderSortableTable>[2],
           res.rows ?? [],
           {
             storageKey: `${modId}:${view.id}`,
@@ -2270,8 +2278,8 @@ async function renderView(view: any, tablePage: number = 1) {
               try {
                 const actRes = await executeAction(modId, actName, rowPayload);
                 await handleActionResponse(actRes);
-              } catch (err: any) {
-                showToast("error", err?.message ?? String(err));
+              } catch (err: unknown) {
+                showToast("error", errorMessage(err));
               }
             },
             // Fase 7 #311: Inline editable cells dispatch declared action back to Python
@@ -2280,16 +2288,16 @@ async function renderView(view: any, tablePage: number = 1) {
               try {
                 const actRes = await executeAction(modId, editPayload.action, editPayload);
                 await handleActionResponse(actRes);
-              } catch (err: any) {
-                showToast("error", err?.message ?? String(err));
+              } catch (err: unknown) {
+                showToast("error", errorMessage(err));
               }
             },
             onBulkAction: async (actName, bulkPayload) => {
               try {
                 const actRes = await executeAction(modId, actName, bulkPayload);
                 await handleActionResponse(actRes);
-              } catch (err: any) {
-                showToast("error", err?.message ?? String(err));
+              } catch (err: unknown) {
+                showToast("error", errorMessage(err));
               }
             },
           }
@@ -2299,7 +2307,12 @@ async function renderView(view: any, tablePage: number = 1) {
         if (res.has_more) {
           const nextKey = `${modId}:${activeProfileId}:${view.id}:p${tablePage + 1}`;
           void proxy
-            .runAction(modId, view.data_action, { page: tablePage + 1 }, activeProfileId)
+            .runAction<DeclarativeActionResult>(
+              modId,
+              String(view.data_action ?? ""),
+              { page: tablePage + 1 },
+              activeProfileId
+            )
             .then((nextRes) => {
               if (nextRes?.type === "table") tablePagePrefetchCache.set(nextKey, nextRes);
             })
@@ -2332,8 +2345,8 @@ async function renderView(view: any, tablePage: number = 1) {
           elAppContent.appendChild(pager);
         }
       }
-    } catch (err: any) {
-      showToast("error", err?.message ?? String(err));
+    } catch (err: unknown) {
+      showToast("error", errorMessage(err));
     }
     restoreScroll();
     return;
@@ -2355,7 +2368,10 @@ async function renderView(view: any, tablePage: number = 1) {
       const block = view.data_action ? await executeAction(modId, view.data_action, {}) : view;
       if (block) {
         elAppContent.appendChild(
-          renderVisualizationBlock(document, block, {
+          renderVisualizationBlock(
+            document,
+            block as Parameters<typeof renderVisualizationBlock>[1],
+            {
             storageKey: `${modId}:${view.id}`,
             onExportMarkdownPdf: async (title, md) => {
               await exportMarkdownToPdf(title, md);
@@ -2364,8 +2380,8 @@ async function renderView(view: any, tablePage: number = 1) {
               try {
                 const actRes = await executeAction(modId, actName, rowPayload);
                 await handleActionResponse(actRes);
-              } catch (err: any) {
-                showToast("error", err?.message ?? String(err));
+              } catch (err: unknown) {
+                showToast("error", errorMessage(err));
               }
             },
             // Fase 7 #311: Inline editable cells dispatch declared action back to Python
@@ -2374,15 +2390,15 @@ async function renderView(view: any, tablePage: number = 1) {
               try {
                 const actRes = await executeAction(modId, editPayload.action, editPayload);
                 await handleActionResponse(actRes);
-              } catch (err: any) {
-                showToast("error", err?.message ?? String(err));
+              } catch (err: unknown) {
+                showToast("error", errorMessage(err));
               }
             },
           })
         );
       }
-    } catch (err: any) {
-      showToast("error", err?.message ?? String(err));
+    } catch (err: unknown) {
+      showToast("error", errorMessage(err));
     }
     restoreScroll();
     return;
@@ -2408,8 +2424,12 @@ async function renderView(view: any, tablePage: number = 1) {
     const kData = view.data_action
       ? await executeAction(modId, view.data_action, {})
       : view.data ?? {};
-    const columns = Array.isArray(kData?.columns) ? kData.columns : view.columns ?? [];
-    const cards = Array.isArray(kData?.cards) ? kData.cards : view.cards ?? [];
+    const columns = (Array.isArray(kData?.columns) ? kData.columns : view.columns ?? []) as Parameters<
+      typeof renderKanbanBoard
+    >[1]["columns"];
+    const cards = (Array.isArray(kData?.cards) ? kData.cards : view.cards ?? []) as Parameters<
+      typeof renderKanbanBoard
+    >[1]["cards"];
     elAppContent.appendChild(
       renderKanbanBoard(
         document,
@@ -2438,7 +2458,9 @@ async function renderView(view: any, tablePage: number = 1) {
     const cData = view.data_action
       ? await executeAction(modId, view.data_action, {})
       : view.data ?? {};
-    const events = Array.isArray(cData?.events) ? cData.events : view.events ?? [];
+    const events = (Array.isArray(cData?.events) ? cData.events : view.events ?? []) as Parameters<
+      typeof renderCalendarView
+    >[1]["events"];
     const rawYm = String(cData?.month ?? view.initial_month ?? "");
     const ymMatch = /^(\d{4})-(\d{1,2})$/.exec(rawYm);
     const year = typeof cData?.year === "number" ? cData.year : ymMatch ? Number(ymMatch[1]) : undefined;
@@ -2483,12 +2505,12 @@ async function exportMarkdownToPdf(title: string, markdown: string) {
     if (res.exported) {
       showToast("success", `PDF exportado con @platform/report:1.0 (${res.page_count ?? 1} pág.).`);
     }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 }
 
-function docActionBar(modId: string, headerActions: any[]): HTMLElement {
+function docActionBar(modId: string, headerActions: DeclarativeHeaderAction[]): HTMLElement {
   const bar = document.createElement("div");
   bar.className = "view-actions-bar";
   for (const act of headerActions) {
@@ -2500,8 +2522,8 @@ function docActionBar(modId: string, headerActions: any[]): HTMLElement {
       try {
         const res = await executeAction(modId, act.action, {});
         await handleActionResponse(res);
-      } catch (err: any) {
-        showToast("error", err?.message ?? String(err));
+      } catch (err: unknown) {
+        showToast("error", errorMessage(err));
       }
     });
     bar.appendChild(btn);
@@ -2964,31 +2986,39 @@ async function refreshPrintPreview() {
   btnNext.hidden = start + data.pages.length - 1 >= data.page_count;
 }
 
-async function handleActionResponse(res: any, outputSlot?: HTMLElement) {
+async function handleActionResponse(
+  res: DeclarativeActionResult | null | undefined,
+  outputSlot?: HTMLElement
+) {
   if (!res) return;
+  const undoActionName = typeof res.undo_action === "string" ? res.undo_action.trim() : "";
   // Fase 5 #214: Cooperative Undo Toast when Python returns `undo_action`
   const undoAction =
-    typeof res.undo_action === "string" && res.undo_action.trim() && activeModuleId
+    undoActionName && activeModuleId
       ? {
           label: typeof res.undo_label === "string" ? res.undo_label : "Deshacer",
           onClick: () => {
             if (!activeModuleId) return;
             void executeAction(
               activeModuleId,
-              res.undo_action,
+              undoActionName,
               (res.undo_payload && typeof res.undo_payload === "object" ? res.undo_payload : {}) as Record<
                 string,
                 unknown
               >
             )
               .then((undoRes) => handleActionResponse(undoRes, outputSlot))
-              .catch((e: any) => showToast("error", e?.message ?? String(e)));
+              .catch((e: unknown) => showToast("error", errorMessage(e)));
           },
         }
       : undefined;
 
   if (res.type === "notification") {
-    showToast(res.level ?? "info", String(res.message ?? ""), undefined, undoAction);
+    const level: MessageLevel =
+      res.level === "success" || res.level === "warning" || res.level === "error"
+        ? res.level
+        : "info";
+    showToast(level, String(res.message ?? ""), undefined, undoAction);
   } else if (res.type === "print_preview") {
     await openPrintPreviewModal({
       template: String(res.template ?? "@platform/report:1.0"),
@@ -3010,9 +3040,11 @@ async function handleActionResponse(res: any, outputSlot?: HTMLElement) {
       "markdown",
       "table",
       "diff",
-    ].includes(res.type)
+    ].includes(String(res.type ?? ""))
   ) {
-    outputSlot.replaceChildren(renderVisualizationBlock(document, res));
+    outputSlot.replaceChildren(
+      renderVisualizationBlock(document, res as Parameters<typeof renderVisualizationBlock>[1])
+    );
     if (res.notice) {
       showToast("success", String(res.notice), undefined, undoAction);
     }
@@ -3120,8 +3152,8 @@ function renderProfilesModal() {
         await refreshModules();
         renderProfilesModal();
         showToast("success", `Metadatos guardados para '${p.label}'.`);
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
+      } catch (e: unknown) {
+        showToast("error", errorMessage(e));
       }
     });
     actions.appendChild(btnMeta);
@@ -3147,8 +3179,8 @@ function renderProfilesModal() {
             ? `Perfil '${p.label}' archivado en modo solo lectura.`
             : `Perfil '${p.label}' desarchivado.`
         );
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
+      } catch (e: unknown) {
+        showToast("error", errorMessage(e));
       }
     });
     actions.appendChild(btnArchive);
@@ -3174,8 +3206,8 @@ function renderProfilesModal() {
             ? `Perfil '${p.label}' marcado como siempre sin conexión.`
             : `Perfil '${p.label}' habilitado para red.`
         );
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
+      } catch (e: unknown) {
+        showToast("error", errorMessage(e));
       }
     });
     actions.appendChild(btnProfOff);
@@ -3196,8 +3228,8 @@ function renderProfilesModal() {
         await refreshModules();
         renderProfilesModal();
         showToast("success", `Color actualizado para '${p.label}'.`);
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
+      } catch (e: unknown) {
+        showToast("error", errorMessage(e));
       }
     });
     actions.appendChild(colorInput);
@@ -3232,8 +3264,8 @@ function renderProfilesModal() {
   await refreshModules();
         renderProfilesModal();
         showToast("success", "Perfil renombrado.");
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
+      } catch (e: unknown) {
+        showToast("error", errorMessage(e));
       }
     });
     actions.appendChild(btnRename);
@@ -3276,8 +3308,8 @@ function renderProfilesModal() {
             renderProfilesModal();
           }
           showToast("warning", `Perfil '${p.label}' eliminado.`);
-        } catch (e: any) {
-          showToast("error", e?.message ?? String(e));
+        } catch (e: unknown) {
+          showToast("error", errorMessage(e));
         }
       });
       actions.appendChild(btnDelete);
@@ -3366,8 +3398,8 @@ document.getElementById("btn-profile-create")?.addEventListener("click", async (
   await refreshModules();
     renderProfilesModal();
     showToast("success", `Perfil '${label}' creado.`);
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -3404,8 +3436,8 @@ async function duplicateActiveProfileFlow(schemaOnly: boolean) {
         ? `Estructura vacía clonada en el perfil '${dstLabel}' (sin movimientos).`
         : `Perfil duplicado como '${dstLabel}'.`
     );
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 }
 
@@ -3640,8 +3672,8 @@ document.getElementById("btn-preview-print")?.addEventListener("click", async ()
         ? `Enviado a impresión (${printerName || "predeterminada"} · ${copies} copia/s).`
         : "PDF abierto en el visor del sistema listo para imprimir."
     );
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -3685,7 +3717,7 @@ document.getElementById("btn-preview-export")?.addEventListener("click", async (
   );
   if (!resp.ok) {
     showToast("error", resp.error?.message ?? "No se pudo exportar el PDF.");
-  } else if ((resp.data as any)?.exported) {
+  } else if ((resp.data as { exported?: boolean } | undefined)?.exported) {
     showToast("success", "PDF guardado correctamente.");
   }
 });
@@ -3791,8 +3823,8 @@ document.getElementById("btn-pick-signature")?.addEventListener("click", async (
     await refreshBrandSignaturePreview();
     showToast("success", "Firma gráfica guardada en el perfil.");
     if (activePrintJob) await refreshPrintPreview();
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 document.getElementById("btn-remove-signature")?.addEventListener("click", async () => {
@@ -3806,8 +3838,8 @@ document.getElementById("btn-remove-signature")?.addEventListener("click", async
     await refreshBrandSignaturePreview();
     showToast("info", "Firma gráfica quitada del perfil.");
     if (activePrintJob) await refreshPrintPreview();
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -3825,8 +3857,8 @@ document.getElementById("btn-pick-logo")?.addEventListener("click", async () => 
     await refreshBrandLogoPreview();
     showToast("success", "Logo cargado en el perfil.");
     if (activePrintJob) await refreshPrintPreview();
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -3843,8 +3875,8 @@ elBtnRemoveLogo?.addEventListener("click", async () => {
     await refreshBrandLogoPreview();
     showToast("info", "Logo quitado del perfil.");
     if (activePrintJob) await refreshPrintPreview();
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -3904,8 +3936,8 @@ document.getElementById("btn-save-branding")?.addEventListener("click", async ()
     if (activePrintJob) {
       await refreshPrintPreview();
     }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -4216,8 +4248,8 @@ function openInstallConsentModal(zipPath: string, insp: InstallInspection) {
           hostSettings = await invoke<GlobalSettings>("get_global_settings");
           applyHostAppearance(hostSettings);
           await refreshModules();
-        } catch (e: any) {
-          showToast("error", e?.message ?? String(e));
+        } catch (e: unknown) {
+          showToast("error", errorMessage(e));
         }
       }
     },
@@ -4231,8 +4263,8 @@ elBtnInstallZip.addEventListener("click", async () => {
     if (!result) return;
     const [zipPath, insp] = result;
     openInstallConsentModal(zipPath, insp);
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -4283,8 +4315,8 @@ document.getElementById("btn-delete-selected-priv")?.addEventListener("click", a
     syncPrivateBatchDeleteBtn();
     showToast("info", `${count} archivo(s) privado(s) eliminado(s).`);
     await refreshDataModal();
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -4409,8 +4441,8 @@ function renderPrivateFilesList() {
             `${data.key} · ${formatBytes(data.size_bytes)}${data.truncated ? " (truncado a 256 KB)" : ""}`;
           preEl.textContent = data.text;
           dlgPrivPreview.showModal();
-        } catch (e: any) {
-          showToast("error", e?.message ?? String(e));
+        } catch (e: unknown) {
+          showToast("error", errorMessage(e));
         }
       });
       acts.appendChild(btnPrev);
@@ -4444,8 +4476,8 @@ function renderPrivateFilesList() {
           (document.getElementById("priv-preview-meta") as HTMLElement).textContent =
             `${data.key} · ${data.mime} · ${formatBytes(data.size_bytes)}`;
           dlgPrivPreview.showModal();
-        } catch (e: any) {
-          showToast("error", e?.message ?? String(e));
+        } catch (e: unknown) {
+          showToast("error", errorMessage(e));
         }
       });
       acts.appendChild(btnImg);
@@ -4475,8 +4507,8 @@ function renderPrivateFilesList() {
             "info",
             `PDF ${info.key}: ${info.pdf_version} · ~${info.estimated_pages} pág. · ${formatBytes(info.size_bytes)} (abierto en visor seguro).`
           );
-        } catch (e: any) {
-          showToast("error", e?.message ?? String(e));
+        } catch (e: unknown) {
+          showToast("error", errorMessage(e));
         }
       });
       acts.appendChild(btnPdf);
@@ -4499,8 +4531,8 @@ function renderPrivateFilesList() {
         });
         showToast("success", `Archivo renombrado a «${nextKey.trim()}».`);
         await refreshDataModal();
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
+      } catch (e: unknown) {
+        showToast("error", errorMessage(e));
       }
     });
     acts.appendChild(btnRen);
@@ -4523,8 +4555,8 @@ function renderPrivateFilesList() {
           // ignore clipboard errors
         }
         showToast("info", `SHA-256 (${res.key}): ${res.sha256.slice(0, 16)}… (copiado)`);
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
+      } catch (e: unknown) {
+        showToast("error", errorMessage(e));
       }
     });
     acts.appendChild(btnSha);
@@ -4541,8 +4573,8 @@ function renderPrivateFilesList() {
           key: pf.key,
         });
         if (ok) showToast("success", `Archivo '${pf.key}' exportado.`);
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
+      } catch (e: unknown) {
+        showToast("error", errorMessage(e));
       }
     });
 
@@ -4562,8 +4594,8 @@ function renderPrivateFilesList() {
         selectedPrivateFileKeys.delete(pf.key);
         showToast("info", `Archivo '${pf.key}' movido a la papelera (recuperable por 7 días).`);
         await refreshDataModal();
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
+      } catch (e: unknown) {
+        showToast("error", errorMessage(e));
       }
     });
 
@@ -4647,8 +4679,8 @@ function renderDbBackupsList() {
         showToast("success", `Base '${b.db_alias}' restaurada desde ${b.file_name}.`);
         await openApp(modId, pid, false);
         await refreshDataModal();
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
+      } catch (e: unknown) {
+        showToast("error", errorMessage(e));
       }
     });
     li.append(txt, btn);
@@ -4679,8 +4711,8 @@ document.getElementById("btn-quick-check-db")?.addEventListener("click", async (
       .map((r) => `${r.db_alias} (v${r.user_version}): ${r.ok ? "OK ✓" : r.messages.join("; ")}`)
       .join(" | ");
     showToast(allOk ? "success" : "error", `PRAGMA quick_check → ${summary}`);
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -4695,8 +4727,8 @@ document.getElementById("btn-export-profile-cfg")?.addEventListener("click", asy
     if (saved) {
       showToast("success", "Configuración y plantillas del perfil exportadas (sin base de datos).");
     }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -4901,378 +4933,6 @@ async function refreshDataModal() {
   renderSessionExportsList();
 }
 
-async function openExchangePowerboxModal(opts: {
-  targetModuleId: string;
-  targetProfileId: string;
-  schema: string;
-  reason?: string;
-  availableSchemas?: string[];
-}): Promise<{ linked: boolean; link_id?: string }> {
-  const dlg = document.getElementById("exchange-link-dialog") as HTMLDialogElement | null;
-  if (!dlg) return { linked: false };
-
-  const descEl = document.getElementById("exchange-link-desc") as HTMLElement;
-  const reasonEl = document.getElementById("exchange-link-reason") as HTMLElement;
-  const schemaRow = document.getElementById("exchange-link-schema-row") as HTMLElement;
-  const schemaSelect = document.getElementById("exchange-link-schema-select") as HTMLSelectElement;
-  const listEl = document.getElementById("exchange-providers-list") as HTMLElement;
-  const warnBox = document.getElementById("exchange-l2n-warning") as HTMLElement;
-  const warnText = document.getElementById("exchange-l2n-text") as HTMLElement;
-  const ackChk = document.getElementById("exchange-ack-l2n") as HTMLInputElement;
-  const btnCancel = document.getElementById("btn-exchange-link-cancel") as HTMLButtonElement;
-  const btnConfirm = document.getElementById("btn-exchange-link-confirm") as HTMLButtonElement;
-
-  const targetMod = modules.find((m) => m.module_id === opts.targetModuleId);
-  const targetName = targetMod?.name ?? opts.targetModuleId;
-  const targetProfLabel =
-    targetMod?.profiles?.[opts.targetProfileId]?.label ?? opts.targetProfileId;
-
-  let currentSchema = opts.schema;
-  let candidates: ExchangeProviderCandidate[] = [];
-  let selectedIdx = -1;
-
-  if (opts.availableSchemas && opts.availableSchemas.length > 1) {
-    schemaSelect.replaceChildren();
-    for (const s of opts.availableSchemas) {
-      const o = document.createElement("option");
-      o.value = s;
-      o.textContent = s;
-      o.selected = s === currentSchema;
-      schemaSelect.appendChild(o);
-    }
-    schemaRow.hidden = false;
-  } else {
-    schemaRow.hidden = true;
-  }
-
-  if (opts.reason) {
-    reasonEl.textContent = `Motivo informado por la app: «${opts.reason}»`;
-    reasonEl.hidden = false;
-  } else {
-    reasonEl.hidden = true;
-  }
-
-  const syncConfirmState = () => {
-    const sel = selectedIdx >= 0 ? candidates[selectedIdx] : null;
-    if (!sel) {
-      warnBox.hidden = true;
-      btnConfirm.disabled = true;
-      return;
-    }
-    if (sel.local_to_net_risk) {
-      warnText.textContent = `«${targetName}» tiene acceso a red (${sel.target_net_hosts.join(", ") || "HTTPS"}) y va a poder leer datos de «${sel.source_module_name}», que es 100% local.`;
-      warnBox.hidden = false;
-      btnConfirm.disabled = !ackChk.checked;
-    } else {
-      warnBox.hidden = true;
-      btnConfirm.disabled = false;
-    }
-  };
-
-  const loadCandidates = async () => {
-    descEl.textContent = `«${targetName}» (perfil ${targetProfLabel}) solicita leer en solo lectura una fuente compatible con «${currentSchema}». Elegí qué aplicación querés conectar:`;
-    listEl.replaceChildren();
-    selectedIdx = -1;
-    ackChk.checked = false;
-    warnBox.hidden = true;
-    btnConfirm.disabled = true;
-
-    try {
-      candidates = await invoke<ExchangeProviderCandidate[]>(
-        "exchange_list_providers_for_schema",
-        {
-          schema: currentSchema,
-          targetModuleId: opts.targetModuleId,
-          targetProfileId: opts.targetProfileId,
-        }
-      );
-    } catch {
-      candidates = [];
-    }
-
-    if (candidates.length === 0) {
-      const empty = document.createElement("p");
-      empty.className = "muted";
-      empty.textContent = `No tenés ninguna aplicación instalada que publique fuentes compatibles con «${currentSchema}».`;
-      listEl.appendChild(empty);
-      return;
-    }
-
-    candidates.forEach((c, idx) => {
-      const label = document.createElement("label");
-      label.className = "exchange-provider-card";
-      const radio = document.createElement("input");
-      radio.type = "radio";
-      radio.name = "exchange-provider-choice";
-      radio.value = String(idx);
-      radio.addEventListener("change", () => {
-        selectedIdx = idx;
-        ackChk.checked = false;
-        syncConfirmState();
-      });
-
-      const body = document.createElement("div");
-      body.className = "exchange-provider-body";
-      const head = document.createElement("strong");
-      head.textContent = `${c.source_module_name} (${c.source_profile_label}) · fuente «${c.feed_id}»`;
-      body.appendChild(head);
-
-      if (c.description) {
-        const d = document.createElement("span");
-        d.className = "muted";
-        d.textContent = c.description;
-        body.appendChild(d);
-      }
-
-      const cols = document.createElement("span");
-      cols.className = "muted";
-      cols.style.fontSize = "0.8rem";
-      cols.textContent = `Columnas compartidas (solo lectura): ${c.columns.join(", ")}`;
-      body.appendChild(cols);
-
-      const badges = document.createElement("div");
-      badges.className = "exchange-badges";
-      const ro = document.createElement("span");
-      ro.className = "badge";
-      ro.textContent = "✓ Solo lectura";
-      badges.appendChild(ro);
-      if (c.cross_profile) {
-        const cp = document.createElement("span");
-        cp.className = "badge badge-warn";
-        cp.textContent = `⚠ Cruce de perfiles (${c.source_profile_label} → ${targetProfLabel})`;
-        badges.appendChild(cp);
-      }
-      if (c.local_to_net_risk) {
-        const rn = document.createElement("span");
-        rn.className = "badge badge-danger";
-        rn.textContent = "⚠ Local → App con red";
-        badges.appendChild(rn);
-      }
-      body.appendChild(badges);
-
-      label.append(radio, body);
-      listEl.appendChild(label);
-    });
-  };
-
-  await loadCandidates();
-
-  return new Promise<{ linked: boolean; link_id?: string }>((resolve) => {
-    let settled = false;
-    const finish = (outcome: { linked: boolean; link_id?: string }) => {
-      if (settled) return;
-      settled = true;
-      schemaSelect.onchange = null;
-      ackChk.onchange = null;
-      btnCancel.onclick = null;
-      btnConfirm.onclick = null;
-      if (dlg.open) dlg.close();
-      resolve(outcome);
-    };
-
-    schemaSelect.onchange = () => {
-      currentSchema = schemaSelect.value;
-      void loadCandidates();
-    };
-    ackChk.onchange = () => syncConfirmState();
-    btnCancel.onclick = () => finish({ linked: false });
-    dlg.addEventListener("cancel", () => finish({ linked: false }), { once: true });
-    dlg.addEventListener("close", () => finish({ linked: false }), { once: true });
-
-    btnConfirm.onclick = async () => {
-      const sel = selectedIdx >= 0 ? candidates[selectedIdx] : null;
-      if (!sel) return;
-      if (sel.local_to_net_risk && !ackChk.checked) return;
-      btnConfirm.disabled = true;
-      try {
-        const created = await invoke<{ link_id: string }>("exchange_create_link", {
-          sourceModuleId: sel.source_module_id,
-          sourceProfileId: sel.source_profile_id,
-          feedId: sel.feed_id,
-          targetModuleId: opts.targetModuleId,
-          targetProfileId: opts.targetProfileId,
-          acknowledgeLocalToNet: sel.local_to_net_risk ? ackChk.checked : false,
-        });
-        showToast(
-          "success",
-          `Fuente «${sel.feed_id}» de ${sel.source_module_name} conectada en solo lectura.`
-        );
-        if (dlgSettings.open) {
-          void renderExchangeLinksSection();
-        }
-        finish({ linked: true, link_id: created.link_id });
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
-        syncConfirmState();
-      }
-    };
-
-    dlg.showModal();
-  });
-}
-
-async function renderExchangeLinksSection() {
-  const listEl = document.getElementById("exchange-links-list") as HTMLUListElement | null;
-  const btnConnect = document.getElementById(
-    "btn-exchange-connect-manual"
-  ) as HTMLButtonElement | null;
-  if (!listEl) return;
-
-  const activeMod = getActiveModuleRecord();
-  const consumes = activeMod?.granted_scopes.exchange?.consumes ?? [];
-  if (btnConnect) {
-    btnConnect.hidden = !(activeModuleId && consumes.length > 0);
-  }
-
-  let links: ExchangeLinkSummary[] = [];
-  try {
-    links = await invoke<ExchangeLinkSummary[]>("exchange_list_links");
-  } catch {
-    links = [];
-  }
-
-  listEl.replaceChildren();
-  if (links.length === 0) {
-    const li = document.createElement("li");
-    li.className = "muted";
-    li.textContent = "Todavía no hay vínculos activos entre aplicaciones.";
-    listEl.appendChild(li);
-    await renderExchangeAuditBox();
-    return;
-  }
-
-  for (const l of links) {
-    const li = document.createElement("li");
-    li.className = "profile-item";
-
-    const info = document.createElement("div");
-    info.className = "stack";
-    info.style.gap = "0.2rem";
-
-    const flow = document.createElement("span");
-    flow.className = "exchange-link-flow";
-    flow.textContent = `${l.source_module_name} (${l.source_profile_label}) ──[${l.feed_id} · ${l.schema}]──▶ ${l.target_module_name} (${l.target_profile_label})`;
-    info.appendChild(flow);
-
-    if (l.columns.length > 0) {
-      const cols = document.createElement("span");
-      cols.className = "muted";
-      cols.style.fontSize = "0.8rem";
-      cols.textContent = `Columnas: ${l.columns.join(", ")}`;
-      info.appendChild(cols);
-    }
-
-    const badges = document.createElement("div");
-    badges.className = "exchange-badges";
-    const statusBadge = document.createElement("span");
-    statusBadge.className = l.status === "paused" ? "badge badge-warn" : "badge";
-    statusBadge.textContent = l.status === "paused" ? "⏸ Pausado" : "✓ Solo lectura";
-    badges.appendChild(statusBadge);
-    if (l.cross_profile) {
-      const cp = document.createElement("span");
-      cp.className = "badge badge-warn";
-      cp.textContent = "⚠ Cruce de perfiles";
-      badges.appendChild(cp);
-    }
-    if (l.local_to_net_risk) {
-      const rn = document.createElement("span");
-      rn.className = "badge badge-danger";
-      rn.textContent = "⚠ App con red";
-      badges.appendChild(rn);
-    }
-    info.appendChild(badges);
-
-    const actions = document.createElement("div");
-    actions.className = "inline-actions";
-
-    const btnToggle = document.createElement("button");
-    btnToggle.type = "button";
-    btnToggle.className = "btn btn-sm";
-    btnToggle.textContent = l.status === "paused" ? "Reactivar" : "Pausar";
-    btnToggle.addEventListener("click", async () => {
-      const nextStatus = l.status === "paused" ? "active" : "paused";
-      try {
-        await invoke("exchange_set_link_status", { linkId: l.link_id, status: nextStatus });
-        showToast(
-          "info",
-          nextStatus === "paused" ? "Vínculo pausado." : "Vínculo reactivado."
-        );
-        await renderExchangeLinksSection();
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
-      }
-    });
-
-    const btnRevoke = document.createElement("button");
-    btnRevoke.type = "button";
-    btnRevoke.className = "btn btn-sm btn-danger";
-    btnRevoke.textContent = "Revocar";
-    btnRevoke.addEventListener("click", async () => {
-      try {
-        await invoke("exchange_revoke_link", { linkId: l.link_id });
-        showToast("info", "Vínculo revocado de forma inmediata.");
-        await renderExchangeLinksSection();
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
-      }
-    });
-
-    actions.append(btnToggle, btnRevoke);
-    li.append(info, actions);
-    listEl.appendChild(li);
-  }
-
-  await renderExchangeAuditBox();
-}
-
-async function renderExchangeAuditBox() {
-  const box = document.getElementById("exchange-audit-list") as HTMLElement | null;
-  if (!box) return;
-  let entries: ExchangeAuditEntry[] = [];
-  try {
-    entries = await invoke<ExchangeAuditEntry[]>("exchange_get_audit", { limit: 100 });
-  } catch {
-    entries = [];
-  }
-  box.replaceChildren();
-  if (entries.length === 0) {
-    const p = document.createElement("p");
-    p.className = "muted";
-    p.textContent = "Sin consultas entre aplicaciones registradas todavía.";
-    box.appendChild(p);
-    return;
-  }
-  for (const e of entries) {
-    const row = document.createElement("div");
-    row.className = "audit-row";
-    const statusSym = e.outcome === "ok" ? "✓" : "✗";
-    row.textContent = `${e.timestamp.slice(0, 19).replace("T", " ")} · ${e.source_label} → ${e.target_label} [${e.schema}] · ${statusSym} ${e.outcome} · ${e.row_count} fila(s) (${e.duration_ms} ms)`;
-    box.appendChild(row);
-  }
-}
-
-document.getElementById("btn-clear-exchange-audit")?.addEventListener("click", async () => {
-  try {
-    await invoke("exchange_clear_audit");
-    await renderExchangeAuditBox();
-    showToast("info", "Historial de auditoría de intercambios limpiado.");
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
-  }
-});
-
-document.getElementById("btn-exchange-connect-manual")?.addEventListener("click", async () => {
-  if (!activeModuleId) return;
-  const consumes = getActiveModuleRecord()?.granted_scopes.exchange?.consumes ?? [];
-  if (consumes.length === 0) return;
-  await openExchangePowerboxModal({
-    targetModuleId: activeModuleId,
-    targetProfileId: activeProfileId,
-    schema: consumes[0],
-    availableSchemas: consumes,
-  });
-});
-
 document.getElementById("btn-reminder-backup-now")?.addEventListener("click", () => {
   void openSettingsModal("data");
 });
@@ -5303,8 +4963,8 @@ document.getElementById("btn-optimize-db")?.addEventListener("click", async () =
       `Bases optimizadas (${res.databases.join(", ") || "ninguna"}). Espacio liberado: ${formatBytes(res.freed_bytes)}.`
     );
     await refreshDataModal();
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -5326,8 +4986,8 @@ document.getElementById("btn-run-autobackup-now")?.addEventListener("click", asy
     await refreshModules();
     elBackupReminderBanner.hidden = true;
     showToast("success", "Respaldo automático rotativo completado.");
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -5360,8 +5020,8 @@ function renderBackupInspectionBox(path: string, insp: BackupInspection) {
           passphrase: pass,
         });
         renderBackupInspectionBox(pendingBackupInspectPath, nextInsp);
-      } catch (e: any) {
-        showToast("error", e?.message ?? String(e));
+      } catch (e: unknown) {
+        showToast("error", errorMessage(e));
       }
     });
     box.append(p, btnUnlock);
@@ -5474,8 +5134,8 @@ function renderBackupInspectionBox(path: string, insp: BackupInspection) {
         showToast("success", `Respaldo restaurado en el perfil '${res.profile_id}'.`);
         dlgSettings.close();
         await openApp(modId, res.profile_id, false);
-      } catch (e: any) {
-        const msg = e?.message ?? String(e);
+      } catch (e: unknown) {
+        const msg = errorMessage(e);
         renderBackupErrorWizard(msg);
         showToast("error", msg);
       }
@@ -5544,8 +5204,8 @@ document.getElementById("btn-inspect-backup")?.addEventListener("click", async (
     });
     if (!res) return;
     renderBackupInspectionBox(res[0], res[1]);
-  } catch (e: any) {
-    const msg = e?.message ?? String(e);
+  } catch (e: unknown) {
+    const msg = errorMessage(e);
     renderBackupErrorWizard(msg);
     showToast("error", msg);
   }
@@ -5710,8 +5370,8 @@ document.getElementById("btn-clear-audit")?.addEventListener("click", async () =
     lastAuditSnapshot = [];
     renderAuditEntries("");
     showToast("info", "Historial de auditoría de red limpiado.");
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -5761,8 +5421,8 @@ document.getElementById("btn-run-net-diag")?.addEventListener("click", async () 
     } else if (lanOut) {
       lanOut.hidden = true;
     }
-  } catch (e: any) {
-    out.textContent = e?.message ?? String(e);
+  } catch (e: unknown) {
+    out.textContent = errorMessage(e);
   }
 });
 
@@ -5888,8 +5548,8 @@ async function openSettingsModal(
               : `Carpeta '${f.display_name}' habilitada según manifiesto.`
           );
           await openSettingsModal("config");
-        } catch (e: any) {
-          showToast("error", e?.message ?? String(e));
+        } catch (e: unknown) {
+          showToast("error", errorMessage(e));
         }
       });
       roLbl.append(roChk, document.createTextNode("Solo lectura"));
@@ -5908,8 +5568,8 @@ async function openSettingsModal(
               profileId: activeProfileId,
               folderId: f.folder_id,
             });
-          } catch (e: any) {
-            showToast("error", e?.message ?? String(e));
+          } catch (e: unknown) {
+            showToast("error", errorMessage(e));
           }
         });
         acts.appendChild(btnOpenDir);
@@ -5955,8 +5615,8 @@ async function openSettingsModal(
                 `${found.length} archivo(s) nuevo(s) en '${f.display_name}': ${preview}`
               );
             }
-          } catch (e: any) {
-            showToast("error", e?.message ?? String(e));
+          } catch (e: unknown) {
+            showToast("error", errorMessage(e));
           }
         });
         acts.appendChild(btnWatchScan);
@@ -5978,8 +5638,8 @@ async function openSettingsModal(
           });
           showToast("success", "Etiqueta de carpeta actualizada.");
           await openSettingsModal();
-        } catch (e: any) {
-          showToast("error", e?.message ?? String(e));
+        } catch (e: unknown) {
+          showToast("error", errorMessage(e));
         }
       });
       acts.appendChild(btnRenDir);
@@ -6116,8 +5776,8 @@ async function openSettingsModal(
           inp.value = "";
           statusBadge.textContent = "Configurada ✓";
           showToast("success", `Credencial '${name}' guardada en el llavero.`);
-        } catch (e: any) {
-          showToast("error", e?.message ?? String(e));
+        } catch (e: unknown) {
+          showToast("error", errorMessage(e));
         }
       });
       const btnTest = document.createElement("button");
@@ -6152,8 +5812,8 @@ async function openSettingsModal(
           });
           statusBadge.textContent = "Sin configurar";
           showToast("info", `Credencial '${name}' eliminada.`);
-        } catch (e: any) {
-          showToast("error", e?.message ?? String(e));
+        } catch (e: unknown) {
+          showToast("error", errorMessage(e));
         }
       });
       // Fase 8 #389: Credential custom note & expiration reminder
@@ -6189,8 +5849,8 @@ async function openSettingsModal(
           });
           showToast("success", `Nota de credencial '${name}' actualizada.`);
           await openSettingsModal("config");
-        } catch (e: any) {
-          showToast("error", e?.message ?? String(e));
+        } catch (e: unknown) {
+          showToast("error", errorMessage(e));
         }
       });
       row.append(lbl, statusBadge, inp, btnSave, btnTest, btnNote, btnDel);
@@ -6285,8 +5945,8 @@ document.getElementById("btn-export-private-zip")?.addEventListener("click", asy
     if (count > 0) {
       showToast("success", `${count} archivo(s) privados exportados en .zip.`);
     }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -6344,8 +6004,8 @@ document.getElementById("btn-create-backup")?.addEventListener("click", async ()
           : `Copia .appbackup guardada${writeSha256 ? " (+ .sha256)" : ""}.`
       );
     }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -6403,8 +6063,8 @@ document.getElementById("btn-bootstrap-start")?.addEventListener("click", async 
       dlgBootstrap.close();
       showToast("success", "Entorno Python listo para usar sin conexión.");
     }
-  } catch (e: any) {
-    txt.textContent = `Error: ${e?.message ?? e}. Podés reintentar.`;
+  } catch (e: unknown) {
+    txt.textContent = `Error: ${errorMessage(e)}. Podés reintentar.`;
   }
 });
 
@@ -6454,8 +6114,8 @@ document.getElementById("btn-history-diag")?.addEventListener("click", () => {
 document.getElementById("btn-history-logs")?.addEventListener("click", async () => {
   try {
     await invoke("open_logs_folder");
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -6471,8 +6131,8 @@ elBtnOfflineToggle.addEventListener("click", async () => {
         ? "Modo sin conexión activado: se bloquean peticiones salientes y se usa caché."
         : "Modo en línea restaurado."
     );
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -6512,8 +6172,8 @@ document.getElementById("btn-verify-registry-file")?.addEventListener("click", a
       out.appendChild(row);
     }
     showToast("success", "Catálogo registry.json verificado criptográficamente.");
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -6585,8 +6245,8 @@ const commandPalette = bindCommandPalette(
         });
       });
       // Fase 3 #107 + Fase 6 #257: Dynamic palette_actions (with quick-argument support `> token arg`)
-      if (Array.isArray((activeSchema as any).palette_actions)) {
-        for (const pa of (activeSchema as any).palette_actions) {
+      if (Array.isArray(activeSchema.palette_actions)) {
+        for (const pa of activeSchema.palette_actions) {
           if (!pa?.action || !pa?.label) continue;
           cmds.push({
             id: `modact:${activeModuleId}:${pa.action}`,
@@ -6850,8 +6510,8 @@ const commandPalette = bindCommandPalette(
               "success",
               `${res.optimized} base(s) SQLite optimizada(s) · Ahorrado: ${formatBytes(res.bytes_saved ?? 0)}.`
             );
-          } catch (e: any) {
-            showToast("error", e?.message ?? String(e));
+          } catch (e: unknown) {
+            showToast("error", errorMessage(e));
           }
         },
       },
@@ -6869,8 +6529,8 @@ const commandPalette = bindCommandPalette(
           }
           try {
             await invoke("reveal_in_explorer", { path: last.path });
-          } catch (e: any) {
-            showToast("error", e?.message ?? String(e));
+          } catch (e: unknown) {
+            showToast("error", errorMessage(e));
           }
         },
       },
@@ -7015,8 +6675,8 @@ async function loadLocalDevDirectory() {
     if (dlgHostPrefs.open) dlgHostPrefs.close();
     showToast("success", `Carpeta dev cargada: ${rec.name}. Presioná Ctrl+R para recargar.`);
     await openApp(rec.module_id, "default", false);
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 }
 
@@ -7030,8 +6690,8 @@ async function reloadActiveLocalDevDir() {
     await refreshModules();
     await openApp(rec.module_id, activeProfileId, false);
     showToast("success", `Módulo local '${rec.name}' recargado (Ctrl+R).`);
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 }
 
@@ -7292,8 +6952,8 @@ async function renderHostPrefsDynamicPanels() {
             "success",
             `Sidecar '${sc.name}' respondió en ${res.latency_ms} ms: ${JSON.stringify(res.response)}`
           );
-        } catch (e: any) {
-          showToast("error", `Error al probar '${sc.name}': ${e?.message ?? String(e)}`);
+        } catch (e: unknown) {
+          showToast("error", `Error al probar '${sc.name}': ${errorMessage(e)}`);
         }
       });
       const btn = document.createElement("button");
@@ -7351,8 +7011,8 @@ async function refreshHostLogViewer() {
                 `${e.ts ? e.ts.slice(11, 19) : "--:--:--"} [${(e.level ?? "info").toUpperCase()}] (${e.component ?? "host"}) ${e.message ?? ""}`
             )
             .join("\n");
-  } catch (e: any) {
-    viewer.textContent = `No se pudo leer host.log: ${e?.message ?? String(e)}`;
+  } catch (e: unknown) {
+    viewer.textContent = `No se pudo leer host.log: ${errorMessage(e)}`;
   }
 }
 
@@ -7461,8 +7121,8 @@ document.getElementById("btn-open-dev-console-pref")?.addEventListener("click", 
 document.getElementById("btn-open-logs-pref")?.addEventListener("click", async () => {
   try {
     await invoke("open_logs_folder");
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 document.getElementById("btn-register-sidecar")?.addEventListener("click", async () => {
@@ -7483,8 +7143,8 @@ document.getElementById("btn-register-sidecar")?.addEventListener("click", async
     (document.getElementById("sidecar-name-in") as HTMLInputElement).value = "";
     showToast("success", `Sidecar '${added.name}' registrado con SHA-256 verificado.`);
     await renderHostPrefsDynamicPanels();
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 document.getElementById("btn-check-updates")?.addEventListener("click", async () => {
@@ -7503,8 +7163,8 @@ document.getElementById("btn-check-updates")?.addEventListener("click", async ()
     void invoke("set_tray_update_available", {
       latestVersion: info.update_available ? info.latest_version : null,
     }).catch(() => {});
-  } catch (e: any) {
-    out.textContent = e?.message ?? String(e);
+  } catch (e: unknown) {
+    out.textContent = errorMessage(e);
   }
 });
 
@@ -7655,356 +7315,9 @@ document.getElementById("btn-save-host-prefs")?.addEventListener("click", async 
     if (hostSettings.prewarm_worker) proxy.prewarmIdleWorker();
     dlgHostPrefs.close();
     showToast("success", "Preferencias guardadas.");
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
-});
-
-// Fase 2 #78: Quick Typst snippets insertion buttons
-const TYPST_SNIPPETS: Record<string, string> = {
-  table:
-    '\n#table(\n  columns: (1fr, auto, auto),\n  table.header([Concepto], [Cant.], [Importe]),\n  ..data.at("rows", default: ()).flatten().map(c => [#c])\n)\n',
-  total:
-    '\n#align(right)[#text(size: 12pt, weight: "bold")[TOTAL: #data.at("total", default: "$ 0,00")]]\n',
-  date: '\nFecha: #datetime.today().display("[day]/[month]/[year]")\n',
-  logo: '\n#if meta.branding.logo_file != none [#image("/_assets/" + meta.branding.logo_file, height: 12mm)]\n',
-};
-
-document.querySelectorAll<HTMLButtonElement>("[data-tpl-snippet]").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const key = btn.dataset.tplSnippet ?? "";
-    const snippet = TYPST_SNIPPETS[key];
-    const ta = document.getElementById("tpl-source-input") as HTMLTextAreaElement | null;
-    if (!snippet || !ta) return;
-    const pos = ta.selectionStart ?? ta.value.length;
-    ta.value = `${ta.value.slice(0, pos)}${snippet}${ta.value.slice(pos)}`;
-    ta.focus();
-    ta.setSelectionRange(pos + snippet.length, pos + snippet.length);
-    void renderLiveTemplateDraftPreview();
-  });
-});
-
-document.getElementById("tpl-sample-data")?.addEventListener("input", () => {
-  if (tplDebounceTimer) clearTimeout(tplDebounceTimer);
-  tplDebounceTimer = setTimeout(() => {
-    void renderLiveTemplateDraftPreview();
-  }, 450);
-});
-
-async function renderLiveTemplateDraftPreview() {
-  if (!activeModuleId) return;
-  const ta = document.getElementById("tpl-source-input") as HTMLTextAreaElement;
-  const src = ta.value;
-  if (!src.trim()) {
-    tplDraftPreviewRenderer.clear();
-    elTplLiveError.hidden = true;
-    return;
-  }
-  // Fase 2 #79: Parse editable sample_data JSON for live template testing
-  let sampleData: unknown = null;
-  const sampleRaw = (
-    document.getElementById("tpl-sample-data") as HTMLTextAreaElement | null
-  )?.value.trim();
-  if (sampleRaw) {
-    try {
-      sampleData = JSON.parse(sampleRaw);
-    } catch (jsonErr: any) {
-      elTplLiveError.textContent = `sample_data JSON inválido: ${jsonErr?.message ?? jsonErr}`;
-      elTplLiveError.hidden = false;
-      return;
-    }
-  }
-  // Fase 1 #30: Non-flicker compiling state on live template draft preview
-  elTplLivePreview.classList.add("is-compiling");
-  try {
-    const res = await invoke<{ page_count: number; pages: PreviewPage[]; compile_ms?: number }>(
-      "preview_typst_draft",
-      {
-        moduleId: activeModuleId,
-        profileId: activeProfileId,
-        source: src,
-        sampleData,
-      }
-    );
-    elTplLiveError.hidden = true;
-    tplDraftPreviewRenderer.renderPages(res.pages, res.page_count);
-    // Fase 9 #426: Show live Typst compile duration in Template Manager
-    const compileBadge = document.getElementById("tpl-compile-time-badge");
-    if (compileBadge && typeof res.compile_ms === "number") {
-      compileBadge.textContent = `Compilado en ${res.compile_ms} ms`;
-      compileBadge.hidden = false;
-    }
-  } catch (e: any) {
-    const msg = e?.message ?? String(e);
-    elTplLiveError.textContent = msg;
-    elTplLiveError.hidden = false;
-    // Fase 2 #77: Jump cursor to exact error line/column returned by Typst compiler
-    const m = msg.match(/Línea\s+(\d+),\s+col\s+(\d+)/i);
-    if (m) {
-      const targetLine = Math.max(1, Number(m[1]));
-      const targetCol = Math.max(1, Number(m[2]));
-      const lines = src.split("\n");
-      let offset = 0;
-      for (let i = 0; i < Math.min(targetLine - 1, lines.length); i++) {
-        offset += lines[i].length + 1;
-      }
-      offset = Math.min(src.length, offset + targetCol - 1);
-      ta.focus();
-      ta.setSelectionRange(offset, Math.min(src.length, offset + 12));
-    }
-  } finally {
-    elTplLivePreview.classList.remove("is-compiling");
-  }
-}
-
-document.getElementById("tpl-source-input")?.addEventListener("input", () => {
-  if (tplDebounceTimer) clearTimeout(tplDebounceTimer);
-  tplDebounceTimer = setTimeout(() => {
-    void renderLiveTemplateDraftPreview();
-  }, 400);
-});
-
-dlgTemplates.addEventListener("close", () => {
-  tplDraftPreviewRenderer.clear();
-  elTplLiveError.hidden = true;
-});
-
-async function openTemplatesModal() {
-  if (!activeModuleId) return;
-  const listEl = document.getElementById("templates-list") as HTMLElement;
-  const pkgsEl = document.getElementById("typst-packages-list") as HTMLElement;
-  const nameIn = document.getElementById("tpl-name-input") as HTMLInputElement;
-  const srcIn = document.getElementById("tpl-source-input") as HTMLTextAreaElement;
-
-  const [templates, pkgs] = await Promise.all([
-    invoke<TypstTemplateInfo[]>("list_typst_templates", {
-      moduleId: activeModuleId,
-      profileId: activeProfileId,
-    }),
-    invoke<VerifiedTypstPackageStatus[]>("list_typst_packages_detailed"),
-  ]);
-
-  listEl.replaceChildren();
-  for (const tpl of templates) {
-    const li = document.createElement("li");
-    li.className = "profile-row";
-    const lbl = document.createElement("span");
-    lbl.textContent = tpl.builtin ? `${tpl.id} (integrada)` : `${tpl.id} (${tpl.size_bytes} B)`;
-    const acts = document.createElement("div");
-    acts.className = "inline-actions";
-    if (tpl.builtin) {
-      // #55 Clone built-in template source into editor
-      const btnClone = document.createElement("button");
-      btnClone.type = "button";
-      btnClone.className = "btn btn-sm";
-      btnClone.textContent = "Duplicar";
-      btnClone.addEventListener("click", async () => {
-        try {
-          const src = await invoke<string>("get_builtin_typst_template", { templateId: tpl.id });
-          const base = tpl.id.replace(/^@platform\//, "").replace(/:.*$/, "");
-          nameIn.value = `mi-${base}`;
-          srcIn.value = src;
-          await renderLiveTemplateDraftPreview();
-        } catch (e: any) {
-          showToast("error", e?.message ?? String(e));
-        }
-      });
-      acts.appendChild(btnClone);
-    } else {
-      const btnEdit = document.createElement("button");
-      btnEdit.type = "button";
-      btnEdit.className = "btn btn-sm";
-      btnEdit.textContent = "Editar";
-      btnEdit.addEventListener("click", async () => {
-        if (!activeModuleId) return;
-        const src = await invoke<string>("read_typst_template", {
-          moduleId: activeModuleId,
-          profileId: activeProfileId,
-          name: tpl.name,
-        });
-        nameIn.value = tpl.name;
-        srcIn.value = src;
-        await renderLiveTemplateDraftPreview();
-      });
-      const btnDel = document.createElement("button");
-      btnDel.type = "button";
-      btnDel.className = "btn btn-sm btn-danger";
-      btnDel.textContent = "Borrar";
-      btnDel.addEventListener("click", async () => {
-        if (!activeModuleId) return;
-        await invoke("delete_typst_template", {
-          moduleId: activeModuleId,
-          profileId: activeProfileId,
-          name: tpl.name,
-        });
-        showToast("info", `Plantilla '${tpl.id}' eliminada.`);
-        await openTemplatesModal();
-      });
-      acts.append(btnEdit, btnDel);
-    }
-    li.append(lbl, acts);
-    listEl.appendChild(li);
-  }
-
-  // #60 Detailed SHA-256 verification status for @preview/* packages
-  pkgsEl.replaceChildren();
-  if (pkgs.length === 0) {
-    const li = document.createElement("li");
-    li.className = "muted";
-    li.textContent = "Sin paquetes @preview/* importados. Usá 'Importar paquete (.zip)'.";
-    pkgsEl.appendChild(li);
-  } else {
-    for (const pk of pkgs) {
-      const li = document.createElement("li");
-      li.className = "profile-row";
-      li.textContent = `${pk.spec} · ${pk.file_count} archivo(s) · ${pk.verified ? "SHA-256 OK ✓" : "Hash alterado ⚠"}`;
-      pkgsEl.appendChild(li);
-    }
-  }
-
-  if (!dlgTemplates.open) dlgTemplates.showModal();
-}
-
-document.getElementById("btn-import-typst-pkg")?.addEventListener("click", async () => {
-  try {
-    const imported = await invoke<VerifiedTypstPackageStatus | null>("import_typst_package_dialog");
-    if (!imported) return;
-    showToast("success", `Paquete ${imported.spec} importado y verificado por SHA-256.`);
-    await openTemplatesModal();
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
-  }
-});
-
-elBtnTemplates.addEventListener("click", () => {
-  void openTemplatesModal();
-});
-
-async function refreshTemplateHistoryUi(name: string) {
-  const bar = document.getElementById("tpl-history-bar") as HTMLElement | null;
-  const sel = document.getElementById("tpl-history-select") as HTMLSelectElement | null;
-  if (!bar || !sel || !activeModuleId || !name.trim()) {
-    if (bar) bar.hidden = true;
-    return;
-  }
-  try {
-    const versions = await invoke<
-      Array<{ version_id: string; saved_at: string; size_bytes: number }>
-    >("list_template_history_cmd", {
-      moduleId: activeModuleId,
-      profileId: activeProfileId,
-      name: name.trim(),
-    });
-    sel.replaceChildren();
-    if (versions.length === 0) {
-      bar.hidden = true;
-      return;
-    }
-    for (const v of versions) {
-      const opt = document.createElement("option");
-      opt.value = v.version_id;
-      opt.textContent = `${v.saved_at.slice(0, 19).replace("T", " ")} (${formatBytes(v.size_bytes)})`;
-      sel.appendChild(opt);
-    }
-    bar.hidden = false;
-  } catch {
-    bar.hidden = true;
-  }
-}
-
-document.getElementById("btn-tpl-import")?.addEventListener("click", async () => {
-  if (!activeModuleId) return;
-  try {
-    const imported = await invoke<TypstTemplateInfo | null>("import_typst_template_dialog", {
-      moduleId: activeModuleId,
-      profileId: activeProfileId,
-    });
-    if (!imported) return;
-    showToast("success", `Plantilla '${imported.name}.typ' importada.`);
-    await openTemplatesModal();
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
-  }
-});
-
-document.getElementById("btn-tpl-export")?.addEventListener("click", async () => {
-  if (!activeModuleId) return;
-  const name = (document.getElementById("tpl-name-input") as HTMLInputElement).value.trim();
-  if (!name) {
-    showToast("warning", "Seleccioná o guardá una plantilla antes de exportar.");
-    return;
-  }
-  try {
-    const saved = await invoke<boolean>("export_typst_template_dialog", {
-      moduleId: activeModuleId,
-      profileId: activeProfileId,
-      name,
-    });
-    if (saved) showToast("success", `Plantilla '${name}.typ' exportada.`);
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
-  }
-});
-
-document.getElementById("btn-tpl-restore-ver")?.addEventListener("click", async () => {
-  if (!activeModuleId) return;
-  const name = (document.getElementById("tpl-name-input") as HTMLInputElement).value.trim();
-  const verId = (document.getElementById("tpl-history-select") as HTMLSelectElement).value;
-  if (!name || !verId) return;
-  try {
-    const restoredSrc = await invoke<string>("restore_template_version_cmd", {
-      moduleId: activeModuleId,
-      profileId: activeProfileId,
-      name,
-      versionId: verId,
-    });
-    (document.getElementById("tpl-source-input") as HTMLTextAreaElement).value = restoredSrc;
-    showToast("success", "Versión histórica restaurada.");
-    await refreshTemplateHistoryUi(name);
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
-  }
-});
-
-document.getElementById("tpl-name-input")?.addEventListener("change", (e) => {
-  void refreshTemplateHistoryUi((e.target as HTMLInputElement).value);
-});
-
-document.getElementById("btn-tpl-save")?.addEventListener("click", async () => {
-  if (!activeModuleId) return;
-  const name = (document.getElementById("tpl-name-input") as HTMLInputElement).value.trim();
-  const source = (document.getElementById("tpl-source-input") as HTMLTextAreaElement).value;
-  try {
-    const saved = await invoke<TypstTemplateInfo>("save_typst_template", {
-      moduleId: activeModuleId,
-      profileId: activeProfileId,
-      name,
-      source,
-    });
-    showToast("success", `Plantilla '${saved.id}' guardada.`);
-    await openTemplatesModal();
-    await refreshTemplateHistoryUi(name);
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
-  }
-});
-
-document.getElementById("btn-tpl-preview")?.addEventListener("click", async () => {
-  if (!activeModuleId) return;
-  const name = (document.getElementById("tpl-name-input") as HTMLInputElement).value.trim();
-  if (!name) {
-    showToast("warning", "Ingresá un nombre y guardá la plantilla antes de previsualizar.");
-    return;
-  }
-  dlgTemplates.close();
-  await openPrintPreviewModal({
-    template: `templates/${name.replace(/\.typ$/, "")}.typ`,
-    data: { title: `Vista previa: ${name}` },
-    suggested_name: `${name}.pdf`,
-    title: name,
-    startPage: 1,
-    totalPages: 1,
-  });
 });
 
 async function createShortcutForActive() {
@@ -8022,8 +7335,8 @@ async function createShortcutForActive() {
       "success",
       `Acceso directo${safeMode ? " (Modo seguro)" : ""} creado en ${dest}.`
     );
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 }
 
@@ -8109,8 +7422,8 @@ async function handleDeepLink(dl: ParsedDeepLink) {
     try {
       const res = await executeAction(dl.module_id, dl.action, dl.params);
       await handleActionResponse(res);
-    } catch (e: any) {
-      showToast("warning", e?.message ?? String(e));
+    } catch (e: unknown) {
+      showToast("warning", errorMessage(e));
     }
   } else {
     recordDl(true);
@@ -8181,8 +7494,8 @@ document.getElementById("btn-autobackup-encrypt")?.addEventListener("click", asy
     });
     showToast("success", "Cifrado automático activado (clave guardada en el llavero del SO).");
     await refreshDataModal();
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 document.getElementById("btn-autobackup-decrypt-disable")?.addEventListener("click", async () => {
@@ -8190,8 +7503,8 @@ document.getElementById("btn-autobackup-decrypt-disable")?.addEventListener("cli
     hostSettings = await invoke<GlobalSettings>("delete_auto_backup_passphrase_cmd");
     showToast("info", "Cifrado automático desactivado y clave eliminada del llavero.");
     await refreshDataModal();
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -8222,8 +7535,8 @@ document.getElementById("btn-rekey-backup")?.addEventListener("click", async () 
         ? "Respaldo recifrado con la nueva contraseña correctamente."
         : "Respaldo reempaquetado sin cifrado correctamente."
     );
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -8232,8 +7545,8 @@ document.getElementById("btn-export-inventory")?.addEventListener("click", async
   try {
     const saved = await invoke<boolean>("export_profiles_inventory_dialog");
     if (saved) showToast("success", "Inventario de perfiles y cuotas exportado en JSON.");
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -8281,8 +7594,8 @@ document.getElementById("btn-verify-pyodide")?.addEventListener("click", async (
       out.hidden = false;
     }
     if (repairBtn) repairBtn.hidden = rep.all_ok;
-  } catch (e: any) {
-    if (out) out.textContent = e?.message ?? String(e);
+  } catch (e: unknown) {
+    if (out) out.textContent = errorMessage(e);
   }
 });
 document.getElementById("btn-repair-pyodide")?.addEventListener("click", async () => {
@@ -8291,8 +7604,8 @@ document.getElementById("btn-repair-pyodide")?.addEventListener("click", async (
     const bs = await invoke<BootstrapStatus>("bootstrap_status");
     dlgHostPrefs.close();
     openBootstrapModal(bs);
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -8338,8 +7651,8 @@ async function initShell() {
         {
           label: "Mostrar en el explorador",
           onClick: () => {
-            void invoke("reveal_in_explorer", { path: e.payload.path }).catch((err: any) =>
-              showToast("error", err?.message ?? String(err))
+            void invoke("reveal_in_explorer", { path: e.payload.path }).catch((err: unknown) =>
+              showToast("error", errorMessage(err))
             );
           },
         }
@@ -8395,8 +7708,8 @@ async function initShell() {
           zipPath: pkg,
         });
         openInstallConsentModal(zipPath, insp);
-      } catch (err: any) {
-        showToast("error", err?.message ?? String(err));
+      } catch (err: unknown) {
+        showToast("error", errorMessage(err));
       }
       return;
     }
@@ -8416,8 +7729,8 @@ async function initShell() {
           const detail = res.rejected.map((r) => `${r.name}: ${r.reason}`).join(" | ");
           showToast("warning", `Se rechazaron ${res.rejected.length} archivo(s) — ${detail}`);
         }
-      } catch (err: any) {
-        showToast("error", err?.message ?? "No se pudieron cargar los archivos en el campo.");
+      } catch (err: unknown) {
+        showToast("error", errorMessage(err) || "No se pudieron cargar los archivos en el campo.");
       }
       return;
     }
@@ -8432,10 +7745,10 @@ async function initShell() {
         );
       }
       if (res.actionResult) {
-        await handleActionResponse(res.actionResult);
+        await handleActionResponse(res.actionResult as DeclarativeActionResult);
       }
-    } catch (err: any) {
-      showToast("error", err?.message ?? "No se pudieron abrir los archivos arrastrados.");
+    } catch (err: unknown) {
+      showToast("error", errorMessage(err) || "No se pudieron abrir los archivos arrastrados.");
     }
   });
   await listen("paltaforma://open-palette", () => {
@@ -8662,8 +7975,8 @@ document.getElementById("btn-dnd-toggle")?.addEventListener("click", async () =>
       "paltaforma"
     );
     updateHistoryUi();
-  } catch (err: any) {
-    showToast("error", err?.message ?? String(err));
+  } catch (err: unknown) {
+    showToast("error", errorMessage(err));
   }
 });
 
@@ -8713,8 +8026,8 @@ document.getElementById("btn-import-shortcuts")?.addEventListener("click", async
     if (cleaned.offline) (document.getElementById("pref-key-offline") as HTMLInputElement).value = cleaned.offline;
     if (cleaned.dev_reload) (document.getElementById("pref-key-dev-reload") as HTMLInputElement).value = cleaned.dev_reload;
     showToast("success", "Atajos importados y guardados.");
-  } catch (err: any) {
-    showToast("error", err?.message ?? "No se pudo importar el JSON de atajos.");
+  } catch (err: unknown) {
+    showToast("error", errorMessage(err) || "No se pudo importar el JSON de atajos.");
   }
 });
 
@@ -8768,8 +8081,8 @@ async function refreshModuleAboutPanel() {
       ul.appendChild(li);
     }
     box.append(capsTitle, ul);
-  } catch (err: any) {
-    box.textContent = err?.message ?? "No se pudo cargar la información «Acerca de».";
+  } catch (err: unknown) {
+    box.textContent = errorMessage(err) || "No se pudo cargar la información «Acerca de».";
   }
 }
 
@@ -8823,8 +8136,8 @@ async function refreshSqliteTableStats() {
     }
     tbl.append(thead, tbody);
     box.appendChild(tbl);
-  } catch (err: any) {
-    box.textContent = err?.message ?? "No se pudieron leer las estadísticas por tabla.";
+  } catch (err: unknown) {
+    box.textContent = errorMessage(err) || "No se pudieron leer las estadísticas por tabla.";
   }
 }
 
@@ -8879,8 +8192,8 @@ document.getElementById("btn-run-ro-sql")?.addEventListener("click", async () =>
     }
     tbl.append(thead, tbody);
     resEl.appendChild(tbl);
-  } catch (err: any) {
-    metaEl.textContent = `Error: ${err?.message ?? String(err)}`;
+  } catch (err: unknown) {
+    metaEl.textContent = `Error: ${errorMessage(err)}`;
   }
 });
 
@@ -8937,8 +8250,8 @@ document.getElementById("btn-diff-backups")?.addEventListener("click", async () 
     pre.textContent = report.markdown;
     box.append(head, pre);
     box.hidden = false;
-  } catch (err: any) {
-    showToast("error", err?.message ?? String(err));
+  } catch (err: unknown) {
+    showToast("error", errorMessage(err));
   }
 });
 
@@ -9000,8 +8313,8 @@ async function refreshFase6NetPanels(modId: string) {
               allowLocal: entry.source === "local",
             });
             showToast(res.reachable ? "success" : "warning", `${entry.host}: ${res.message}`);
-          } catch (e: any) {
-            showToast("error", e?.message ?? String(e));
+          } catch (e: unknown) {
+            showToast("error", errorMessage(e));
           } finally {
             btnProbe.disabled = false;
             btnProbe.textContent = "Probar conexión";
@@ -9068,10 +8381,18 @@ document.getElementById("btn-app-settings")?.addEventListener("click", () => {
 });
 
 // #293: Smart Worker suspension on low battery / power-saving mode (feature-detected)
-if (typeof (navigator as any).getBattery === "function") {
-  void (navigator as any)
+interface BatteryManagerLike {
+  charging?: boolean;
+  level?: number;
+  addEventListener?: (type: string, listener: () => void) => void;
+}
+const navWithBattery = navigator as Navigator & {
+  getBattery?: () => Promise<BatteryManagerLike>;
+};
+if (typeof navWithBattery.getBattery === "function") {
+  void navWithBattery
     .getBattery()
-    .then((bat: any) => {
+    .then((bat: BatteryManagerLike) => {
       const checkBattery = () => {
         const nextLow = Boolean(bat && !bat.charging && typeof bat.level === "number" && bat.level <= 0.2);
         if (nextLow !== lowBatteryPowerSave) {
@@ -9125,8 +8446,8 @@ function renderSessionExportsList() {
     btn.className = "btn btn-sm btn-ghost";
     btn.textContent = "Mostrar en explorador";
     btn.addEventListener("click", () => {
-      void invoke("reveal_in_explorer", { path: item.path }).catch((e: any) =>
-        showToast("error", e?.message ?? String(e))
+      void invoke("reveal_in_explorer", { path: item.path }).catch((e: unknown) =>
+        showToast("error", errorMessage(e))
       );
     });
     li.append(span, btn);
@@ -9214,8 +8535,8 @@ async function handleExternalFileOpenIntent(filePath: string) {
         zipPath: filePath,
       });
       openInstallConsentModal(zipPath, insp);
-    } catch (e: any) {
-      showToast("error", e?.message ?? String(e));
+    } catch (e: unknown) {
+      showToast("error", errorMessage(e));
     }
     return;
   }
@@ -9236,8 +8557,8 @@ async function handleExternalFileOpenIntent(filePath: string) {
           `Respaldo .appbackup (${insp.encrypted ? "cifrado" : `app '${insp.module_id ?? "?"}'`}, integridad: ${insp.integrity_ok ? "OK ✓" : "verificar"})${insp.comment ? ` · Nota: «${insp.comment}»` : ""}.`
         );
       }
-    } catch (e: any) {
-      showToast("error", e?.message ?? String(e));
+    } catch (e: unknown) {
+      showToast("error", errorMessage(e));
     }
   }
 }
@@ -9264,8 +8585,8 @@ document.getElementById("btn-export-all-profiles")?.addEventListener("click", as
       showToast("success", `Se exportaron ${res.exported} perfil(es) de esta app.`);
       await refreshModules();
     }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -9306,60 +8627,8 @@ document.getElementById("btn-merge-profiles")?.addEventListener("click", async (
       `Fusión completada: ${res.total_inserted} registro(s) copiados desde «${sourceProfile}» hacia «${activeProfileId}».`
     );
     await refreshDataModal();
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
-  }
-});
-
-// #326: Import community Typst templates pack (.zip verified by SHA-256)
-document.getElementById("btn-tpl-import-pack")?.addEventListener("click", async () => {
-  if (!activeModuleId) return;
-  try {
-    const res = await invoke<{ imported_count: number; templates: string[] } | null>(
-      "import_community_templates_pack_dialog",
-      { moduleId: activeModuleId, profileId: activeProfileId }
-    );
-    if (res) {
-      showToast(
-        "success",
-        `Paquete comunitario verificado: ${res.imported_count} plantilla(s) importada(s) (${res.templates.join(", ")}).`
-      );
-      await openTemplatesModal();
-    }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
-  }
-});
-
-// #330: Compare before/after template source against last saved version
-document.getElementById("btn-tpl-compare")?.addEventListener("click", async () => {
-  const box = document.getElementById("tpl-compare-box") as HTMLElement | null;
-  if (!box || !activeModuleId) return;
-  const name = (document.getElementById("tpl-name-input") as HTMLInputElement).value.trim();
-  const draft = (document.getElementById("tpl-source-input") as HTMLTextAreaElement).value;
-  if (!name) {
-    showToast("warning", "Elegí una plantilla guardada para comparar.");
-    return;
-  }
-  try {
-    const saved = await invoke<string>("read_typst_template", {
-      moduleId: activeModuleId,
-      profileId: activeProfileId,
-      name,
-    });
-    box.replaceChildren();
-    box.appendChild(
-      renderVisualizationBlock(document, {
-        type: "diff",
-        before: saved,
-        after: draft,
-        before_label: "Última guardada",
-        after_label: "Borrador en vivo",
-      })
-    );
-    box.hidden = false;
-  } catch (e: any) {
-    showToast("warning", e?.message ?? "Guardá primero la plantilla para poder compararla.");
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -9375,8 +8644,8 @@ document.getElementById("btn-export-pyodide-bundle")?.addEventListener("click", 
         `Bundle offline de Pyodide exportado: ${res.exported_files} archivo(s) (${formatBytes(res.total_bytes)}).`
       );
     }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -9393,8 +8662,8 @@ async function runImportOfflinePyodideBundle() {
         `Se importó parcialmente; faltan ${status.missing_artifacts.length} artefacto(s).`
       );
     }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 }
 document.getElementById("btn-import-pyodide-bundle")?.addEventListener("click", () => {
@@ -9477,8 +8746,8 @@ async function exportDiagnosticZipFlow() {
         `Paquete de diagnóstico sanitizado exportado (${res.files_included} archivo(s), ${formatBytes(res.total_bytes)}).`
       );
     }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 }
 document.getElementById("btn-export-diag-zip")?.addEventListener("click", () => {
@@ -9589,8 +8858,8 @@ document.getElementById("btn-export-audit-bundle")?.addEventListener("click", as
         `Entrega de auditoría generada: ${res.db_files} DB(s), ${res.csv_files} CSV(s)${res.pdf_generated ? " + RESUMEN-AUDITORIA.pdf" : ""}.`
       );
     }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -9615,8 +8884,8 @@ document.getElementById("btn-fk-check-db")?.addEventListener("click", async () =
       const detail = bad.map((b) => `${b.alias}: ${b.violation_count} violación(es)`).join(" · ");
       showToast("warning", `Se detectaron referencias huérfanas en SQLite — ${detail}`);
     }
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -9685,8 +8954,8 @@ document.getElementById("btn-export-privacy-statement")?.addEventListener("click
   try {
     const saved = await invoke<boolean>("export_privacy_statement_dialog");
     if (saved) showToast("success", "Declaración de privacidad exportada en Markdown.");
-  } catch (e: any) {
-    showToast("error", e?.message ?? String(e));
+  } catch (e: unknown) {
+    showToast("error", errorMessage(e));
   }
 });
 
@@ -9711,7 +8980,7 @@ void listen("tauri://drag-drop", () => {
 
 // #391: Detect degraded WASM / low-RAM WebView environment and advise 1-Worker mode
 (() => {
-  const memGb = (navigator as any).deviceMemory;
+  const memGb = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
   const wasmMissing = typeof WebAssembly !== "object";
   if (wasmMissing || (typeof memGb === "number" && memGb <= 2)) {
     messageHistory.add(
@@ -9803,4 +9072,25 @@ const {
   refreshPrintPreview,
   openHostPrefsModal,
   openInstallConsentModal,
+});
+
+
+const { openExchangePowerboxModal, renderExchangeLinksSection } = initExchangeUi({
+  getModules: () => modules,
+  getActiveModuleId: () => activeModuleId,
+  getActiveProfileId: () => activeProfileId,
+  getActiveModuleRecord,
+  isSettingsDialogOpen: () => dlgSettings.open,
+  showToast,
+});
+
+const { openTemplatesModal } = initTemplatesUi({
+  getActiveModuleId: () => activeModuleId,
+  getActiveProfileId: () => activeProfileId,
+  dlgTemplates,
+  elBtnTemplates,
+  elTplLivePreview,
+  elTplLiveError,
+  showToast,
+  openPrintPreviewModal,
 });

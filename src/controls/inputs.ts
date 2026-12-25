@@ -261,9 +261,72 @@ function createTagsControl(
   };
 }
 
+export interface FieldVisibilityCondition {
+  field: string;
+  equals?: unknown;
+  not_equals?: unknown;
+  in?: unknown[];
+}
+
+export interface JsonSchemaProperty {
+  type?: string;
+  title?: string;
+  description?: string;
+  format?: string;
+  default?: unknown;
+  enum?: unknown[];
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  items?: {
+    type?: string;
+    enum?: unknown[];
+    properties?: Record<string, JsonSchemaProperty>;
+  };
+  "x-ui"?: string;
+  "x-multiple"?: boolean;
+  "x-language"?: string;
+  "x-section"?: string;
+  "x-section-collapsed"?: boolean;
+  "x-visible-when"?: FieldVisibilityCondition;
+  "x-col-span"?: number;
+  "x-help"?: string;
+  "x-help-markdown"?: string;
+  "x-accept"?: string[];
+  "x-extensions"?: string[];
+  "x-csv-columns"?: string[];
+  "x-csv-target-fields"?: string[];
+  "x-allow-paste-table"?: boolean;
+  "x-placeholder"?: string;
+  "x-rows"?: number;
+  "x-spellcheck"?: boolean;
+  "x-action"?: string;
+  "x-currency"?: string;
+  "x-format"?: string;
+  "x-step"?: number;
+  "x-unit"?: string;
+  "x-label"?: string;
+  "x-greater-than"?: string;
+  "x-matches"?: string;
+  [key: string]: unknown;
+}
+
+export interface JsonSchemaSpec {
+  type?: string;
+  title?: string;
+  properties?: Record<string, JsonSchemaProperty>;
+  required?: string[];
+  "x-grid"?: number;
+  "x-ui"?: string;
+  "x-steps"?: string[];
+  [key: string]: unknown;
+}
+
 function validateFieldValue(
   key: string,
-  prop: Record<string, any>,
+  prop: JsonSchemaProperty,
   val: unknown,
   isRequired: boolean
 ): string | null {
@@ -360,7 +423,7 @@ function validateFieldValue(
  */
 export function renderDeclarativeForm(
   doc: Document,
-  schema: Record<string, any>,
+  schema: JsonSchemaSpec | undefined,
   submitLabel: string,
   fileHost: FilePickerHost,
   onSubmit: (payload: Record<string, unknown>) => Promise<void>,
@@ -370,7 +433,7 @@ export function renderDeclarativeForm(
   form.className = "declarative-form";
   form.noValidate = true; // Use custom Rioplatense inline validation (#21)
 
-  const properties: Record<string, any> = schema?.properties ?? {};
+  const properties: Record<string, JsonSchemaProperty> = schema?.properties ?? {};
   const required = new Set<string>(schema?.required ?? []);
   const activeFileHandles = new Map<string, PickedFilePayload[]>();
   const csvColumnMaps = new Map<string, Record<string, string>>();
@@ -380,14 +443,14 @@ export function renderDeclarativeForm(
   const valueResetters = new Map<string, () => void>();
   const fieldErrorEls = new Map<string, HTMLElement>();
   const fieldInputEls = new Map<string, HTMLElement>();
-  const fieldContainers = new Map<string, { el: HTMLElement; cond?: any }>();
+  const fieldContainers = new Map<string, { el: HTMLElement; cond?: FieldVisibilityCondition }>();
   const sectionContainers = new Map<string, HTMLElement>();
 
   // Fase 3 #112: Support 2-column grid layout when schema["x-grid"] === 2
   const fieldsRoot = doc.createElement("div");
   fieldsRoot.className = schema?.["x-grid"] === 2 ? "form-fields-grid cols-2" : "form-fields-stack";
 
-  const getSectionTarget = (prop: Record<string, any>): HTMLElement => {
+  const getSectionTarget = (prop: JsonSchemaProperty): HTMLElement => {
     const secName = typeof prop["x-section"] === "string" ? prop["x-section"].trim() : "";
     if (!secName) return fieldsRoot;
     let body = sectionContainers.get(secName);
@@ -407,7 +470,7 @@ export function renderDeclarativeForm(
   };
 
   // Fase 3 #111: Evaluate conditional visibility (`x-visible-when`)
-  const evaluateCondition = (cond: any): boolean => {
+  const evaluateCondition = (cond: FieldVisibilityCondition | undefined): boolean => {
     if (!cond || typeof cond !== "object" || typeof cond.field !== "string") return true;
     const reader = valueReaders.get(cond.field);
     if (!reader) return true;
@@ -569,7 +632,8 @@ export function renderDeclarativeForm(
       (xui === "multiselect" || (prop.type === "array" && Array.isArray(prop.items?.enum))) &&
       Array.isArray(prop.items?.enum ?? prop.enum)
     ) {
-      const choices: unknown[] = prop.items?.enum ?? prop.enum;
+      const rawChoices = prop.items?.enum ?? prop.enum;
+      const choices: unknown[] = Array.isArray(rawChoices) ? rawChoices : [];
       const schemaDefaults = new Set<string>(
         Array.isArray(prop.default) ? prop.default.map(String) : []
       );
@@ -667,8 +731,9 @@ export function renderDeclarativeForm(
     }
 
     if (xui === "file-picker") {
-      const accept: string[] | undefined = Array.isArray(prop["x-accept"] ?? prop["x-extensions"])
-        ? (prop["x-accept"] ?? prop["x-extensions"]).map(String)
+      const rawAccept = prop["x-accept"] ?? prop["x-extensions"];
+      const accept: string[] | undefined = Array.isArray(rawAccept)
+        ? rawAccept.map(String)
         : undefined;
       const isMultiple = prop["x-multiple"] === true || prop.type === "array";
 
@@ -1461,7 +1526,7 @@ export function renderDeclarativeForm(
       });
     } else if (xui === "repeater") {
       // Fase 4 #162: Dynamic repeater control for child rows (e.g. invoice line items)
-      const itemProps: Record<string, any> =
+      const itemProps: Record<string, JsonSchemaProperty> =
         prop.items?.properties && typeof prop.items.properties === "object"
           ? prop.items.properties
           : {
@@ -1483,12 +1548,14 @@ export function renderDeclarativeForm(
         }
         return r;
       };
+      const asRecordRow = (r: unknown): Record<string, unknown> =>
+        r && typeof r === "object" ? (r as Record<string, unknown>) : {};
 
       const schemaDefault: Array<Record<string, unknown>> = Array.isArray(prop.default)
-        ? prop.default.map((r: any) => ({ ...makeEmptyRow(), ...(r ?? {}) }))
+        ? prop.default.map((r: unknown) => ({ ...makeEmptyRow(), ...asRecordRow(r) }))
         : [makeEmptyRow()];
       let rowsData: Array<Record<string, unknown>> = Array.isArray(initialOverride)
-        ? initialOverride.map((r: any) => ({ ...makeEmptyRow(), ...(r ?? {}) }))
+        ? initialOverride.map((r: unknown) => ({ ...makeEmptyRow(), ...asRecordRow(r) }))
         : schemaDefault.map((r) => ({ ...r }));
 
       const wrap = doc.createElement("div");
@@ -1591,7 +1658,7 @@ export function renderDeclarativeForm(
       valueReaders.set(key, () => rowsData.map((r) => ({ ...r })));
       valueSetters.set(key, (v) => {
         rowsData = Array.isArray(v)
-          ? v.map((r: any) => ({ ...makeEmptyRow(), ...(r ?? {}) }))
+          ? v.map((r: unknown) => ({ ...makeEmptyRow(), ...asRecordRow(r) }))
           : [];
         renderRepeaterRows();
       });
@@ -1827,7 +1894,14 @@ export function renderDeclarativeForm(
       canvas.setAttribute("role", "img");
       canvas.setAttribute("aria-label", `Panel de firma: ${title}`);
 
-      const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+      let ctx: CanvasRenderingContext2D | null = null;
+      if (typeof canvas.getContext === "function") {
+        try {
+          ctx = canvas.getContext("2d");
+        } catch {
+          ctx = null;
+        }
+      }
       let drawing = false;
       let hasStroke = Boolean(currentSigDataUrl);
 
@@ -2332,8 +2406,8 @@ export function renderDeclarativeForm(
   syncConditionalFields();
 
   // Fase 6 #261: Multi-step wizard stepper (`x-ui: "stepper"` or fields with `x-step`)
-  const stepTitles: string[] = Array.isArray(schema["x-steps"])
-    ? schema["x-steps"].map(String)
+  const stepTitles: string[] = Array.isArray(schema?.["x-steps"])
+    ? (schema["x-steps"] as unknown[]).map(String)
     : [];
   const fieldStepMap = new Map<string, number>();
   let maxStep = stepTitles.length;
@@ -2343,7 +2417,7 @@ export function renderDeclarativeForm(
     if (sn > maxStep) maxStep = sn;
   }
   const isStepper =
-    schema["x-ui"] === "stepper" || stepTitles.length > 1 || maxStep > 1;
+    schema?.["x-ui"] === "stepper" || stepTitles.length > 1 || maxStep > 1;
   let currentStep = 1;
   let stepperBar: HTMLElement | null = null;
   let btnStepPrev: HTMLButtonElement | null = null;

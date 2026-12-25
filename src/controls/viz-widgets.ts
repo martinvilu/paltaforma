@@ -106,10 +106,57 @@ export function renderMarkdownDiff(
   return wrap;
 }
 
+export interface KeyValueItem {
+  label: string;
+  value: string | number | boolean | null;
+}
+
+export function renderKeyValue(doc: Document, items: KeyValueItem[]): HTMLElement {
+  const dl = doc.createElement("dl");
+  dl.className = "kv-list";
+
+  for (const item of items) {
+    const row = doc.createElement("div");
+    row.className = "kv-row";
+
+    const dt = doc.createElement("dt");
+    dt.textContent = String(item.label);
+
+    const dd = doc.createElement("dd");
+    dd.textContent =
+      item.value === null || item.value === undefined
+        ? "-"
+        : typeof item.value === "boolean"
+          ? item.value
+            ? "Sí"
+            : "No"
+          : String(item.value);
+
+    row.append(dt, dd);
+    dl.appendChild(row);
+  }
+  return dl;
+}
+
+export interface DashboardSummaryChild {
+  type?: string;
+  title?: string;
+  items?: Array<{ label: string; value?: unknown; delta?: string }>;
+  columns?: Array<string | { label: string }>;
+  rows?: Array<Array<unknown>>;
+  data?: Array<{ label: string; value: number }>;
+  unit?: string;
+}
+
+export interface DashboardSummaryBlock {
+  title?: string;
+  blocks?: Array<DashboardSummaryChild | null | undefined>;
+}
+
 /**
  * Fase 5 #220: Generates a clean plain-text executive summary of a dashboard block.
  */
-export function buildDashboardTextSummary(block: any): string {
+export function buildDashboardTextSummary(block: DashboardSummaryBlock | null | undefined): string {
   const lines: string[] = [];
   if (block?.title) lines.push(String(block.title), "=".repeat(Math.min(48, String(block.title).length)));
   for (const child of block?.blocks ?? []) {
@@ -125,7 +172,7 @@ export function buildDashboardTextSummary(block: any): string {
         lines.push(`- ${it.label}: ${it.value ?? "-"}`);
       }
     } else if (child.type === "table") {
-      const cols = (child.columns ?? []).map((c: any) => (typeof c === "string" ? c : c.label));
+      const cols = (child.columns ?? []).map((c) => (typeof c === "string" ? c : c.label));
       const rows = child.rows ?? [];
       lines.push(`Tabla (${rows.length} fila(s)): ${cols.join(" | ")}`);
       for (const r of rows.slice(0, 5)) {

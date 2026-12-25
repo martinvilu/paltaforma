@@ -158,4 +158,21 @@ describe("Contrato estático Rust ↔ TypeScript ↔ Templates", () => {
     }
     expect(badIds).toEqual([]);
   });
+
+  it("prohíbe escapes de tipado 'any' y 'as any' en todo el código TypeScript de producción", async () => {
+    const fs = await loadFs();
+    const offenders: Array<{ file: string; line: number; snippet: string }> = [];
+    for (const file of collectFiles(fs, "src", ".ts", "__tests__")) {
+      const lines = fs.readFileSync(file, "utf-8").split("\n");
+      lines.forEach((line, idx) => {
+        if (/(?::\s*any\b|<any>|any\[\]|Record<[^,>]+,\s*any>|\bas\s+any\b)/.test(line)) {
+          offenders.push({ file, line: idx + 1, snippet: line.trim() });
+        }
+      });
+    }
+    expect(
+      offenders,
+      `Escapes 'any' detectados en TS de producción: ${JSON.stringify(offenders)}`
+    ).toEqual([]);
+  });
 });

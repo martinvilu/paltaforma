@@ -1355,8 +1355,8 @@ export function createMarkdownEditorControl(
 
   // Fase 10 #469: Optional word count goal progress bar
   let wordGoal =
-    typeof (opts as any).wordGoal === "number"
-      ? Math.max(0, Math.round((opts as any).wordGoal))
+    typeof opts.wordGoal === "number"
+      ? Math.max(0, Math.round(opts.wordGoal))
       : 0;
   const goalWrap = doc.createElement("div");
   goalWrap.className = "md-word-goal-wrap inline-actions";

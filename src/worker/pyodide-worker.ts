@@ -297,7 +297,40 @@ ui = _Ui()
 app = _App()
 `;
 
-let pyodide: any = null;
+interface PyodideFs {
+  writeFile(path: string, data: string | Uint8Array): void;
+  mkdir(path: string): void;
+}
+
+interface PyodideGlobals {
+  set(name: string, value: unknown): void;
+}
+
+interface PyodideInstance {
+  FS: PyodideFs;
+  globals: PyodideGlobals;
+  loadPackage(packages: string[]): Promise<void>;
+  runPythonAsync(code: string): Promise<unknown>;
+  setStdout?: (opts: { batched: (text: string) => void }) => void;
+  setStderr?: (opts: { batched: (text: string) => void }) => void;
+}
+
+interface PyodideLoaderModule {
+  loadPyodide?: (opts: { indexURL: string; lockFileURL: string }) => Promise<PyodideInstance>;
+}
+
+interface PaltaformaWorkerGlobal {
+  __paltaforma_call?: (capability: string, method: string, paramsJson: string) => Promise<string>;
+  __paltaforma_call_binary?: (
+    capability: string,
+    method: string,
+    paramsJson: string,
+    jsPayload: Uint8Array | null
+  ) => Promise<{ headerJson: string; payload: Uint8Array | null }>;
+  _createPyodideModule?: unknown;
+}
+
+let pyodide: PyodideInstance | null = null;
 let reqCounter = 0;
 let assetCounter = 0;
 const pendingCapabilities = new Map<string, (respJson: string) => void>();
@@ -310,7 +343,9 @@ const pendingAssets = new Map<
   { resolve: (bytes: ArrayBuffer) => void; reject: (err: Error) => void }
 >();
 
-(self as any).__paltaforma_call = (capability: string, method: string, paramsJson: string) => {
+const workerGlobal = self as unknown as DedicatedWorkerGlobalScope & PaltaformaWorkerGlobal;
+
+workerGlobal.__paltaforma_call = (capability: string, method: string, paramsJson: string) => {
   return new Promise<string>((resolve) => {
     reqCounter += 1;
     const requestId = `wreq_${Date.now()}_${reqCounter}`;
@@ -325,7 +360,7 @@ const pendingAssets = new Map<
   });
 };
 
-(self as any).__paltaforma_call_binary = (
+workerGlobal.__paltaforma_call_binary = (
   capability: string,
   method: string,
   paramsJson: string,
@@ -441,12 +476,12 @@ function installRuntimeFetchShim(runtimeBaseUrl: string) {
   };
 }
 
-async function importRuntimeModuleFromBytes(assetPath: string): Promise<any> {
+async function importRuntimeModuleFromBytes(assetPath: string): Promise<PyodideLoaderModule> {
   const bytes = await requestRuntimeAsset(assetPath);
   const blob = new Blob([bytes], { type: "application/javascript" });
   const blobUrl = URL.createObjectURL(blob);
   try {
-    return await import(/* @vite-ignore */ blobUrl);
+    return (await import(/* @vite-ignore */ blobUrl)) as PyodideLoaderModule;
   } finally {
     URL.revokeObjectURL(blobUrl);
   }
@@ -462,50 +497,55 @@ async function bootModule(payload: {
 }) {
   installRuntimeFetchShim(payload.runtimeBaseUrl);
 
-  if (typeof (globalThis as any)._createPyodideModule !== "function") {
+  const runtimeGlobal = globalThis as unknown as PaltaformaWorkerGlobal;
+  if (typeof runtimeGlobal._createPyodideModule !== "function") {
     await importRuntimeModuleFromBytes("/pyodide/pyodide.asm.js");
   }
   const mod = await importRuntimeModuleFromBytes("/pyodide/pyodide.mjs");
+  if (typeof mod.loadPyodide !== "function") {
+    throw new Error("No se encontró loadPyodide en pyodide.mjs.");
+  }
 
+  const tBootStart = performance.now();
+  const coldBoot = !pyodide;
   const indexURL = `${payload.runtimeBaseUrl.replace(/\/+$/, "")}/pyodide/`;
-  pyodide = await mod.loadPyodide({
+  const py = await mod.loadPyodide({
     indexURL,
     lockFileURL: `${indexURL}pyodide-lock.json`,
   });
+  pyodide = py;
 
   // QoL #93: Stream Python print()/stderr into the Developer Console
-  if (typeof pyodide.setStdout === "function") {
-    pyodide.setStdout({
+  if (typeof py.setStdout === "function") {
+    py.setStdout({
       batched: (text: string) => {
         self.postMessage({ type: "python_console", stream: "stdout", text });
       },
     });
   }
-  if (typeof pyodide.setStderr === "function") {
-    pyodide.setStderr({
+  if (typeof py.setStderr === "function") {
+    py.setStderr({
       batched: (text: string) => {
         self.postMessage({ type: "python_console", stream: "stderr", text });
       },
     });
   }
 
-  const tBootStart = performance.now();
-  const coldBoot = !pyodide;
   const tWheelsStart = performance.now();
   const deps = payload.dependencies ?? [];
   if (deps.length > 0) {
-    await pyodide.loadPackage(deps);
+    await py.loadPackage(deps);
   }
   const wheelsLoadMs = Math.round(performance.now() - tWheelsStart);
 
-  pyodide.FS.writeFile("/host.py", HOST_SDK_PY);
+  py.FS.writeFile("/host.py", HOST_SDK_PY);
 
   const tModStart = performance.now();
   const entryBytes = await requestRuntimeAsset(
     `/inst/${payload.ephemeralPrefix}/${payload.entryFile}`
   );
   const source = new TextDecoder("utf-8").decode(entryBytes);
-  pyodide.FS.writeFile("/app_main.py", source);
+  py.FS.writeFile("/app_main.py", source);
 
   // Fase 7 #349: Mount optional multi-file Python submodules (`src/*.py`) into Pyodide FS
   const extraFiles = Array.isArray(payload.extraFiles) ? payload.extraFiles : [];
@@ -519,12 +559,12 @@ async function bootModule(payload: {
       for (let i = 0; i < parts.length - 1; i += 1) {
         dirAcc += `/${parts[i]}`;
         try {
-          pyodide.FS.mkdir(dirAcc);
+          py.FS.mkdir(dirAcc);
         } catch {
           // directory already exists
         }
       }
-      pyodide.FS.writeFile(`/${clean}`, new Uint8Array(fBytes));
+      py.FS.writeFile(`/${clean}`, new Uint8Array(fBytes));
     } catch {
       // ignore missing optional helper file
     }
@@ -535,9 +575,9 @@ async function bootModule(payload: {
   let generatedBytecodeB64: string | null = null;
   const cachedB64 = typeof payload.cachedBytecodeB64 === "string" ? payload.cachedBytecodeB64 : null;
   if (cachedB64) {
-    pyodide.globals.set("__palta_cached_pyc_b64", cachedB64);
+    py.globals.set("__palta_cached_pyc_b64", cachedB64);
     pycCacheHit = Boolean(
-      await pyodide.runPythonAsync(`
+      await py.runPythonAsync(`
 import base64, marshal, sys, types
 try:
     _code = marshal.loads(base64.b64decode(__palta_cached_pyc_b64))
@@ -555,7 +595,7 @@ _ok
   }
 
   if (!pycCacheHit) {
-    generatedBytecodeB64 = await pyodide.runPythonAsync(`
+    const rawB64 = await py.runPythonAsync(`
 import base64, marshal, sys
 if "/" not in sys.path:
     sys.path.insert(0, "/")
@@ -566,9 +606,10 @@ _b64 = base64.b64encode(marshal.dumps(_code)).decode("ascii")
 import app_main
 _b64
 `);
+    generatedBytecodeB64 = typeof rawB64 === "string" ? rawB64 : null;
   }
 
-  await pyodide.runPythonAsync(`
+  await py.runPythonAsync(`
 import app_main
 if hasattr(app_main, "init"):
     await app_main.init()
@@ -647,12 +688,14 @@ self.addEventListener("message", async (event: MessageEvent) => {
       if (kind === "boot") {
         result = await bootModule(payload);
       } else if (kind === "get_ui_schema") {
+        if (!pyodide) throw new Error("Runtime Python no inicializado.");
         const raw = await pyodide.runPythonAsync(`
 import json, app_main
 json.dumps(await app_main.get_ui_schema()) if hasattr(app_main, "get_ui_schema") else json.dumps({"views": []})
 `);
-        result = JSON.parse(raw);
+        result = JSON.parse(String(raw));
       } else if (kind === "on_prefetch") {
+        if (!pyodide) throw new Error("Runtime Python no inicializado.");
         // Fase 4 #187: Optional hook allowing modules to warm GET caches before going offline
         const raw = await pyodide.runPythonAsync(`
 import json, app_main
@@ -663,8 +706,9 @@ else:
     out = json.dumps({"unsupported": True})
 out
 `);
-        result = JSON.parse(raw);
+        result = JSON.parse(String(raw));
       } else if (kind === "run_action") {
+        if (!pyodide) throw new Error("Runtime Python no inicializado.");
         pyodide.globals.set("__palta_action", payload.action);
         pyodide.globals.set("__palta_payload_json", JSON.stringify(payload.payload ?? {}));
         const raw = await pyodide.runPythonAsync(`
@@ -672,8 +716,9 @@ import json, app_main
 res = await app_main.run_action(__palta_action, json.loads(__palta_payload_json))
 json.dumps(res)
 `);
-        result = JSON.parse(raw);
+        result = JSON.parse(String(raw));
       } else if (kind === "on_open_file") {
+        if (!pyodide) throw new Error("Runtime Python no inicializado.");
         pyodide.globals.set("__palta_dropped_json", JSON.stringify(payload.files ?? []));
         const raw = await pyodide.runPythonAsync(`
 import json, app_main
@@ -683,7 +728,7 @@ if hasattr(app_main, "on_open_file"):
 else:
     json.dumps({"type": "notification", "level": "info", "message": "La aplicación recibió los archivos arrastrados."})
 `);
-        result = JSON.parse(raw);
+        result = JSON.parse(String(raw));
       } else if (kind === "on_unload") {
         if (pyodide) {
           await pyodide.runPythonAsync(`
