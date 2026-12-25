@@ -76,6 +76,8 @@ export interface KpiCardItem {
   trend?: "up" | "down" | "flat";
   tone?: "neutral" | "positive" | "negative" | "warning";
   sparkline?: number[];
+  /** Fase 11 #520: Marks primary hero metric in F-pattern dashboard hierarchy */
+  primary?: boolean;
 }
 
 export function renderKpiCards(doc: Document, items: KpiCardItem[]): HTMLElement {
@@ -84,7 +86,7 @@ export function renderKpiCards(doc: Document, items: KpiCardItem[]): HTMLElement
 
   for (const item of items) {
     const card = doc.createElement("article");
-    card.className = `kpi-card tone-${item.tone ?? "neutral"}`;
+    card.className = `kpi-card tone-${item.tone ?? "neutral"}${item.primary ? " kpi-hero" : ""}`;
 
     const lbl = doc.createElement("span");
     lbl.className = "kpi-label";
@@ -1275,6 +1277,25 @@ export function renderChart(
         title.textContent = tipText;
         seg.appendChild(title);
         svg.appendChild(seg);
+
+        // Fase 11 #518: Direct percentage label on donut slice when <= 8 slices and >= 8% share
+        if (spec.show_values !== false && visible.length <= 8 && ratio >= 0.08) {
+          const midAngle = ((offset + dash / 2) / circumference) * 2 * Math.PI - Math.PI / 2;
+          const lx = cx + Math.cos(midAngle) * r;
+          const ly = cy + Math.sin(midAngle) * r + 3;
+          const sliceLbl = svgEl(doc, "text", {
+            x: lx.toFixed(1),
+            y: ly.toFixed(1),
+            "text-anchor": "middle",
+            "font-size": "9",
+            fill: "#ffffff",
+            "font-weight": "700",
+            class: "chart-direct-label",
+          });
+          sliceLbl.textContent = `${Math.round(ratio * 100)}%`;
+          svg.appendChild(sliceLbl);
+        }
+
         offset += dash;
       }
 
@@ -1550,13 +1571,13 @@ export function renderChart(
         rect.appendChild(t);
         svg.appendChild(rect);
 
-        // Fase 3 #120: Optional data value label directly above bars
-        if (spec.show_values) {
+        // Fase 3 #120 + Fase 11 #518: Direct data value label above bars (automatic when <= 8 bars unless show_values === false)
+        if (spec.show_values ?? visibleItems.length <= 8) {
           const valLbl = svgEl(doc, "text", {
             x: x + barW / 2,
             y: Math.max(padT + 10, y - 4),
             "text-anchor": "middle",
-            class: "chart-value-label chart-axis-label",
+            class: "chart-value-label chart-direct-label chart-axis-label",
           });
           valLbl.textContent = `${d.value}${unit}`;
           svg.appendChild(valLbl);

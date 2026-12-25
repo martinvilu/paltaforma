@@ -484,6 +484,15 @@ export function renderSearchableMarkdown(
     tocTitle.className = "muted";
     tocTitle.textContent = "Índice";
     const ul = doc.createElement("ul");
+    const tocButtons: HTMLButtonElement[] = [];
+    const activateTocIdx = (activeIdx: number) => {
+      tocButtons.forEach((b, i) => {
+        const isAct = i === activeIdx;
+        b.classList.toggle("is-active-heading", isAct);
+        if (isAct) b.setAttribute("aria-current", "location");
+        else b.removeAttribute("aria-current");
+      });
+    };
     headings.forEach((h, idx) => {
       const hid = `md_h_${idx}`;
       h.id = hid;
@@ -494,11 +503,29 @@ export function renderSearchableMarkdown(
       btn.className = "md-toc-link";
       btn.textContent = h.textContent ?? "";
       btn.addEventListener("click", () => {
+        activateTocIdx(idx);
         h.scrollIntoView?.({ behavior: "smooth", block: "start" });
       });
+      tocButtons.push(btn);
       li.appendChild(btn);
       ul.appendChild(li);
     });
+    if (tocButtons.length > 0) activateTocIdx(0);
+    // Fase 11 #517: Automatic floating scrollspy highlighting currently visible section
+    if (typeof IntersectionObserver !== "undefined") {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) {
+              const found = headings.indexOf(entry.target as HTMLElement);
+              if (found >= 0) activateTocIdx(found);
+            }
+          }
+        },
+        { rootMargin: "0px 0px -65% 0px", threshold: 0.1 }
+      );
+      headings.forEach((h) => obs.observe(h));
+    }
     toc.append(tocTitle, ul);
     layout.append(toc, body);
   } else {
@@ -1863,12 +1890,45 @@ export function createMarkdownEditorControl(
     }
   });
 
+  // Fase 11 #519 (Fitts's Law): Contextual floating selection toolbar when text is selected
+  const selectionToolbar = doc.createElement("div");
+  selectionToolbar.className = "md-selection-toolbar";
+  selectionToolbar.setAttribute("role", "toolbar");
+  selectionToolbar.setAttribute("aria-label", "Formato rápido sobre texto seleccionado");
+  selectionToolbar.hidden = true;
+  const quickSelectionActions: Array<{ label: string; run: () => void }> = [
+    { label: "B", run: () => applyWrap("**", "**", "texto") },
+    { label: "I", run: () => applyWrap("*", "*", "texto") },
+    { label: "Código", run: () => applyWrap("`", "`", "código") },
+    { label: "Enlace", run: () => applyWrap("[", "](https://ejemplo.org)", "enlace") },
+  ];
+  for (const qa of quickSelectionActions) {
+    const qb = doc.createElement("button");
+    qb.type = "button";
+    qb.className = "btn btn-sm md-quick-sel-btn";
+    qb.textContent = qa.label;
+    qb.addEventListener("mousedown", (ev) => ev.preventDefault());
+    qb.addEventListener("click", () => {
+      qa.run();
+      syncSelectionToolbar();
+    });
+    selectionToolbar.appendChild(qb);
+  }
+  const syncSelectionToolbar = () => {
+    const s = textarea.selectionStart ?? 0;
+    const e = textarea.selectionEnd ?? 0;
+    selectionToolbar.hidden = !(e > s && mode !== "preview");
+  };
+  textarea.addEventListener("select", syncSelectionToolbar);
+  textarea.addEventListener("keyup", syncSelectionToolbar);
+  textarea.addEventListener("mouseup", syncSelectionToolbar);
+
   textarea.addEventListener("input", onContentChanged);
   updateStats();
   applyMode(mode);
 
   workspace.append(textarea, resizer, preview);
-  wrap.append(toolbar, findReplace.bar, slashMenu, workspace, goalWrap, stats);
+  wrap.append(toolbar, findReplace.bar, selectionToolbar, slashMenu, workspace, goalWrap, stats);
   return {
     element: wrap,
     getValue: () => textarea.value,

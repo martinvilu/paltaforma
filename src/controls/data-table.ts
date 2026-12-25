@@ -221,6 +221,11 @@ export function renderSortableTable(
     { min?: string; max?: string; exact?: string }
   >();
   let globalSearchText = "";
+  let filterInputRef: HTMLInputElement | null = null;
+  const colFilterResetters = new Map<number, () => void>();
+  const activeFiltersBar = doc.createElement("div");
+  activeFiltersBar.className = "table-active-filters-bar";
+  activeFiltersBar.hidden = true;
   const selectedRowIndices = new Set<number>();
 
   // Fase 3 #141 & Fase 7 #315: Pagination (25/50/100 + jump to page N) for medium tables or explicit paginated/pageSize,
@@ -669,6 +674,78 @@ export function renderSortableTable(
         virtualInfoBar.hidden = true;
       }
     }
+
+    // Fase 11 #515 (H1 / H6): Active filter chips bar with individual removal & "Mostrando X de Y" counter
+    const hasGlobal = globalSearchText.trim().length > 0;
+    const hasColFilters = colFilterState.size > 0;
+    activeFiltersBar.replaceChildren();
+    if (!hasGlobal && !hasColFilters) {
+      activeFiltersBar.hidden = true;
+    } else {
+      activeFiltersBar.hidden = false;
+      const counter = doc.createElement("span");
+      counter.className = "muted table-filter-counter";
+      counter.textContent = `Mostrando ${matchedIndices.length} de ${rows.length} fila(s):`;
+      activeFiltersBar.appendChild(counter);
+
+      const makeChip = (labelTxt: string, onRemove: () => void) => {
+        const chip = doc.createElement("span");
+        chip.className = "filter-chip";
+        chip.tabIndex = 0;
+        const txt = doc.createElement("span");
+        txt.textContent = labelTxt;
+        const rmBtn = doc.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.textContent = "×";
+        rmBtn.setAttribute("aria-label", `Quitar filtro ${labelTxt}`);
+        rmBtn.addEventListener("click", onRemove);
+        chip.addEventListener("keydown", (ev: KeyboardEvent) => {
+          if (ev.key === "Backspace" || ev.key === "Delete") {
+            ev.preventDefault();
+            onRemove();
+          }
+        });
+        chip.append(txt, rmBtn);
+        return chip;
+      };
+
+      if (hasGlobal) {
+        activeFiltersBar.appendChild(
+          makeChip(`Búsqueda: «${globalSearchText.trim()}»`, () => {
+            globalSearchText = "";
+            if (filterInputRef) filterInputRef.value = "";
+            applyAllFilters();
+          })
+        );
+      }
+
+      for (const [cIdx, fVal] of colFilterState.entries()) {
+        const cLabel = colDefs[cIdx]?.label ?? `Col ${cIdx + 1}`;
+        const desc = fVal.exact
+          ? `${cLabel}: ${fVal.exact}`
+          : `${cLabel}: ${fVal.min || "…"} a ${fVal.max || "…"}`;
+        activeFiltersBar.appendChild(
+          makeChip(desc, () => {
+            colFilterState.delete(cIdx);
+            colFilterResetters.get(cIdx)?.();
+            applyAllFilters();
+          })
+        );
+      }
+
+      const btnClearAll = doc.createElement("button");
+      btnClearAll.type = "button";
+      btnClearAll.className = "btn btn-sm btn-ghost table-clear-all-filters";
+      btnClearAll.textContent = "Limpiar filtros";
+      btnClearAll.addEventListener("click", () => {
+        globalSearchText = "";
+        if (filterInputRef) filterInputRef.value = "";
+        colFilterState.clear();
+        for (const fn of colFilterResetters.values()) fn();
+        applyAllFilters();
+      });
+      activeFiltersBar.appendChild(btnClearAll);
+    }
   };
 
   if (opts?.searchable !== false && rows.length > 0) {
@@ -678,6 +755,7 @@ export function renderSortableTable(
 
     const filterInput = doc.createElement("input");
     filterInput.type = "search";
+    filterInputRef = filterInput;
     filterInput.className = "search-input table-filter";
     filterInput.placeholder = "Filtrar filas...";
     filterInput.setAttribute("aria-label", `Filtrar ${captionText}`);
@@ -754,6 +832,10 @@ export function renderSortableTable(
         };
         minIn.addEventListener("input", syncRange);
         maxIn.addEventListener("input", syncRange);
+        colFilterResetters.set(cIdx, () => {
+          minIn.value = "";
+          maxIn.value = "";
+        });
         rowInputs.append(minIn, maxIn);
         box.appendChild(rowInputs);
       } else {
@@ -776,6 +858,9 @@ export function renderSortableTable(
           if (!sel.value) colFilterState.delete(cIdx);
           else colFilterState.set(cIdx, { exact: sel.value });
           applyAllFilters();
+        });
+        colFilterResetters.set(cIdx, () => {
+          sel.value = "";
         });
         box.appendChild(sel);
       }
@@ -1107,6 +1192,7 @@ export function renderSortableTable(
 
   toolbar.appendChild(toolsRight);
   wrapper.appendChild(toolbar);
+  wrapper.appendChild(activeFiltersBar);
   wrapper.appendChild(colStatsBar);
   if (hasBulk) wrapper.appendChild(bulkBar);
 

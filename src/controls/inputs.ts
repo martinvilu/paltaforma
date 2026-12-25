@@ -14,6 +14,7 @@ import {
   loadFormDraft,
   saveFormDraft,
 } from "./drafts";
+import { normalizeForgivingInput } from "../fase11-ux";
 import {
   createCodeEditorControl,
   createMarkdownEditorControl,
@@ -92,6 +93,8 @@ export interface FilePickerHost {
 export interface DeclarativeFormOptions {
   draftKey?: string;
   autoFocusFirst?: boolean;
+  /** Fase 11 #534: Explicit explanation when write/import submission is disabled (e.g. Safe Mode / archived profile). */
+  disabledReason?: string;
   onDirtyChange?: (dirty: boolean) => void;
   onAutocomplete?: (
     action: string,
@@ -310,6 +313,9 @@ export interface JsonSchemaProperty {
   "x-label"?: string;
   "x-greater-than"?: string;
   "x-matches"?: string;
+  "x-format-hint"?: string;
+  "x-sticky"?: boolean;
+  "x-forgiving"?: "number" | "currency" | "tax_id" | "date" | boolean;
   [key: string]: unknown;
 }
 
@@ -321,6 +327,7 @@ export interface JsonSchemaSpec {
   "x-grid"?: number;
   "x-ui"?: string;
   "x-steps"?: string[];
+  "x-save-and-new"?: boolean;
   [key: string]: unknown;
 }
 
@@ -549,6 +556,22 @@ export function renderDeclarativeForm(
     updateDraftAgeText();
   };
 
+  const touchedFields = new Set<string>();
+  const blurredFields = new Set<string>();
+  const fieldHintIds = new Map<string, string>();
+
+  const syncAriaDescribedBy = (key: string, hasError: boolean) => {
+    const inpEl = fieldInputEls.get(key);
+    const errEl = fieldErrorEls.get(key);
+    if (!inpEl) return;
+    const ids: string[] = [];
+    const hintId = fieldHintIds.get(key);
+    if (hintId) ids.push(hintId);
+    if (hasError && errEl?.id) ids.push(errEl.id);
+    if (ids.length > 0) inpEl.setAttribute("aria-describedby", ids.join(" "));
+    else inpEl.removeAttribute("aria-describedby");
+  };
+
   const setFieldError = (key: string, message: string | null) => {
     const errEl = fieldErrorEls.get(key);
     const inpEl = fieldInputEls.get(key);
@@ -557,17 +580,84 @@ export function renderDeclarativeForm(
       errEl.hidden = !message;
     }
     if (inpEl) {
+      inpEl.classList.toggle("is-field-invalid", Boolean(message));
+      inpEl.classList.toggle("is-field-valid", !message && blurredFields.has(key) && touchedFields.has(key));
       if (message) inpEl.setAttribute("aria-invalid", "true");
-      else inpEl.removeAttribute("aria-invalid");
+      else inpEl.setAttribute("aria-invalid", "false");
+    }
+    syncAriaDescribedBy(key, Boolean(message));
+  };
+
+  const applyForgivingForKey = (key: string) => {
+    const prop = properties[key];
+    if (!prop) return;
+    const reader = valueReaders.get(key);
+    const setter = valueSetters.get(key);
+    if (!reader || !setter) return;
+    const raw = reader();
+    if (typeof raw !== "string" || !raw.trim()) return;
+
+    const forgivingTag = prop["x-forgiving"];
+    const isCuitField =
+      forgivingTag === "tax_id" ||
+      prop["x-format"] === "cuit" ||
+      /cuit|cuil|tax_id/i.test(key) ||
+      (typeof prop.pattern === "string" && prop.pattern.includes("{8}"));
+    if (isCuitField) {
+      const next = normalizeForgivingInput(raw, "tax_id");
+      if (next !== raw) setter(next);
+    } else if (forgivingTag === "date" || prop.format === "date" || prop["x-ui"] === "date") {
+      const next = normalizeForgivingInput(raw, "date");
+      if (next !== raw) setter(next);
+    } else if (
+      forgivingTag === "currency" ||
+      forgivingTag === "number" ||
+      forgivingTag === true
+    ) {
+      const next = normalizeForgivingInput(raw, "number");
+      if (next !== raw) setter(next);
     }
   };
 
+  // Fase 11 #511 (Reward early, punish late): clear/update immediately once blurred or showing error,
+  // but never interrupt with premature red errors while typing for the first time.
   const onFieldInteraction = (key: string) => {
-    setFieldError(key, null);
+    touchedFields.add(key);
+    const prop = properties[key];
+    const hasShownError = Boolean(fieldErrorEls.get(key)?.textContent);
+    if (prop && (blurredFields.has(key) || hasShownError)) {
+      const val = valueReaders.get(key)?.() ?? null;
+      const msg = validateFieldValue(key, prop, val, required.has(key));
+      setFieldError(key, msg);
+    } else {
+      setFieldError(key, null);
+    }
     syncConditionalFields();
     persistDraft();
     formOpts?.onDirtyChange?.(true);
   };
+
+  form.addEventListener("focusout", (ev: FocusEvent) => {
+    const target = ev.target as HTMLElement | null;
+    if (!target) return;
+    let matchedKey: string | null = null;
+    for (const [k, el] of fieldInputEls) {
+      if (el === target || el.contains(target)) {
+        matchedKey = k;
+        break;
+      }
+    }
+    if (!matchedKey) return;
+    applyForgivingForKey(matchedKey);
+    blurredFields.add(matchedKey);
+    if (touchedFields.has(matchedKey)) {
+      const prop = properties[matchedKey];
+      const val = valueReaders.get(matchedKey)?.() ?? null;
+      if (prop) {
+        setFieldError(matchedKey, validateFieldValue(matchedKey, prop, val, required.has(matchedKey)));
+      }
+    }
+  });
 
   for (const [key, prop] of Object.entries(properties)) {
     const xui: string | undefined = prop["x-ui"];
@@ -576,6 +666,7 @@ export function renderDeclarativeForm(
     const initialOverride = restoredDraft && key in restoredDraft ? restoredDraft[key] : undefined;
 
     const errEl = doc.createElement("p");
+    errEl.id = `${inputId}_err`;
     errEl.className = "field-error";
     errEl.setAttribute("role", "alert");
     errEl.hidden = true;
@@ -728,6 +819,31 @@ export function renderDeclarativeForm(
       desc.className = "field-help muted";
       desc.textContent = String(prop.description);
       field.appendChild(desc);
+    }
+
+    // Fase 11 #513: Separate format example outside `placeholder` so it remains visible while typing
+    const inferredFormatHint = (() => {
+      if (typeof prop["x-format-hint"] === "string" && prop["x-format-hint"].trim()) {
+        return prop["x-format-hint"].trim();
+      }
+      if (prop.format === "email") return "Formato esperado: nombre@dominio.com";
+      if (prop.format === "uri") return "Formato esperado: https://ejemplo.org";
+      if (prop.format === "date" || xui === "date") return "Formato de fecha: DD/MM/AAAA o AAAA-MM-DD";
+      if (prop["x-format"] === "cuit" || /cuit|cuil/i.test(key)) {
+        return "Formato CUIT/CUIL: 20-12345678-9 (podés pegarlo con o sin guiones)";
+      }
+      const ph = typeof prop["x-placeholder"] === "string" ? prop["x-placeholder"].trim() : "";
+      if (/^(ej\.?:|formato:)/i.test(ph)) return ph;
+      return "";
+    })();
+    if (inferredFormatHint) {
+      const fmtHint = doc.createElement("span");
+      const hintId = `${inputId}_fmt_hint`;
+      fmtHint.id = hintId;
+      fmtHint.className = "field-format-hint";
+      fmtHint.textContent = inferredFormatHint;
+      field.appendChild(fmtHint);
+      fieldHintIds.set(key, hintId);
     }
 
     if (xui === "file-picker") {
@@ -921,16 +1037,38 @@ export function renderDeclarativeForm(
           if (targetFields.length > 0) {
             const mapBox = doc.createElement("div");
             mapBox.className = "csv-mapping-box";
+            const mapHead = doc.createElement("div");
+            mapHead.className = "inline-actions";
+            mapHead.style.justifyContent = "space-between";
             const mapTitle = doc.createElement("strong");
             mapTitle.textContent = "Mapeo de columnas CSV:";
-            mapBox.appendChild(mapTitle);
+            // Fase 11 #533 (H6 / H5): Visual summary of mapped vs pending required CSV columns
+            const mapSummary = doc.createElement("span");
+            mapSummary.className = "badge csv-mapping-summary";
+            mapHead.append(mapTitle, mapSummary);
+            mapBox.appendChild(mapHead);
 
             const mapping: Record<string, string> = {};
+            const rowEls = new Map<string, HTMLElement>();
+            const syncMappingSummary = () => {
+              const readyCount = targetFields.filter((f) => Boolean(mapping[f])).length;
+              const pendingCount = targetFields.length - readyCount;
+              mapSummary.textContent =
+                pendingCount === 0
+                  ? `${readyCount} de ${targetFields.length} columnas obligatorias listas ✓`
+                  : `⚠ ${readyCount} de ${targetFields.length} columnas listas (${pendingCount} pendiente(s))`;
+              mapSummary.className =
+                pendingCount === 0 ? "badge csv-mapping-summary" : "badge badge-warn csv-mapping-summary";
+              for (const tf of targetFields) {
+                rowEls.get(tf)?.classList.toggle("is-unmapped", !mapping[tf]);
+              }
+            };
             const grid = doc.createElement("div");
             grid.className = "csv-mapping-grid";
             for (const tf of targetFields) {
               const row = doc.createElement("label");
               row.className = "csv-mapping-row";
+              rowEls.set(tf, row);
               const span = doc.createElement("span");
               span.textContent = tf;
               const sel = doc.createElement("select");
@@ -959,10 +1097,12 @@ export function renderDeclarativeForm(
                 if (sel.value) mapping[tf] = sel.value;
                 else delete mapping[tf];
                 csvColumnMaps.set(key, { ...mapping });
+                syncMappingSummary();
               });
               row.append(span, sel);
               grid.appendChild(row);
             }
+            syncMappingSummary();
             csvColumnMaps.set(key, mapping);
             mapBox.appendChild(grid);
             csvPreviewBox.appendChild(mapBox);
@@ -1097,9 +1237,46 @@ export function renderDeclarativeForm(
         void renderCsvPreview(firstCsv);
       };
 
-      // Fase 1 #34: Allow dropping files directly onto a file-picker control
+      // Fase 1 #34 + Fase 11 #531: Differentiated dropzone visual states (resting, valid hover, unsupported format)
       wrap.dataset.dropField = key;
+      const dropHintEl = doc.createElement("span");
+      dropHintEl.className = "dropzone-live-hint muted";
+      dropHintEl.textContent = accept && accept.length > 0
+        ? `Podés arrastrar archivos acá (${accept.join(", ")})`
+        : "Podés arrastrar archivos acá o elegirlos con el botón";
+      wrap.appendChild(dropHintEl);
+
+      const evaluateDraggedItemsValid = (dt: DataTransfer | null): boolean => {
+        if (!accept || accept.length === 0 || !dt) return true;
+        const allowedLower = accept.map((a) => a.toLowerCase());
+        const files = Array.from(dt.files ?? []);
+        if (files.length > 0) {
+          return files.every((f) =>
+            allowedLower.some((ext) => f.name.toLowerCase().endsWith(ext))
+          );
+        }
+        return true;
+      };
+      wrap.addEventListener("dragover", (ev: DragEvent) => {
+        ev.preventDefault();
+        const valid = evaluateDraggedItemsValid(ev.dataTransfer);
+        wrap.classList.toggle("is-drop-valid", valid);
+        wrap.classList.toggle("is-drop-invalid", !valid);
+        dropHintEl.textContent = valid
+          ? "✓ Soltá el archivo para cargarlo"
+          : `✗ Formato no admitido (se espera ${accept?.join(", ") ?? "archivo válido"})`;
+      });
+      const resetDropzoneState = () => {
+        wrap.classList.remove("is-drop-valid", "is-drop-invalid");
+        dropHintEl.textContent = accept && accept.length > 0
+          ? `Podés arrastrar archivos acá (${accept.join(", ")})`
+          : "Podés arrastrar archivos acá o elegirlos con el botón";
+      };
+      wrap.addEventListener("dragleave", resetDropzoneState);
+      wrap.addEventListener("drop", resetDropzoneState);
+
       formOpts?.onRegisterDropTarget?.(wrap, accept, (dropped) => {
+        resetDropzoneState();
         void acceptIncomingFiles(dropped);
       });
 
@@ -2354,10 +2531,16 @@ export function renderDeclarativeForm(
       input.id = inputId;
       input.name = key;
       if (prop.type === "number" || prop.type === "integer") {
-        input.type = "number";
-        if (prop.type === "number") input.step = "any";
-        if (prop.minimum !== undefined) input.min = String(prop.minimum);
-        if (prop.maximum !== undefined) input.max = String(prop.maximum);
+        // Fase 11 #512: Use decimal inputMode text when x-forgiving is enabled, else standard number
+        if (prop["x-forgiving"]) {
+          input.type = "text";
+          input.inputMode = prop.type === "integer" ? "numeric" : "decimal";
+        } else {
+          input.type = "number";
+          if (prop.type === "number") input.step = "any";
+          if (prop.minimum !== undefined) input.min = String(prop.minimum);
+          if (prop.maximum !== undefined) input.max = String(prop.maximum);
+        }
       } else if (prop.format === "date" || xui === "date") {
         input.type = "date";
       } else if (prop.format === "time" || xui === "time") {
@@ -2386,7 +2569,9 @@ export function renderDeclarativeForm(
 
       valueReaders.set(key, () => {
         if (prop.type === "number" || prop.type === "integer") {
-          return input.value === "" ? "" : Number(input.value);
+          if (input.value.trim() === "") return "";
+          const norm = normalizeForgivingInput(input.value, "number");
+          return Number(norm);
         }
         return input.value;
       });
@@ -2399,6 +2584,7 @@ export function renderDeclarativeForm(
     }
 
     field.appendChild(errEl);
+    syncAriaDescribedBy(key, false);
     getSectionTarget(prop).appendChild(field);
     fieldContainers.set(key, { el: field, cond: prop["x-visible-when"] });
   }
@@ -2647,7 +2833,37 @@ export function renderDeclarativeForm(
     formOpts?.onDirtyChange?.(false);
   });
 
-  actionsRow.append(submitBtn, dupBtn, resetBtn);
+  // Fase 11 #514 (H7 Efficiency): Optional "Guardar y cargar otro" button preserving sticky context fields
+  let submitAndAddAnother = false;
+  const hasStickyFields = Object.values(properties).some((p) => p["x-sticky"] === true);
+  const enableSaveAndNew = schema?.["x-save-and-new"] === true || hasStickyFields;
+  const saveAndNewBtn = doc.createElement("button");
+  saveAndNewBtn.type = "button";
+  saveAndNewBtn.className = "btn save-and-new-btn";
+  saveAndNewBtn.textContent = `${submitLabel} y cargar otro`;
+  saveAndNewBtn.hidden = !enableSaveAndNew;
+  saveAndNewBtn.addEventListener("click", () => {
+    submitAndAddAnother = true;
+    if (typeof form.requestSubmit === "function") {
+      form.requestSubmit();
+    } else {
+      form.dispatchEvent(new Event("submit", { cancelable: true }));
+    }
+  });
+
+  actionsRow.append(submitBtn, saveAndNewBtn, dupBtn, resetBtn);
+  // Fase 11 #534 (H1 / H9): Never leave a disabled write/import button silent — display explicit reason
+  const explicitDisabledReason =
+    formOpts?.disabledReason?.trim() ||
+    (typeof schema?.["x-disabled-reason"] === "string" ? schema["x-disabled-reason"].trim() : "");
+  if (explicitDisabledReason) {
+    submitBtn.disabled = true;
+    saveAndNewBtn.disabled = true;
+    const reasonEl = doc.createElement("span");
+    reasonEl.className = "disabled-reason-hint muted";
+    reasonEl.textContent = explicitDisabledReason;
+    actionsRow.appendChild(reasonEl);
+  }
   form.appendChild(actionsRow);
 
   // Ctrl+Enter / Cmd+Enter submits form from any input/textarea/editor (#24)
@@ -2676,6 +2892,8 @@ export function renderDeclarativeForm(
       if (container && container.el.dataset.condHidden === "true") {
         continue;
       }
+      applyForgivingForKey(key);
+      blurredFields.add(key);
       const reader = valueReaders.get(key);
       const val = reader ? reader() : null;
       const errMsg = validateFieldValue(key, prop, val, required.has(key));
@@ -2764,10 +2982,23 @@ export function renderDeclarativeForm(
         errorSummary.hidden = false;
       }
       fieldInputEls.get(firstInvalidKey)?.focus();
+      submitAndAddAnother = false;
       return;
     }
     errorSummary.hidden = true;
     errorSummary.replaceChildren();
+
+    const wantSaveAndNew = submitAndAddAnother;
+    submitAndAddAnother = false;
+
+    // Fase 11 #544 (H3 / H9): Run onSubmit BEFORE clearing draft or form fields so any network/SQLite/timeout
+    // failure keeps the user's loaded inputs and session draft 100% intact!
+    try {
+      await onSubmit(payload);
+    } catch {
+      persistDraft();
+      return;
+    }
 
     // Fase 2 #65: Save submitted record (excluding ephemeral file handles) for 1-click duplication
     const reusableSnap: Record<string, unknown> = {};
@@ -2779,10 +3010,30 @@ export function renderDeclarativeForm(
     lastSubmittedPayloads.set(lastKey, reusableSnap);
     dupBtn.hidden = false;
 
+    if (wantSaveAndNew) {
+      // Fase 11 #514: Keep sticky context fields (`x-sticky: true`), reset the rest and focus first editable
+      let firstNonStickyKey: string | null = null;
+      for (const [k, prop] of Object.entries(properties)) {
+        if (prop["x-sticky"] === true) continue;
+        if (!firstNonStickyKey) firstNonStickyKey = k;
+        valueResetters.get(k)?.();
+        touchedFields.delete(k);
+        blurredFields.delete(k);
+        setFieldError(k, null);
+      }
+      syncConditionalFields();
+      if (draftKey) clearFormDraft(draftKey);
+      draftNotice.hidden = true;
+      formOpts?.onDirtyChange?.(false);
+      if (firstNonStickyKey) {
+        fieldInputEls.get(firstNonStickyKey)?.focus();
+      }
+      return;
+    }
+
     if (draftKey) clearFormDraft(draftKey);
     draftNotice.hidden = true;
     formOpts?.onDirtyChange?.(false);
-    await onSubmit(payload);
   });
 
   // Fase 1 #11: Auto-focus first editable field when opening a form view
