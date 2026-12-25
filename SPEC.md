@@ -1,8 +1,8 @@
 # Especificación Técnica: `paltaforma` — Plataforma Modular de Aplicaciones Python (Tauri v2 + Pyodide)
 
-**Versión del documento:** 3.1 (revisión del RFC; binario host en `0.3.0` con Fases 1, 2, 3 y 4 Estrategia B implementadas)
+**Versión del documento:** 4.0 (especificación consolidada; binario host en `0.3.0` con Fases 1, 2, 3, 4 Estrategia B + 600 mejoras QoL implementadas)
 
-**Estado:** Fases 1, 2, 3 y 4 (`native.exchange` Estrategia B) implementadas (host `v0.3.0`, 43 tests Rust + 36 tests frontend + 5 tests Python)
+**Estado:** Fases 1, 2, 3 y 4 (`native.exchange` Estrategia B) + 100 QoL base + 500 QoL (Fases 1–10) implementadas (host `v0.3.0`, 51 tests Rust + 80 tests frontend en 20 suites Vitest + 14 tests Python; 0 `any` en TypeScript de producción y 0 `.unwrap()` en Rust de producción)
 
 **Nombre oficial / binario:** `paltaforma`
 
@@ -33,6 +33,7 @@ Esta especificación se organiza en tres fases:
 - **Fase 2 (Expansión — Apéndice A — IMPLEMENTADA):** Perfiles múltiples concurrentes (`profile_id`), CRUD de perfiles, suspensión automática por inactividad, modo seguro de solo lectura, canal binario nativo (`capability_call_binary`), `write_handle` con cuota anti *sparse-file* y fallback `EXDEV`, `read_bytes`, `private_storage_mb`, `copy_to_profile_asset` con sanitizador SVG, `native.typst` ampliado (`@platform/receipt:1.0`, `@platform/letter:1.0`, papel apaisado/legal/térmico, `PDF/A-2b` y `PDF/UA-1`, `print_profile.json` + `/_assets/<slot>`, `render_preview` SVG vía `<img src="blob:...">` y `render_from_sqlite`), `native.net` ampliado (comodines de subdominio de una etiqueta, `auth_profiles` en llavero del SO `keyring` con limpieza de cabeceras custom en redirección *cross-origin*, caché condicional `net_cache`, `allow_user_urls`, `download_and_save`, *rate limiting* token-bucket y auditoría de red), `FTS5` + `JSON1` en SQLite, *Drag & Drop*, respaldos `.appbackup` cifrados (`XChaCha20-Poly1305` + `Argon2id` con AAD) y verificación de registro remoto firmado (`minisign-verify`).
 - **Fase 3 (Ecosistema — Apéndice A — IMPLEMENTADA):** Enlaces externos `paltaforma://` con registro en tiempo de ejecución por SO (incl. AppImage), `tauri-plugin-single-instance`, accesos directos de escritorio y *tainting* en tiempo de ejecución dentro de `CapabilityBroker`, paleta rápida `Ctrl+K` / `Cmd+K`, bandeja del sistema (*System Tray*), `sandboxed_iframe` (`sandbox="allow-scripts"` comunicado únicamente por `window.parent.postMessage`), carpetas persistentes (`folder_id`) con verificación anti-TOCTOU y `O_NOFOLLOW`, paquetes Typst `@preview/*` espejados y verificados por SHA-256, Gestor de plantillas Typst (`templates/*.typ`), *sidecars* externos por NDJSON JSON-RPC 2.0 sobre `stdio` verificados por SHA-256 (`native.sidecar`) y alcance opcional `allowed_local_hosts` para LAN/intranet (manteniendo SIEMPRE bloqueado `169.254.169.254`).
 - **Fase 4 (Interoperabilidad Mediada — §12 — IMPLEMENTADA):** Intercambio de datos entre aplicaciones mediado por el Host mediante la **Estrategia B: Fuentes de Datos de Solo Lectura (*Mediated Read-Only Feeds*, `native.exchange`)**, desacoplado por contrato/esquema, con *fast-path* `sqlite_view` ejecutado directo en Rust sin despertar un segundo Worker, autorización *Powerbox* por perfil, mitigación explícita de exfiltración *local → red*, auditoría y revocación inmediata.
+- **Consolidación QoL, Portabilidad y Calidad Estructural (100 QoL base + 500 QoL Fases 1–10 — IMPLEMENTADA):** Modo portátil (`paltaforma.portable`), paquete maestro cifrado de migración de equipo (`.paltamaster`), rotación GFS (*abuelo-padre-hijo*) de auto-respaldos, verificación mensual programada de integridad SQLite, papelera temporal de 7 días para archivos privados (`files/.trash/`), suscripción a múltiples catálogos firmados (`registry.json`) con actualización verificada (`minisign` + SHA-256), internacionalización (`es-AR`, `es-ES`, `en`, `pt-BR`) con formato numérico/monetario independiente, temas `light`/`dark`/`sepia`/`system` y `theme.json` validado, 10 plantillas Typst integradas `@platform/*:1.0` (con portada/TOC, códigos 1D/QR y múltiples membretes por perfil), vistas declarativas `kanban` y `calendar`, modo presentación de diapositivas Markdown, CLI `scripts/paltaforma-cli.py` con 20 subcomandos y verificación estática de contratos Rust ↔ TypeScript ↔ Python.
 
 **Aplicaciones de referencia implementadas:**
 - `org.ejemplo.gestor-gastos` (*Gestor de Gastos*): [examples/gestor-gastos/main.py](examples/gestor-gastos/main.py) (SQLite, importación CSV, HTTPS y PDF).
@@ -47,14 +48,14 @@ Esta especificación se organiza en tres fases:
 | *One-time bootstrap* Pyodide 0.27.5 + 6 *wheels* SHA-256 (§2.2) | Implementado | `src-tauri/src/bootstrap.rs`, `src-tauri/runtime-lock.json` | `bootstrap::tests` + 11/11 artefactos verificados |
 | Esquema `paltaforma-rt`, puente `read_runtime_asset` y CSP (§3.2) | Implementado | `src-tauri/src/protocol.rs`, `src-tauri/src/lib.rs`, `src/worker/pyodide-worker.ts`, `src-tauri/tauri.conf.json` | `protocol::tests` + ejecución live WebKitGTK |
 | `native.sqlite` (§4) | Implementado | `src-tauri/src/plugins/sqlite.rs` | `plugins::sqlite::tests` |
-| `native.typst` `=0.14.2` (§5) | Implementado | `src-tauri/src/plugins/typst_pdf.rs` | `plugins::typst_pdf::tests` (2 tests) |
-| `native.net` anti-SSRF + redirecciones manuales (§6.1) | Implementado | `src-tauri/src/plugins/net.rs` | `plugins::net::tests` (3 tests) |
-| `native.files` Powerbox + `save_dialog_atomic` (§6.2) | Implementado | `src-tauri/src/plugins/files.rs`, `src-tauri/src/plugins/mod.rs` | `plugins::files::tests` (2), `plugins::tests` (1) |
-| `native.host` + historial de mensajes (§7.3, §9.1) | Implementado | `src-tauri/src/plugins/host.rs`, `src/history.ts`, `src/main.ts` | `plugins::host::tests`, `history.test.ts` (2) |
-| Manifiesto, instalador `.palta`/`.zip` y empaquetador (§8.1–§8.2) | Implementado | `src-tauri/src/manifest.rs`, `src-tauri/src/installer.rs`, `scripts/package-app.py` | `manifest::tests` (4), `installer::tests` (1) |
+| `native.typst` `=0.14.2` (§5) | Implementado | `src-tauri/src/plugins/typst_pdf.rs`, `typst_templates.rs`, `typst_barcodes.rs` | `plugins::typst_pdf::tests` |
+| `native.net` anti-SSRF + redirecciones manuales (§6.1) | Implementado | `src-tauri/src/plugins/net.rs` | `plugins::net::tests` |
+| `native.files` Powerbox + `save_dialog_atomic` (§6.2) | Implementado | `src-tauri/src/plugins/files.rs`, `src-tauri/src/plugins/mod.rs` | `plugins::files::tests`, `plugins::tests` |
+| `native.host` + historial de mensajes (§7.3, §9.1) | Implementado | `src-tauri/src/plugins/host.rs`, `src/history.ts`, `src/main.ts` | `plugins::host::tests`, `history.test.ts` |
+| Manifiesto, instalador `.palta`/`.zip` y empaquetador (§8.1–§8.2) | Implementado | `src-tauri/src/manifest.rs`, `src-tauri/src/installer.rs`, `scripts/package-app.py`, `scripts/paltaforma-cli.py` | `manifest::tests`, `installer::tests` |
 | Respaldos `.appbackup` con `PRAGMA integrity_check` (§9.2) | Implementado | `src-tauri/src/backup.rs` | `backup::tests` |
-| Paquete de controles declarativos + editor Markdown dividido (§9.3) | Implementado | `src/controls/` (`inputs.ts`, `text-editor.ts`, `visualization.ts`) | `declarative.test.ts` (3), `controls.test.ts` (3) |
-| CI multiplataforma (§10) | Implementado | `.github/workflows/ci-host.yml` | `fmt`, `clippy`, `cargo test` (25), `vite build`, `vitest` (14) |
+| Paquete de controles declarativos + editor Markdown dividido (§9.3) | Implementado | `src/controls/` (`inputs.ts`, `text-editor.ts`, `visualization.ts`, `data-table.ts`, `viz-widgets.ts`, `board-calendar.ts`, `drafts.ts`) | `declarative.test.ts`, `controls.test.ts`, `fase1-qol.test.ts`..`fase10-qol.test.ts` |
+| CI multiplataforma + SDK Python (§10) | Implementado | `.github/workflows/ci-host.yml`, `.github/workflows/pages.yml` | `fmt`, `clippy`, `cargo test` (51), `tsc`, `vite build`, `vitest` (80), `unittest` (14) |
 
 ### 1.1.2 Matriz de Estado de Implementación (Fase 2 — Expansión)
 
@@ -74,12 +75,23 @@ Esta especificación se organiza en tres fases:
 | Capacidad de Fase 3 | Estado | Módulos implementados | Verificación |
 | --- | --- | --- | --- |
 | Enlaces `paltaforma://`, registro en tiempo de ejecución (incl. AppImage), `single-instance`, accesos directos y *tainting* en `CapabilityBroker` | Implementado | `src-tauri/src/deeplink.rs`, `broker.rs`, `lib.rs`, `src/main.ts` | `deeplink::tests` (2), `broker::tests` |
-| Paleta rápida `Ctrl+K` / `Cmd+K` y bandeja del sistema (*System Tray*) | Implementado | `src/command-palette.ts`, `src-tauri/src/lib.rs`, `index.html` | `command-palette.test.ts` (2) |
+| Paleta rápida `Ctrl+K` / `Cmd+K` y bandeja del sistema (*System Tray*) | Implementado | `src/command-palette.ts`, `src-tauri/src/tray.rs`, `src-tauri/src/lib.rs`, `index.html` | `command-palette.test.ts` (2) |
 | `sandboxed_iframe` vía `window.parent.postMessage` (sin `window.hostBridge` ni `allow-same-origin`) | Implementado | `src/sandbox-iframe.ts`, `src-tauri/src/manifest.rs`, `installer.rs` | `sandbox-iframe.test.ts` (1) |
-| Carpetas persistentes (`folder_id`) con verificación anti-TOCTOU y `O_NOFOLLOW` | Implementado | `src-tauri/src/plugins/files.rs`, `manifest.rs`, `config.rs` | `plugins::files::tests` (4) |
-| Paquetes Typst `@preview/*` verificados por SHA-256 y Gestor de plantillas Typst | Implementado | `src-tauri/src/plugins/typst_pdf.rs`, `lib.rs`, `index.html`, `main.ts` | `plugins::typst_pdf::tests` (4) |
-| *Sidecars* NDJSON JSON-RPC 2.0 sobre `stdio` clasificados y verificados por SHA-256 (`native.sidecar`) | Implementado | `src-tauri/src/plugins/sidecar.rs`, `broker.rs`, `manifest.rs` | `plugins::sidecar::tests` (1) |
-| Alcance opcional `allowed_local_hosts` LAN/intranet (manteniendo `169.254.169.254` siempre bloqueado) | Implementado | `src-tauri/src/plugins/net.rs`, `manifest.rs` | `plugins::net::tests` (4) |
+| Carpetas persistentes (`folder_id`) con verificación anti-TOCTOU y `O_NOFOLLOW` | Implementado | `src-tauri/src/plugins/files.rs`, `manifest.rs`, `config.rs` | `plugins::files::tests` |
+| Paquetes Typst `@preview/*` verificados por SHA-256 y Gestor de plantillas Typst | Implementado | `src-tauri/src/plugins/typst_pdf.rs`, `typst_templates.rs`, `src-tauri/src/commands/printing.rs`, `src/templates-ui.ts` | `plugins::typst_pdf::tests` |
+| *Sidecars* NDJSON JSON-RPC 2.0 sobre `stdio` clasificados y verificados por SHA-256 (`native.sidecar`) | Implementado | `src-tauri/src/plugins/sidecar.rs`, `broker.rs`, `manifest.rs` | `plugins::sidecar::tests` |
+| Alcance opcional `allowed_local_hosts` LAN/intranet (manteniendo `169.254.169.254` siempre bloqueado) | Implementado | `src-tauri/src/plugins/net.rs`, `manifest.rs` | `plugins::net::tests` |
+
+### 1.1.4 Matriz de Consolidación: Fase 4 (`native.exchange`), QoL (Fases 1–10) y Arquitectura Modular
+
+| Área consolidada | Estado | Módulos implementados | Verificación |
+| --- | --- | --- | --- |
+| Intercambio mediado entre apps (`native.exchange` Estrategia B, §12) | Implementado | `src-tauri/src/plugins/exchange.rs`, `src-tauri/src/commands/exchange_cmds.rs`, `src/exchange-ui.ts` | `plugins::exchange::tests`, `sdk/test_simulator.py` |
+| Contratos estáticos IPC Rust ↔ TS ↔ Python + tipado TS 100% libre de `any` | Implementado | `src/ipc-types.ts`, `src/__tests__/ipc-contract.test.ts`, `sdk/host.pyi`, `docs/SDK.md` | `ipc-contract.test.ts` (7 tests), `test_simulator.py` (paridad `host.pyi` ↔ simulador ↔ `SDK.md`) |
+| Diagnóstico proactivo, salud del sistema, WAL/EXPLAIN SQLite y perfilador IPC | Implementado | `src-tauri/src/commands/diagnostics.rs`, `src/fase9-diagnostics.ts`, `src/proxy.ts` | `fase9-qol.test.ts` (4 tests) |
+| Modo portátil (`paltaforma.portable`), migración `.paltamaster`, retención GFS y papelera 7d | Implementado | `src-tauri/src/commands/ecosystem.rs`, `src/fase10-ecosystem.ts`, `src-tauri/src/backup.rs`, `plugins/files.rs` | `fase10-qol.test.ts` (6 tests), `backup::tests` |
+| Internacionalización (`es-AR`, `es-ES`, `en`, `pt-BR`), temas (`sepia`, `theme.json`) y ergonomía | Implementado | `src/i18n.ts`, `src/password-strength.ts`, `src/styles.css`, `src-tauri/src/config.rs` | `fase8-qol.test.ts` (7 tests) |
+| CLI de desarrollo, auditoría de módulos, *cookbook* y directorio estático GitHub Pages | Implementado | `scripts/paltaforma-cli.py`, `scripts/cli_docs.py`, `scripts/build-pages-directory.py`, `sdk/cookbook.py`, `site/` | `test_simulator.py` (14 tests), `pages.yml` |
 
 **Fuera de alcance:** `paltaforma` no incluye subsistema de IA integrado (`native.llm`) ni módulo genérico `native.crypto` expuesto a Python.
 
@@ -140,11 +152,13 @@ En Tauri v2, las primitivas IPC (`invoke`) existen solo en el contexto de la ven
 |                                  |                                      |
 |  +-------------------------------v-----------------------------------+  |
 |  |  Módulos Nativos In-Tree (Rust)                                   |  |
-|  |  - `native.sqlite` (rusqlite bundled)                             |  |
-|  |  - `native.typst`  (Typst exacto, plantillas @platform/*)         |  |
-|  |  - `native.net`    (reqwest + rustls, anti-SSRF)                  |  |
-|  |  - `native.files`  (tauri-plugin-dialog, Powerbox lectura)        |  |
-|  |  - `native.host`   (ui.*, app.profile_name / settings_*)          |  |
+|  |  - `native.sqlite`   (rusqlite bundled + FTS5 + JSON1)            |  |
+|  |  - `native.typst`    (Typst =0.14.2, 10 @platform/* + custom .typ)|  |
+|  |  - `native.net`      (reqwest + rustls, anti-SSRF, keyring, cache)|  |
+|  |  - `native.files`    (Powerbox handles, write_handle, folder_id)  |  |
+|  |  - `native.host`     (ui.*, app.profile_name / settings_*)        |  |
+|  |  - `native.sidecar`  (NDJSON JSON-RPC 2.0 sobre stdio, SHA-256)   |  |
+|  |  - `native.exchange` (feeds solo lectura mediados, sqlite_view)   |  |
 |  +-------------------------------------------------------------------+  |
 +-------------------------------------------------------------------------+
 ```
@@ -170,18 +184,23 @@ Para mantener el instalador de `paltaforma` chico sin perder operación offline 
 4. **Presupuesto de disco:** Aprox. **60–120 MB** en `app_data_dir/runtime/`. Una vez completado, toda apertura de aplicaciones funciona **100% offline**.
 5. **Dependencias de un módulo `.zip`:** En Fase 1, un módulo solo puede declarar paquetes ya presentes en el *lockfile* del host (`runtime/wheels_cache/`). Si declara un paquete no incluido, la instalación se rechaza con un aviso claro.
 
-### 2.3 Estructura de Directorios en Disco
+### 2.3 Estructura de Directorios en Disco y Modo Portátil
 
-Todos los datos residen bajo `app_data_dir` del SO (resuelto por Tauri):
+Por defecto todos los datos residen bajo `app_data_dir` del SO (resuelto por Tauri). Si existe un archivo marcador **`paltaforma.portable`** junto al binario ejecutable del host, `paltaforma` activa automáticamente el **modo portátil** y redirige `<app_data_dir>` a `./paltaforma-data/` en esa misma carpeta o unidad USB:
 
 ```text
 <app_data_dir>/
 ├── config/
-│   ├── settings.json               # Preferencias globales no secretas (tema, idioma, papel por defecto)
-│   └── permissions.json            # Apps instaladas y permisos aprobados (escritura atómica)
+│   ├── settings.json               # Preferencias globales no secretas (tema, idioma, respaldos, catálogos)
+│   ├── permissions.json            # Apps instaladas, perfiles y permisos aprobados (escritura atómica)
+│   ├── exchange_links.json         # Vínculos de solo lectura aprobados entre aplicaciones (Fase 4)
+│   ├── sidecars.json               # Registro de binarios sidecar verificados por SHA-256 (Fase 3)
+│   └── window_state.json           # Geometría de ventana validada contra monitores activos
 ├── runtime/
 │   ├── pyodide/                    # Distribución core de Pyodide verificada por SHA-256
-│   └── wheels_cache/               # Wheels verificados por SHA-256 (lockfile del host)
+│   ├── wheels_cache/               # Wheels verificados por SHA-256 (lockfile del host)
+│   └── typst_packages/             # Paquetes @preview/* verificados por SHA-256
+├── pyc_cache/                      # Caché opcional de bytecode por módulo + SHA-256 del código fuente
 ├── temp/
 │   └── files/                      # Archivos temporales del host; se limpian al cerrar e iniciar
 ├── modules/
@@ -190,12 +209,20 @@ Todos los datos residen bajo `app_data_dir` del SO (resuelto por Tauri):
 │       │   └── <version>/          # Código extraído (src/, main.py, assets/icon.png)
 │       ├── manifest.toml           # Copia verificada de module.toml activo
 │       └── profiles/
-│           └── default/            # Fase 1 usa únicamente "default" (etiqueta visible: "Principal")
-│               ├── db/             # Archivos SQLite (<alias>.db)
-│               ├── backups/        # Respaldos previos a migraciones (máx. últimos 3)
-│               └── app_settings.json # Preferencias propias de la app (escritura atómica, máx. 256 KB)
+│           └── <profile_id>/       # "default" ("Principal") en Fase 1; múltiples perfiles desde Fase 2
+│               ├── db/             # Archivos SQLite (<alias>.db + WAL)
+│               ├── backups/        # Respaldos previos a migraciones y puntos de restauración
+│               ├── files/          # Almacenamiento privado clave/valor + papelera 7d (.trash/)
+│               ├── assets/         # Logo y firma gráfica sanitizados del perfil (/_assets/<slot>)
+│               ├── templates/      # Plantillas Typst personalizadas (*.typ) e historial de versiones
+│               ├── net_cache/      # Caché HTTP condicional por dominio
+│               ├── print_profile.json # Membretes, tipografía, encabezados/pies y presets PDF
+│               └── app_settings.json  # Preferencias propias de la app (escritura atómica, máx. 256 KB)
 └── logs/
-    └── host.log                    # Logs rotativos saneados (sin secretos ni rutas sensibles en UI)
+    ├── host.log                    # Logs rotativos saneados (.1, .2, tope acumulado 6 MB)
+    ├── net_audit.jsonl             # Auditoría opcional de red con retención de 7 días
+    ├── exchange_audit.jsonl        # Auditoría rotativa de intercambios mediados (solo metadatos)
+    └── backup_history.json         # Historial local de respaldos automáticos y manuales
 ```
 
 `config/settings.json` **NO DEBE** almacenar claves secretas, tokens ni contraseñas.
@@ -405,11 +432,25 @@ Ambos esquemas aceptan escalares JSON (`string`, `number`, `boolean`, `null`) en
    }
    ```
 
-### 5.3 Contrato de Métodos de `native.typst`
+### 5.3 Contrato de Métodos de `native.typst` y Catálogo Integrado `@platform/*`
 
 | Método IPC (`native.typst`) | Método `host_sdk` | Parámetros | Respuesta | Descripción |
 | --- | --- | --- | --- | --- |
-| `export_pdf` | `host.reports.export_pdf(template, data, suggested_name, options?)` | `{ template, data, suggested_name, options? }` | `{ exported: true, cancelled?, page_count?, size_bytes? }` | Compila una plantilla `@platform/*` y guarda el PDF con `save_dialog_atomic`. |
+| `export_pdf` | `host.reports.export_pdf(template, data, suggested_name, options?)` | `{ template, data, suggested_name, options? }` | `{ exported: true, cancelled?, page_count?, size_bytes? }` | Compila una plantilla `@platform/*` o `templates/*.typ` y guarda el PDF con `save_dialog_atomic`. |
+| `export_batch_pdf` | `host.reports.export_batch(template, items, suggested_name, options?)` | `{ template, items, suggested_name, options? }` | `{ exported: true, cancelled?, page_count?, item_count? }` | Compila múltiples documentos en un único PDF con saltos de página automáticos *(Fase 6)*. |
+| `render_preview` | `host.reports.preview(template, data, options?, page_range?)` | `{ template, data, options?, page_range? }` | `{ page_count, pages: [{ page, svg }], compile_ms }` | Renderiza páginas SVG servidas en el shell exclusivamente mediante `<img src="blob:...">` *(Fase 2)*. |
+| `render_from_sqlite` | `host.reports.from_sqlite(template, db, queries, extra_data?, output?, suggested_name?, options?, page_range?)` | `{ template, db, queries, ... }` | Vista previa SVG o exportación PDF | Ejecuta consultas SQLite en modo solo lectura directo en Rust y alimenta Typst sin serializar filas por WASM *(Fase 2)*. |
+
+**Catálogo completo de plantillas integradas (`src-tauri/src/plugins/typst_templates.rs` + `typst_barcodes.rs`):**
+- `@platform/table:1.0` (tabla multipágina con alineación por columna y fila de totales).
+- `@platform/report:1.0` (informe ejecutivo con KPIs, secciones, tablas, portada opcional `include_cover` y tabla de contenidos `include_toc`).
+- `@platform/receipt:1.0` (comprobante / ticket térmico `58 mm` u `80 mm` y A4, con código QR / barras 1D).
+- `@platform/letter:1.0` y `@platform/letter-official:1.0` (notas formales, membretes múltiples por perfil, firma gráfica y bloques de conformidad).
+- `@platform/invoice:1.0` (factura detallada con desglose impositivo, alícuotas, subtotales y QR).
+- `@platform/labels:1.0` (planchas de etiquetas autoadhesivas con códigos Code128 / EAN-13 / QR en SVG vectorial *in-tree*).
+- `@platform/certificate:1.0` (certificado / constancia apaisada con marco y firma).
+- `@platform/calendar:1.0` (agenda mensual imprimible en grilla A4).
+- `@platform/catalog:1.0` (catálogo visual de productos/servicios agrupados por categoría y precios).
 
 **Estructura de `options`:**
 
@@ -593,6 +634,8 @@ description = "Permite elegir archivos CSV o TXT para importar y guardar informe
 | `[permissions.typst]` | `native.typst` | `host.reports` |
 | `[permissions.net]` | `native.net` | `host.net` |
 | `[permissions.files]` | `native.files` | `host.files` |
+| `[permissions.folders]` *(Fase 3)* | `native.files` | `host.files.pick_folder`, `folder_*` |
+| `[permissions.sidecar]` *(Fase 3)* | `native.sidecar` | `host.sidecar` |
 | `[exchange.feeds.<feed_id>]` / `[permissions.exchange]` *(Fase 4, §12)* | `native.exchange` | `host.exchange` |
 | *(siempre disponible)* | `native.host` | `host.ui`, `host.app` |
 
@@ -603,7 +646,10 @@ description = "Permite elegir archivos CSV o TXT para importar y guardar informe
 3. **Esquema SQLite versionado:** Todo cambio de esquema **DEBE** ejecutarse mediante `host.sqlite(alias).migrate(...)` dentro de `init()`.
 4. **Identificador de archivo:** El token de archivo se llama siempre `file_handle`.
 5. **Rendimiento y memoria:** Objetivo de memoria del Worker **`< 256 MB`** y arranque de instancia **`< 4 s`** en equipo de referencia (4 núcleos, 8 GB RAM, SSD, con *bootstrap* ya en caché local). El shell **PUEDE** cachear el módulo WebAssembly compilado si el WebView de la plataforma lo soporta de forma persistente (se verificará en pruebas por SO).
-6. **Código de referencia:** Ver la implementación completa de la aplicación piloto en [examples/gestor-gastos/main.py](examples/gestor-gastos/main.py) (incluye paginación correcta con `LIMIT 51` y manejo de `HostError` / `truncated`).
+6. **Código de referencia y herramientas SDK/CLI:**
+   - Aplicaciones de referencia: [examples/gestor-gastos/main.py](examples/gestor-gastos/main.py), [examples/kitchen-sink/main.py](examples/kitchen-sink/main.py) y [examples/estudio-facturacion/main.py](examples/estudio-facturacion/main.py).
+   - Stubs tipados y simulador offline: `sdk/host.pyi` (sincronizado automáticamente con `docs/SDK.md` y validado en `sdk/test_simulator.py`), `sdk/host_simulator.py`, `sdk/cookbook.py` y `sdk/module-manifest.schema.json`.
+   - CLI oficial `scripts/paltaforma-cli.py` (con soporte documental en `scripts/cli_docs.py`): subcomandos `new` (`--ci`, `--multi-file`, `--vscode`), `check` (`--strict`), `pack` (`--dev`), `diff`, `test`, `inspect`, `registry`, `docs` (`--user-guide`, `--lang`), `init-workspace`, `logs`, `doctor`, `bench`, `preview-schema`, `seed`, `sdk-docs`, `example-manifest`, `sign`, `bundle-offline` y `audit-module`.
 
 ---
 
@@ -632,22 +678,30 @@ El identificador en `backup.json` **DEBE** ser `module_id`. Al restaurar, el hos
 2. Verifica `module_id` y hashes SHA-256.
 3. Ejecuta `PRAGMA integrity_check` en cada `.db` antes de reemplazar el archivo activo (previa copia automática del estado actual).
 4. **No** amplía permisos efectivos a partir de `manifest.toml` dentro del respaldo.
+5. **Cifrado, retención GFS y paquete maestro de migración (`.paltamaster`):**
+   - Desde Fase 2, `.appbackup` soporta cifrado autenticado `XChaCha20-Poly1305` + `Argon2id` (encabezado `PALTAENC` con AAD), clave de auto-respaldo en el llavero del SO, recifrado (*rekey*) sin restaurar, restauración selectiva y comparación (`diff`) entre dos respaldos.
+   - Los respaldos automáticos soportan programación semanal y esquema de retención **GFS** (*abuelo-padre-hijo*: 1 mensual + últimos 4 semanales + diarios recientes) además de verificación mensual silenciosa de integridad SQLite.
+   - Para cambio completo de equipo, el asistente **«Empaquetar todo `paltaforma`»** genera un paquete maestro `.paltamaster` cifrado con todas las aplicaciones instaladas, perfiles, plantillas y preferencias no secretas.
 
 ### 9.3 Interfaz Declarativa y Paquete de Controles (`src/controls/`)
 
-- **Controles de carga de datos (JSON Schema):** texto (`email`, `uri`), fecha/hora (`date`, `time`, `date-time`), número/entero, slider `x-ui: "range"`, selector `enum`, `x-ui: "radio"`, `x-ui: "multiselect"`, etiquetas dinámicas `x-ui: "tags"`, booleano / `x-ui: "switch"`, `x-ui: "color"` y `x-ui: "file-picker"` (entrega `{ file_handle, display_name, extension, size_bytes, mime_guess }`, mostrando solo nombre base, extensión y tamaño; el widget libera el `file_handle` al quitar o cerrar la vista).
-- **Controles de redacción de texto:** `x-ui: "textarea"` (contador de palabras/caracteres), `x-ui: "markdown-editor"` (barra de formato, modos **Editar / Dividida / Vista previa** con vista previa Markdown segura en tiempo real) y `x-ui: "code"` (validación JSON en vivo cuando `x-language: "json"`).
-- **Herramientas de visualización:** `cards` (KPIs), `chart` (SVG DOM puro sin `innerHTML`: `bar`, `bar-horizontal`, `line`, `donut`), `progress_list`, `key_value`, `timeline`, `table` / `data_table` (filtro cliente, ordenación accesible moviendo nodos `<tr>` y paginación `Anterior`/`Siguiente`), `markdown` (sin HTML crudo; solo enlaces `https://` y `mailto:`), `dashboard` compuesto y `notification`.
+- **Vistas declarativas de nivel superior:** `form`, `data_table`, `dashboard`, `markdown` (con buscador interno, exportación directa a PDF vía `@platform/report:1.0` y **modo presentación de diapositivas** separadas por `---`), `kanban` (tablero accesible con movimiento por teclado y mouse en `src/controls/board-calendar.ts`) y `calendar` (agenda mensual interactiva).
+- **Controles de carga de datos (`src/controls/inputs.ts` + `drafts.ts`):** texto (`email`, `uri`), fecha/hora (`date`, `time`, `date-time`, `date-range`), número/entero, moneda regional `x-ui: "currency"`, slider `x-ui: "range"`, selector `enum`, `x-ui: "combobox"`, `x-ui: "autocomplete"` (respaldado por acción Python), `x-ui: "segmented"`, `x-ui: "radio"`, `x-ui: "multiselect"`, etiquetas `x-ui: "tags"`, booleano / `x-ui: "switch"`, `x-ui: "color"`, `x-ui: "rating"`, `x-ui: "duration"` (`HH:MM`), `x-ui: "repeater"` (ítems hijos dinámicos), `x-ui: "stepper"` (asistente multipaso), `x-ui: "signature-pad"` (captura de trazo a PNG), `x-ui: "json-viewer"` y `x-ui: "file-picker"` (con *Drag & Drop* puntual, vista previa CSV/XLSX/ZIP, mapeo de columnas, conversor de separador decimal `,` ↔ `.`, pegado TSV desde planillas y descarga de plantilla CSV de ejemplo), además de presets de formulario y borradores de sesión.
+- **Controles de redacción de texto (`src/controls/text-editor.ts`):** `x-ui: "textarea"` y `x-ui: "markdown-editor"` (barra de formato, modos **Editar / Dividida / Vista previa**, corrector ortográfico `es-AR`, buscar/reemplazar `Ctrl+H`, snippets `/`, modo máquina de escribir, modo enfoque de párrafo y meta de palabras con barra de progreso) y `x-ui: "code"` (con validación JSON en vivo).
+- **Visualización y tablas (`src/controls/visualization.ts`, `data-table.ts`, `viz-widgets.ts`):** `cards` (KPIs con *sparklines* y copia en un clic), `chart` (SVG DOM puro con paleta Okabe-Ito accesible y cero `innerHTML`: `bar`, `bar-horizontal`, `line`, `donut`, `stacked_bar`, `stacked_area`, `scatter`, `combo`, `waterfall`, `flowchart`, `bar-race`), `calendar_heatmap`, `funnel`, `gauge`, `progress_list`, `key_value`, `timeline`, `diff`, `table` / `data_table` (filtro cliente, presets de filtro, agrupación con subtotales, edición inline opcional, acciones por fila/lote, comparador visual de 2 filas y *drawer* de detalle) y `dashboard` personalizable (reordenar, ocultar y fijar tarjetas).
 
 ---
 
-## 10. CI/CD de Fase 1
+## 10. CI/CD y Publicación Estática
 
-En Fase 1 hay **un único flujo de GitHub Actions** (`ci-host.yml`), mantenido por el equipo de `paltaforma`:
+El repositorio cuenta con dos flujos automatizados en `.github/workflows/`:
 
-- **Matriz:** Windows (`x86_64`), macOS (`aarch64` y `x86_64`) y Linux (`x86_64`, con `libwebkit2gtk-4.1-dev`).
-- **Verificaciones:** formato y lint de Rust, tests unitarios de los cinco módulos *in-tree* y `CapabilityBroker`, tests del proxy `postMessage` y un *smoke test* real de WebView/Worker/CSP en cada SO (para detectar incompatibilidades de `paltaforma-rt` entre WebView2, WKWebView y WebKitGTK).
-- Los detalles exactos de runners y flags viven en el archivo `.github/workflows/ci-host.yml`.
+1. **`ci-host.yml` (verificación continua en cada `push` y `pull_request`):**
+   - **`frontend`:** `tsc --noEmit && vite build` y `vitest run` (20 suites / 80 pruebas unitarias y de contrato estático Rust ↔ TS ↔ plantillas, incluyendo prohibición de `any`).
+   - **`python-sdk`:** pruebas de `sdk/test_simulator.py` (paridad `host.pyi` ↔ `host_simulator.py` ↔ `docs/SDK.md`, auditoría AST y CLI), validación `paltaforma-cli.py check` sobre todos los módulos de `examples/*/` y ejecución de recetas de `sdk/cookbook.py`.
+   - **`rust-host` (matriz Linux `ubuntu-22.04` con `libwebkit2gtk-4.1-dev`, `macos-latest` y `windows-latest`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` y `cargo test` (51 pruebas unitarias y de seguridad sobre los módulos *in-tree*, `CapabilityBroker`, instalador, manifiestos y respaldos).
+2. **`pages.yml` (publicación estática en GitHub Pages):**
+   - Valida los módulos de ejemplo, empaqueta `.palta` deterministas, construye el directorio estático (`site/registry.json`, catálogos de plantillas y extensiones, manual y *landing page*) mediante `scripts/build-pages-directory.py` y firma opcionalmente `registry.json` con `minisign`.
 
 ---
 
