@@ -127,7 +127,7 @@
         <div class="workspace-main">
         <section id="launcher-view" aria-label="Menú lanzador">
           <div id="offline-launcher-banner" class="banner banner-warn" hidden>
-            <span>⊘ Modo sin conexión global activo: las apps solo usarán datos locales y caché.</span>
+            <span id="offline-launcher-banner-text">⊘ Modo sin conexión global activo: las apps solo usarán datos locales y caché.</span>
             <button id="btn-launcher-go-online" type="button" class="btn btn-sm">Volver en línea</button>
           </div>
           <div class="launcher-header">
@@ -192,6 +192,20 @@
               <button id="btn-tabs-scroll-left" type="button" class="btn btn-sm btn-ghost tabs-scroll-btn" aria-label="Desplazar pestañas a la izquierda" hidden>‹</button>
               <nav id="app-tabs" class="tabs" aria-label="Vistas de la aplicación"></nav>
               <button id="btn-tabs-scroll-right" type="button" class="btn btn-sm btn-ghost tabs-scroll-btn" aria-label="Desplazar pestañas a la derecha" hidden>›</button>
+              <div class="tabs-overflow-wrap">
+                <button
+                  id="btn-tabs-overflow"
+                  type="button"
+                  class="btn btn-sm tabs-overflow-btn"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                  aria-controls="tabs-overflow-menu"
+                  hidden
+                >
+                  Más ▾
+                </button>
+                <div id="tabs-overflow-menu" class="context-menu tabs-overflow-menu" role="menu" hidden></div>
+              </div>
             </div>
             <div id="split-view-controls" class="inline-actions" hidden>
               <label class="inline-option">
@@ -200,6 +214,7 @@
               </label>
             </div>
           </div>
+          <span id="app-skeleton-status" class="sr-only" aria-live="polite"></span>
           <div id="app-content-split" class="app-content-split">
             <div id="app-content" class="app-content"></div>
             <div
@@ -355,6 +370,7 @@
             <option value="ticket-80mm">Ticket 80 mm</option>
             <option value="ticket-58mm">Ticket 58 mm</option>
           </select>
+          <span id="preview-paper-icon" class="badge paper-schematic-badge" aria-hidden="true">▯ Vertical</span>
         </label>
         <label class="inline-option">
           <span>Estándar PDF</span>
@@ -435,6 +451,7 @@
           <span>Grises</span>
         </label>
         <button id="btn-toggle-orientation" type="button" class="btn btn-sm" title="Alternar Vertical / Apaisado">↔ Orientación</button>
+        <button id="btn-preview-margin-guides" type="button" class="btn btn-sm" aria-pressed="false" title="Superponer guías visuales de márgenes seguros e área imprimible">Guías de margen</button>
         <button id="btn-preview-twoup" type="button" class="btn btn-sm" aria-pressed="false" title="Vista lado a lado (2 páginas)">2 págs.</button>
         <button id="btn-save-preset" type="button" class="btn btn-sm">Guardar preset</button>
         <button id="btn-delete-preset" type="button" class="btn btn-sm btn-ghost" hidden>Borrar preset</button>
@@ -695,31 +712,38 @@
             <div id="settings-auth-profiles" class="stack"></div>
           </div>
 
-          <hr />
-          <h2>Diagnóstico de conectividad</h2>
-          <div class="inline-actions">
-            <button id="btn-run-net-diag" type="button" class="btn btn-sm">
-              Verificar conectividad, proxy y LAN
-            </button>
-            <span id="settings-net-diag-out" class="muted"></span>
-          </div>
-          <div id="settings-lan-diag-out" class="muted" hidden></div>
+          <details id="settings-advanced-net-disclosure" class="branding-details progressive-disclosure">
+            <summary>
+              <span>Opciones avanzadas y diagnóstico de red</span>
+              <span id="settings-advanced-mod-badge" class="badge" hidden></span>
+            </summary>
+            <div class="stack" style="margin-top: 0.6rem">
+              <h2>Diagnóstico de conectividad</h2>
+              <div class="inline-actions">
+                <button id="btn-run-net-diag" type="button" class="btn btn-sm">
+                  Verificar conectividad, proxy y LAN
+                </button>
+                <span id="settings-net-diag-out" class="muted"></span>
+              </div>
+              <div id="settings-lan-diag-out" class="muted" hidden></div>
 
-          <hr />
-          <h2>Mapa de hosts permitidos vs. contactados</h2>
-          <div id="settings-host-usage-map" class="stack"></div>
+              <hr />
+              <h2>Mapa de hosts permitidos vs. contactados</h2>
+              <div id="settings-host-usage-map" class="stack"></div>
 
-          <hr />
-          <div class="inline-actions" style="justify-content: space-between">
-            <h2 style="margin: 0">Cola offline cooperativa (peticiones pendientes)</h2>
-            <button id="btn-clear-offline-queue" type="button" class="btn btn-sm btn-ghost">Vaciar cola</button>
-          </div>
-          <div id="settings-offline-queue" class="stack"></div>
+              <hr />
+              <div class="inline-actions" style="justify-content: space-between">
+                <h2 style="margin: 0">Cola offline cooperativa (peticiones pendientes)</h2>
+                <button id="btn-clear-offline-queue" type="button" class="btn btn-sm btn-ghost">Vaciar cola</button>
+              </div>
+              <div id="settings-offline-queue" class="stack"></div>
 
-          <hr />
-          <h2>Estadísticas, rate-limit y caché por dominio</h2>
-          <div id="settings-net-ratelimit" class="stack"></div>
-          <div id="settings-net-host-stats" class="stack"></div>
+              <hr />
+              <h2>Estadísticas, rate-limit y caché por dominio</h2>
+              <div id="settings-net-ratelimit" class="stack"></div>
+              <div id="settings-net-host-stats" class="stack"></div>
+            </div>
+          </details>
 
           <hr />
           <div class="inline-actions" style="justify-content: space-between; flex-wrap: wrap">
@@ -780,6 +804,7 @@
               <div id="sqlite-quota-fill" class="hbar-fill"></div>
             </div>
           </div>
+          <div id="sqlite-quota-guidance" hidden></div>
           <div id="private-quota-wrap" class="quota-bar-wrap" hidden>
             <div class="hbar-head">
               <span id="private-quota-label" class="muted">Cuota archivos privados</span>
@@ -1010,6 +1035,7 @@
             </div>
           </div>
           <div id="private-files-type-stats" class="inline-actions" style="flex-wrap: wrap"></div>
+          <nav id="private-files-breadcrumbs" class="priv-breadcrumbs inline-actions" aria-label="Ruta de carpetas privadas" hidden></nav>
           <ul id="private-files-list" class="profiles-list"></ul>
           <details class="branding-details">
             <summary>Papelera temporal de archivos privados (retención 7 días)</summary>
@@ -1086,6 +1112,15 @@
           <details class="branding-details">
             <summary>Fusionar datos desde otro perfil (asistente controlado)</summary>
             <div class="stack" style="margin-top: 0.5rem">
+              <div id="merge-wizard-steps" class="merge-wizard-steps inline-actions" aria-label="Pasos del asistente de fusión">
+                <span class="badge is-step-active" data-merge-step="1">1. Origen</span>
+                <span class="muted" aria-hidden="true">→</span>
+                <span class="badge" data-merge-step="2">2. Tablas</span>
+                <span class="muted" aria-hidden="true">→</span>
+                <span class="badge" data-merge-step="3">3. Vista previa</span>
+                <span class="muted" aria-hidden="true">→</span>
+                <span class="badge" data-merge-step="4">4. Confirmación</span>
+              </div>
               <p class="muted" style="margin: 0; font-size: 0.84rem">
                 Copiá registros de tablas compatibles (<code>INSERT OR IGNORE</code>) desde otro perfil de esta aplicación hacia el perfil activo, sin sobrescribir filas existentes.
               </p>
@@ -1103,7 +1138,11 @@
                   <input id="merge-tables-input" type="text" placeholder="Ej.: clientes, facturas" />
                 </label>
               </div>
-              <div>
+              <div id="merge-preview-box" class="inspect-box" hidden></div>
+              <div class="inline-actions">
+                <button id="btn-merge-preview-counts" type="button" class="btn btn-sm">
+                  Vista previa de conteos
+                </button>
                 <button id="btn-merge-profiles" type="button" class="btn btn-sm btn-primary">
                   Fusionar hacia el perfil activo
                 </button>
@@ -1479,53 +1518,61 @@
             <input id="pref-high-contrast" type="checkbox" />
             <span>Modo alto contraste (WCAG AAA)</span>
           </label>
-          <label class="inline-option">
-            <input id="pref-focus-debugger" type="checkbox" />
-            <span>Depurador visual de foco de teclado (resalta recorrido Tab para auditoría a11y)</span>
-          </label>
-          <label class="inline-option">
-            <input id="pref-vim-nav" type="checkbox" />
-            <span>Navegación estilo Vim (<code>j</code>/<code>k</code> en tablas y listas)</span>
-          </label>
-          <label class="inline-option">
-            <input id="pref-strict-privacy" type="checkbox" />
-            <span>Verificación estricta de privacidad (confirmar antes de cada salida a red no cacheada)</span>
-          </label>
-          <label class="inline-option">
-            <input id="pref-persist-encrypted-drafts" type="checkbox" />
-            <span>Persistir borradores de formularios cifrados en sesión (sobreviven reinicio del Worker)</span>
-          </label>
-          <label class="inline-option">
-            <input id="pref-persist-net-audit-7d" type="checkbox" />
-            <span>Guardar historial persistente rotativo de auditoría de red (últimos 7 días)</span>
-          </label>
-          <label class="form-field">
-            <span>Duración de notificaciones emergentes (toasts)</span>
-            <select id="pref-toast-duration">
-              <option value="4s">4 segundos (predeterminado)</option>
-              <option value="8s">8 segundos (lectura pausada)</option>
-              <option value="manual">Manual (cerrar con botón ×)</option>
-            </select>
-          </label>
-          <div class="inline-actions" style="flex-wrap: wrap">
-            <button id="btn-export-privacy-statement" type="button" class="btn btn-sm">
-              Exportar declaración de privacidad (.md)
-            </button>
-            <button id="btn-export-host-settings" type="button" class="btn btn-sm" title="Exportar preferencias portables (sin rutas locales ni secretos)">
-              Exportar settings.json
-            </button>
-            <button id="btn-import-host-settings" type="button" class="btn btn-sm" title="Importar preferencias portables desde otro equipo">
-              Importar settings.json
-            </button>
-          </div>
-          <label class="inline-option">
-            <input id="pref-dnd" type="checkbox" />
-            <span>Modo No molestar (silenciar avisos emergentes; sigue registrando en historial)</span>
-          </label>
-          <label class="inline-option">
-            <input id="pref-minimize-tray" type="checkbox" />
-            <span>Minimizar a la bandeja del sistema al cerrar</span>
-          </label>
+          <details id="prefs-advanced-disclosure" class="branding-details progressive-disclosure">
+            <summary>
+              <span>Opciones avanzadas de privacidad, teclado y sesiones</span>
+              <span id="prefs-advanced-mod-badge" class="badge" hidden></span>
+            </summary>
+            <div class="stack" style="margin-top: 0.6rem">
+              <label class="inline-option">
+                <input id="pref-focus-debugger" type="checkbox" />
+                <span>Depurador visual de foco de teclado (resalta recorrido Tab para auditoría a11y)</span>
+              </label>
+              <label class="inline-option">
+                <input id="pref-vim-nav" type="checkbox" />
+                <span>Navegación estilo Vim (<code>j</code>/<code>k</code> en tablas y listas)</span>
+              </label>
+              <label class="inline-option">
+                <input id="pref-strict-privacy" type="checkbox" />
+                <span>Verificación estricta de privacidad (confirmar antes de cada salida a red no cacheada)</span>
+              </label>
+              <label class="inline-option">
+                <input id="pref-persist-encrypted-drafts" type="checkbox" />
+                <span>Persistir borradores de formularios cifrados en sesión (sobreviven reinicio del Worker)</span>
+              </label>
+              <label class="inline-option">
+                <input id="pref-persist-net-audit-7d" type="checkbox" />
+                <span>Guardar historial persistente rotativo de auditoría de red (últimos 7 días)</span>
+              </label>
+              <label class="form-field">
+                <span>Duración de notificaciones emergentes (toasts)</span>
+                <select id="pref-toast-duration">
+                  <option value="4s">4 segundos (predeterminado)</option>
+                  <option value="8s">8 segundos (lectura pausada)</option>
+                  <option value="manual">Manual (cerrar con botón ×)</option>
+                </select>
+              </label>
+              <div class="inline-actions" style="flex-wrap: wrap">
+                <button id="btn-export-privacy-statement" type="button" class="btn btn-sm">
+                  Exportar declaración de privacidad (.md)
+                </button>
+                <button id="btn-export-host-settings" type="button" class="btn btn-sm" title="Exportar preferencias portables (sin rutas locales ni secretos)">
+                  Exportar settings.json
+                </button>
+                <button id="btn-import-host-settings" type="button" class="btn btn-sm" title="Importar preferencias portables desde otro equipo">
+                  Importar settings.json
+                </button>
+              </div>
+              <label class="inline-option">
+                <input id="pref-dnd" type="checkbox" />
+                <span>Modo No molestar (silenciar avisos emergentes; sigue registrando en historial)</span>
+              </label>
+              <label class="inline-option">
+                <input id="pref-minimize-tray" type="checkbox" />
+                <span>Minimizar a la bandeja del sistema al cerrar</span>
+              </label>
+            </div>
+          </details>
           <label class="inline-option">
             <input id="pref-open-last-app" type="checkbox" />
             <span>Abrir automáticamente la última app usada al iniciar</span>
@@ -1554,6 +1601,7 @@
               <span class="muted">Recarga Dev</span>
               <input id="pref-key-dev-reload" type="text" placeholder="Ctrl+R" style="width: 130px" />
             </label>
+            <p id="pref-shortcut-collision-warning" class="field-error" role="alert" hidden></p>
             <div class="inline-actions">
               <button id="btn-export-shortcuts" type="button" class="btn btn-sm">Exportar atajos JSON</button>
               <button id="btn-import-shortcuts" type="button" class="btn btn-sm">Importar atajos JSON</button>

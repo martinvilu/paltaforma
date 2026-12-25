@@ -282,6 +282,8 @@ export function filterPaletteCommands(
   });
 }
 
+export const MAX_INITIAL_PALETTE_SUGGESTIONS = 5;
+
 export function bindCommandPalette(
   doc: Document,
   dialog: HTMLDialogElement,
@@ -292,6 +294,7 @@ export function bindCommandPalette(
 ) {
   let filtered: PaletteCommand[] = [];
   let selectedIdx = 0;
+  let showAllInitial = false;
   // Fase 6 #258: Sub-menu drill-down state (ArrowRight expands an app's profiles; ArrowLeft returns)
   let activeSubScope: { title: string; commands: PaletteCommand[] } | null = null;
   // Fase 10 #459: Navigable search query history via Alt+ArrowUp / Alt+ArrowDown
@@ -318,6 +321,32 @@ export function bindCommandPalette(
     dialog.appendChild(previewFooter);
   }
 
+  // Fase 11 #506: Discoverable keyboard navigation affordances bar fixed at bottom of Ctrl+K
+  let affordanceBar = dialog.querySelector<HTMLElement>(".palette-affordance-bar");
+  if (!affordanceBar) {
+    affordanceBar = doc.createElement("div");
+    affordanceBar.className = "palette-affordance-bar muted";
+    affordanceBar.setAttribute("aria-label", "Atajos de navegación de la paleta");
+    const hints: Array<[string, string]> = [
+      ["↑↓", "navegar"],
+      ["↵", "ejecutar"],
+      ["Shift+↵", "modo seguro"],
+      ["→", "perfiles"],
+      ["Alt+↑↓", "historial"],
+      ["Esc", "cerrar"],
+    ];
+    hints.forEach(([keyTxt, descTxt]) => {
+      const item = doc.createElement("span");
+      item.className = "palette-affordance-item";
+      const k = doc.createElement("kbd");
+      k.className = "palette-kbd";
+      k.textContent = keyTxt;
+      item.append(k, doc.createTextNode(` ${descTxt}`));
+      affordanceBar!.appendChild(item);
+    });
+    dialog.appendChild(affordanceBar);
+  }
+
   function updateFooterPreview() {
     if (!previewFooter) return;
     const active = filtered[selectedIdx];
@@ -334,7 +363,20 @@ export function bindCommandPalette(
 
   function render() {
     const sourceCommands = activeSubScope ? activeSubScope.commands : getCommands();
-    filtered = filterPaletteCommands(sourceCommands, input.value, activeSubScope ? undefined : tracker);
+    const allFiltered = filterPaletteCommands(
+      sourceCommands,
+      input.value,
+      activeSubScope ? undefined : tracker
+    );
+    // Fase 11 #507 (Hick's Law): Cap initial empty-query suggestions to top 5 contextual/recent commands
+    const isCappedInitial =
+      !input.value.trim() &&
+      !activeSubScope &&
+      !showAllInitial &&
+      allFiltered.length > MAX_INITIAL_PALETTE_SUGGESTIONS;
+    filtered = isCappedInitial
+      ? allFiltered.slice(0, MAX_INITIAL_PALETTE_SUGGESTIONS)
+      : allFiltered;
     if (selectedIdx >= filtered.length) {
       selectedIdx = Math.max(0, filtered.length - 1);
     }
@@ -455,6 +497,21 @@ export function bindCommandPalette(
       });
       listEl.appendChild(li);
     });
+    if (isCappedInitial) {
+      const moreWrap = doc.createElement("div");
+      moreWrap.className = "palette-show-all-row";
+      const btnMore = doc.createElement("button");
+      btnMore.type = "button";
+      btnMore.className = "btn btn-sm btn-ghost palette-show-all-btn";
+      btnMore.textContent = `Mostrar los ${allFiltered.length} comandos disponibles (o empezá a escribir)…`;
+      btnMore.addEventListener("click", () => {
+        showAllInitial = true;
+        render();
+        input.focus();
+      });
+      moreWrap.appendChild(btnMore);
+      listEl.appendChild(moreWrap);
+    }
     updateFooterPreview();
   }
 
@@ -480,6 +537,7 @@ export function bindCommandPalette(
 
   function open(initialQuery = "") {
     activeSubScope = null;
+    showAllInitial = false;
     input.value = initialQuery;
     selectedIdx = 0;
     render();

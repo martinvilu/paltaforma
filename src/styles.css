@@ -3980,3 +3980,313 @@ mark.table-search-mark {
   outline-offset: 2px !important;
   box-shadow: 0 0 0 4px rgba(225, 29, 72, 0.25) !important;
 }
+
+
+/* ===== Fase 11 — Heurísticas de Usabilidad, Jerarquía Visual y WCAG 2.2 (#501–#545) ===== */
+
+/* #501 (H4 Consistency): Separate destructive actions to the left; keep single primary CTA on the right */
+.dialog-actions .btn-danger {
+  margin-inline-end: auto;
+}
+
+/* #503 Progressive disclosure summary header with modified count badge */
+.progressive-disclosure > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+/* #504 Adaptive tab overflow menu */
+.tabs-overflow-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.tabs-overflow-btn.is-active {
+  border-color: var(--primary);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.tabs-overflow-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 600;
+  min-width: 190px;
+}
+
+.context-menu-item.is-active {
+  font-weight: 600;
+  color: var(--primary);
+}
+
+/* #505 (WCAG 2.2 SC 3.2.6 Consistent Help): Top-right `?` contextual dialog help */
+.dialog-title-help-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.dialog-consistent-help-btn {
+  border-radius: 999px;
+  min-width: 30px;
+  height: 30px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.dialog-consistent-help-box {
+  margin: 0.35rem 0 0.75rem;
+  padding: 0.55rem 0.75rem;
+  border-left: 3px solid var(--primary);
+  background: color-mix(in srgb, var(--primary) 8%, var(--surface));
+  border-radius: 0 var(--radius) var(--radius) 0;
+  font-size: 0.86rem;
+}
+
+/* #506 & #507: Ctrl+K sticky section headers, 5-suggestion cap row & bottom affordance legend */
+.palette-section-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface);
+}
+
+.palette-show-all-row {
+  padding: 0.35rem 0.5rem;
+  text-align: center;
+  border-top: 1px dashed var(--border);
+}
+
+.palette-affordance-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  padding: 0.45rem 0.75rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.76rem;
+  background: color-mix(in srgb, var(--bg) 60%, var(--surface));
+}
+
+.palette-affordance-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+/* #513 Persistent format hints outside placeholder & :user-invalid / :user-valid feedback (#511) */
+.field-format-hint {
+  display: block;
+  font-size: 0.8rem;
+  color: var(--muted);
+  margin-bottom: 0.15rem;
+}
+
+.declarative-form :is(input, select, textarea):is(:user-invalid, .is-field-invalid) {
+  border-color: var(--danger);
+}
+
+.declarative-form :is(input, select, textarea).is-field-valid {
+  border-color: var(--primary);
+}
+
+/* #515 Active filter chips bar in data_table */
+.table-active-filters-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0.35rem 0;
+  font-size: 0.82rem;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--primary);
+  background: color-mix(in srgb, var(--primary) 10%, var(--surface));
+  font-size: 0.8rem;
+}
+
+.filter-chip button {
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 0.15rem;
+  font-weight: 700;
+}
+
+/* #516 Optimal reading measure (65–72 chars, max-width: 70ch) in Markdown views */
+.md-body,
+.md-preview {
+  max-width: 70ch;
+}
+
+.md-body .table-region,
+.md-preview table {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* #517 Floating scrollspy active TOC item */
+.md-toc {
+  position: sticky;
+  top: 3.5rem;
+  align-self: start;
+}
+
+.md-toc-link.is-active-heading {
+  font-weight: 700;
+  color: var(--primary);
+  border-left: 2px solid var(--primary);
+  padding-left: 0.45rem;
+}
+
+/* #519 Floating contextual selection toolbar in markdown-editor */
+.md-selection-toolbar {
+  display: inline-flex;
+  gap: 0.25rem;
+  padding: 0.25rem 0.4rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
+  margin-bottom: 0.25rem;
+}
+
+/* #520 Primary hero KPI vs secondary KPIs in dashboards */
+.kpi-card.kpi-hero {
+  grid-column: span 2;
+  border-left: 4px solid var(--primary);
+}
+
+.kpi-card.kpi-hero .kpi-value {
+  font-size: 1.65rem;
+}
+
+/* #527 Safe printable margin guide overlay on Print Preview */
+.preview-pages.show-margin-guides img,
+.preview-pages.show-margin-guides .preview-page-card {
+  outline: 1px dashed var(--primary);
+  outline-offset: -14px;
+}
+
+/* #531 Distinct dropzone states: idle, valid hover, invalid format */
+.file-picker-wrap.is-drop-valid,
+.drop-overlay.is-drop-valid .drop-overlay-card {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 10%, var(--surface));
+}
+
+.file-picker-wrap.is-drop-invalid,
+.drop-overlay.is-drop-invalid .drop-overlay-card {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+}
+
+/* #541 Zero-CLS skeleton state (`aria-busy="true"`) following modern-web-guidance oklab + forced-colors + reduced-motion */
+.skeleton[aria-busy="true"] {
+  --skeleton-tone: color-mix(in oklab, var(--text) 14%, var(--surface));
+  --skeleton-highlight: color-mix(in oklab, var(--text) 6%, var(--surface));
+  min-height: 180px;
+}
+
+.skeleton[aria-busy="true"] :is(p, h2, h3, li, button, input, .card, .kpi-card) {
+  color: transparent !important;
+  background-color: var(--skeleton-tone) !important;
+  border-color: transparent !important;
+  user-select: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .skeleton[aria-busy="true"] :is(p, h2, h3, li, button, input, .card, .kpi-card) {
+    background-image: linear-gradient(
+      110deg,
+      transparent 35%,
+      var(--skeleton-highlight) 50%,
+      transparent 65%
+    );
+    background-size: 220% 100%;
+    background-attachment: fixed;
+    animation: palta-skeleton-sweep 1.6s linear infinite;
+  }
+}
+
+@keyframes palta-skeleton-sweep {
+  from {
+    background-position: 180% 0;
+  }
+  to {
+    background-position: -40% 0;
+  }
+}
+
+@media (forced-colors: active) {
+  .skeleton[aria-busy="true"] {
+    --skeleton-tone: GrayText;
+    --skeleton-highlight: GrayText;
+  }
+  .skeleton[aria-busy="true"] :is(p, h2, h3, li, button, input) {
+    forced-color-adjust: none;
+  }
+}
+
+/* #543 (WCAG 2.2 SC 2.4.11 Focus Not Obscured): Prevent sticky headers and status bar from hiding focused elements */
+:is(button, input, select, textarea, a, summary, [tabindex]):focus {
+  scroll-margin-top: 4.5rem;
+  scroll-margin-bottom: 3.25rem;
+}
+
+/* #525, #533, #534, #535, #537, #539 complementary Fase 11 UI styles */
+.merge-wizard-steps .badge.is-step-active {
+  background: var(--primary);
+  color: #ffffff;
+  border-color: var(--primary);
+}
+
+.csv-mapping-row.is-unmapped {
+  padding: 0.25rem 0.45rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--warning, #d97706);
+  background: color-mix(in srgb, var(--warning, #d97706) 10%, var(--surface));
+}
+
+.disabled-reason-hint {
+  font-size: 0.82rem;
+  font-style: italic;
+}
+
+.priv-breadcrumbs {
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-size: 0.83rem;
+}
+
+.banner.banner-manual-offline {
+  background: color-mix(in srgb, var(--text) 6%, var(--surface));
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.exchange-link-flow {
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.exchange-arrow {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--primary);
+  font-weight: 600;
+}

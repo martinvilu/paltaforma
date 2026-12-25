@@ -88,9 +88,27 @@ export function initExchangeUi(ctx: ExchangeUiContext) {
       info.className = "stack";
       info.style.gap = "0.2rem";
 
-      const flow = document.createElement("span");
-      flow.className = "exchange-link-flow";
-      flow.textContent = `${l.source_module_name} (${l.source_profile_label}) ──[${l.feed_id} · ${l.schema}]──▶ ${l.target_module_name} (${l.target_profile_label})`;
+      // Fase 11 #539 (Gestalt visual grouping): Aligned Origin -> Read-only filter -> Destination flow
+      const flow = document.createElement("div");
+      flow.className = "exchange-link-flow inline-actions";
+      flow.setAttribute(
+        "aria-label",
+        `Flujo de solo lectura desde ${l.source_module_name} (${l.source_profile_label}) hacia ${l.target_module_name} (${l.target_profile_label}) mediante ${l.feed_id} (${l.schema})`
+      );
+      const originNode = document.createElement("strong");
+      originNode.className = "exchange-node exchange-origin";
+      originNode.textContent = `${l.source_module_name} (${l.source_profile_label})`;
+      const arrowSpan = document.createElement("span");
+      arrowSpan.className = "exchange-arrow";
+      arrowSpan.setAttribute("aria-hidden", "true");
+      arrowSpan.textContent = "──Solo lectura──▶";
+      const feedChip = document.createElement("span");
+      feedChip.className = "badge";
+      feedChip.textContent = `${l.feed_id} · ${l.schema}`;
+      const destNode = document.createElement("strong");
+      destNode.className = "exchange-node exchange-dest";
+      destNode.textContent = `${l.target_module_name} (${l.target_profile_label})`;
+      flow.append(originNode, arrowSpan, feedChip, destNode);
       info.appendChild(flow);
 
       if (l.columns.length > 0) {

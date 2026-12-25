@@ -15,6 +15,7 @@ import {
   type VerifiedTypstPackageStatus,
 } from "./ipc-types";
 import { createSafeSvgPreviewHost, type PreviewPage } from "./print-preview";
+import { translateTypstErrorToActionable } from "./fase11-ux";
 
 export interface TemplatesUiContext {
   getActiveModuleId: () => string | null;
@@ -39,6 +40,13 @@ const TYPST_SNIPPETS: Record<string, string> = {
 export function initTemplatesUi(ctx: TemplatesUiContext) {
   const tplDraftPreviewRenderer = createSafeSvgPreviewHost(document, ctx.elTplLivePreview);
   let tplDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSavedTplSource = "";
+
+  const hasUnsavedTemplateChanges = (): boolean => {
+    const srcEl = document.getElementById("tpl-source-input") as HTMLTextAreaElement | null;
+    if (!srcEl) return false;
+    return srcEl.value !== lastSavedTplSource && srcEl.value.trim().length > 0;
+  };
 
   async function renderLiveTemplateDraftPreview() {
     const activeModuleId = ctx.getActiveModuleId();
@@ -83,7 +91,8 @@ export function initTemplatesUi(ctx: TemplatesUiContext) {
       }
     } catch (e: unknown) {
       const msg = errorMessage(e);
-      ctx.elTplLiveError.textContent = msg;
+      // Fase 11 #528: Translate technical Typst compiler errors into friendly actionable es-AR hints
+      ctx.elTplLiveError.textContent = translateTypstErrorToActionable(msg);
       ctx.elTplLiveError.hidden = false;
       const m = msg.match(/Línea\s+(\d+),\s+col\s+(\d+)/i);
       if (m) {
@@ -172,6 +181,7 @@ export function initTemplatesUi(ctx: TemplatesUiContext) {
             const base = tpl.id.replace(/^@platform\//, "").replace(/:.*$/, "");
             nameIn.value = `mi-${base}`;
             srcIn.value = src;
+            lastSavedTplSource = "";
             await renderLiveTemplateDraftPreview();
           } catch (e: unknown) {
             ctx.showToast("error", errorMessage(e));
@@ -193,6 +203,7 @@ export function initTemplatesUi(ctx: TemplatesUiContext) {
           });
           nameIn.value = tpl.name;
           srcIn.value = src;
+          lastSavedTplSource = src;
           await renderLiveTemplateDraftPreview();
         });
         const btnDel = document.createElement("button");
@@ -231,6 +242,7 @@ export function initTemplatesUi(ctx: TemplatesUiContext) {
       }
     }
 
+    lastSavedTplSource = srcIn.value;
     if (!ctx.dlgTemplates.open) ctx.dlgTemplates.showModal();
   }
 
@@ -260,6 +272,29 @@ export function initTemplatesUi(ctx: TemplatesUiContext) {
     tplDebounceTimer = setTimeout(() => {
       void renderLiveTemplateDraftPreview();
     }, 400);
+  });
+
+  // Fase 11 #530 (H5 Prevention): Warn before discarding unsaved `.typ` edits on Escape or close button
+  ctx.dlgTemplates.addEventListener("cancel", (ev) => {
+    if (
+      hasUnsavedTemplateChanges() &&
+      !window.confirm(
+        "Tenés cambios sin guardar en la plantilla Typst. ¿Descartar los cambios y cerrar? (Cancelá para seguir editando y guardarlos)."
+      )
+    ) {
+      ev.preventDefault();
+    }
+  });
+
+  ctx.dlgTemplates.querySelector('form[method="dialog"]')?.addEventListener("submit", (ev) => {
+    if (
+      hasUnsavedTemplateChanges() &&
+      !window.confirm(
+        "Tenés cambios sin guardar en la plantilla Typst. ¿Descartar los cambios y cerrar? (Cancelá para seguir editando y guardarlos)."
+      )
+    ) {
+      ev.preventDefault();
+    }
   });
 
   ctx.dlgTemplates.addEventListener("close", () => {
@@ -332,6 +367,7 @@ export function initTemplatesUi(ctx: TemplatesUiContext) {
         versionId: verId,
       });
       (document.getElementById("tpl-source-input") as HTMLTextAreaElement).value = restoredSrc;
+      lastSavedTplSource = restoredSrc;
       ctx.showToast("success", "Versión histórica restaurada.");
       await refreshTemplateHistoryUi(name);
     } catch (e: unknown) {
@@ -355,6 +391,7 @@ export function initTemplatesUi(ctx: TemplatesUiContext) {
         name,
         source,
       });
+      lastSavedTplSource = source;
       ctx.showToast("success", `Plantilla '${saved.id}' guardada.`);
       await openTemplatesModal();
       await refreshTemplateHistoryUi(name);

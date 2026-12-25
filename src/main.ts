@@ -45,6 +45,24 @@ import { setEncryptedSessionDraftsEnabled } from "./controls";
 import { initExchangeUi } from "./exchange-ui";
 import { initFase9Diagnostics } from "./fase9-diagnostics";
 import { initFase10Ecosystem } from "./fase10-ecosystem";
+import {
+  countModifiedAdvancedPrefs,
+  createDelayedSkeletonController,
+  describeBackupFreshnessHuman,
+  detectShortcutCollision,
+  enforceSinglePrimaryCta,
+  formatCacheFreshnessLabel,
+  formatCanonicalThreePartError,
+  formatPyodideBootStage,
+  getKeychainSetupGuide,
+  getRelevantPrintControlsForTemplate,
+  installConsistentDialogHelp,
+  renderActionableLauncherEmptyState,
+  renderBackupRestoreImpactSummary,
+  renderLayeredConsentSummary,
+  renderQuotaPreventiveGuidance,
+  syncAdaptiveTabsOverflow,
+} from "./fase11-ux";
 import { initTemplatesUi } from "./templates-ui";
 
 import {
@@ -400,10 +418,41 @@ function updateOfflineToggleUi(offline: boolean) {
   // Fase 3 #144: Always pair color state with unambiguous text symbol
   elBtnOfflineToggle.textContent = offline ? "⊘ Sin conexión" : "● En línea";
   elBtnOfflineToggle.classList.toggle("btn-offline-active", offline);
-  // Fase 2 #89: Visible offline banner inside launcher view
-  if (elOfflineLauncherBanner) elOfflineLauncherBanner.hidden = !offline;
+  // Fase 2 #89 + Fase 11 #537: Differentiate physical loss of connectivity vs manual user-chosen offline mode
+  const physicalOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+  if (elOfflineLauncherBanner) {
+    const bannerTxt = document.getElementById("offline-launcher-banner-text");
+    const goOnlineBtn = document.getElementById("btn-launcher-go-online") as HTMLButtonElement | null;
+    if (physicalOffline) {
+      elOfflineLauncherBanner.hidden = false;
+      elOfflineLauncherBanner.classList.add("banner-warn");
+      elOfflineLauncherBanner.classList.remove("banner-manual-offline");
+      if (bannerTxt) {
+        bannerTxt.textContent =
+          "⚠ Sin internet físico en este momento: tus aplicaciones siguen funcionando con datos locales y caché.";
+      }
+      if (goOnlineBtn) goOnlineBtn.hidden = true;
+    } else if (offline) {
+      elOfflineLauncherBanner.hidden = false;
+      elOfflineLauncherBanner.classList.remove("banner-warn");
+      elOfflineLauncherBanner.classList.add("banner-manual-offline");
+      if (bannerTxt) {
+        bannerTxt.textContent =
+          "⊘ Modo sin conexión elegido por vos: tus aplicaciones solo usan datos locales y caché.";
+      }
+      if (goOnlineBtn) {
+        goOnlineBtn.hidden = false;
+        goOnlineBtn.textContent = "Volver a conectar";
+      }
+    } else {
+      elOfflineLauncherBanner.hidden = true;
+    }
+  }
   refreshStatusIdleText();
 }
+
+window.addEventListener("online", () => updateOfflineToggleUi(Boolean(hostSettings.offline_mode)));
+window.addEventListener("offline", () => updateOfflineToggleUi(Boolean(hostSettings.offline_mode)));
 
 function renderDevConsoleOutput() {
   const mode = elDevConsoleFilter?.value ?? "all";
@@ -874,7 +923,15 @@ const proxy = createWorkerProxyManager({
       at: new Date().toLocaleTimeString("es-AR", { hour12: false }),
     });
     if (bootTelemetryLog.length > 20) bootTelemetryLog.length = 20;
-    renderBootTelemetryBox();
+    // Fase 11 #503: Progressive disclosure counter badge for modified advanced settings
+  const advModCount = countModifiedAdvancedPrefs(hostSettings);
+  const advBadge = document.getElementById("prefs-advanced-mod-badge");
+  if (advBadge) {
+    advBadge.hidden = advModCount === 0;
+    advBadge.textContent = `${advModCount} activo(s)`;
+  }
+  validateCustomShortcutInputsLive();
+  renderBootTelemetryBox();
   },
   getPycCache: async (moduleId, sourceSha256) => {
     const mod = modules.find((m) => m.module_id === moduleId);
@@ -1318,10 +1375,27 @@ function renderLauncher() {
     });
 
   if (filtered.length === 0) {
-    const p = document.createElement("p");
-    p.className = "muted";
-    p.textContent = "No hay aplicaciones que coincidan con tu búsqueda o categoría.";
-    elLauncherGrid.appendChild(p);
+    // Fase 11 #502: Actionable empty state when filters match zero apps
+    elLauncherGrid.appendChild(
+      renderActionableLauncherEmptyState(document, {
+        query: elSearch.value,
+        collection: selectedCollection,
+        category: selectedCategory,
+        statusFilter: launcherStatusFilter,
+        onClearFilters: () => {
+          elSearch.value = "";
+          selectedCollection = "ALL";
+          selectedCategory = "ALL";
+          launcherStatusFilter = "all";
+          document
+            .querySelectorAll<HTMLButtonElement>("#launcher-status-filter .chip-btn")
+            .forEach((b) => b.setAttribute("aria-pressed", b.dataset.status === "all" ? "true" : "false"));
+          renderLauncher();
+        },
+        onInstall: () => elBtnInstallZip.click(),
+        onOpenCatalog: () => document.getElementById("btn-registry")?.click(),
+      })
+    );
     return;
   }
 
@@ -1649,11 +1723,12 @@ async function openApp(
   const mod = modules.find((m) => m.module_id === moduleId);
   if (!mod) return;
 
+  // Fase 11 #545: Stage-by-stage verbalized progress during Pyodide cold/warm startup
   showProgress(
     0.2,
     safeMode
-      ? `Abriendo ${mod.name} en modo seguro...`
-      : `Iniciando ${mod.name} (${profileId})...`
+      ? `Abriendo ${mod.name} en modo seguro…`
+      : formatPyodideBootStage(1, mod.name)
   );
 
   try {
@@ -1662,6 +1737,7 @@ async function openApp(
       previousOpenedSession = { moduleId: activeModuleId, profileId: activeProfileId };
     }
     await proxy.openModule(moduleId, profileId, safeMode);
+    showProgress(0.6, formatPyodideBootStage(2, mod.name));
     activeModuleId = moduleId;
     activeProfileId = profileId;
     tablePagePrefetchCache.clear();
@@ -1809,6 +1885,7 @@ async function openApp(
       });
       currentViewCleanup = async () => frameHandle.cleanup();
     } else {
+      showProgress(0.85, formatPyodideBootStage(3, mod.name));
       activeSchema = await proxy.getUiSchema<DeclarativeSchema>(moduleId, profileId);
       renderAppTabs();
       if (activeSchema.views.length > 0) {
@@ -1894,12 +1971,29 @@ function renderAppTabs() {
     elAppTabs.appendChild(btn);
   });
   syncTabDraftIndicators();
+  // Fase 11 #504: Adaptive overflow dropdown (`Más ▾`) when views exceed 6
+  const syncOverflow = () => {
+    syncAdaptiveTabsOverflow(
+      document,
+      elAppTabs,
+      document.getElementById("btn-tabs-overflow") as HTMLButtonElement | null,
+      document.getElementById("tabs-overflow-menu"),
+      activeSchema.views,
+      currentViewId,
+      (idx) => {
+        void selectTabByIndex(idx);
+      },
+      6
+    );
+  };
+  syncOverflow();
+
   // Fase 8 #355: Show smooth horizontal tab scroll buttons when app has > 8 tabs or overflows
   const btnL = document.getElementById("btn-tabs-scroll-left") as HTMLButtonElement | null;
   const btnR = document.getElementById("btn-tabs-scroll-right") as HTMLButtonElement | null;
   const manyTabs = activeSchema.views.length > 8;
   const syncTabScrollBtns = () => {
-    const overflow = manyTabs || elAppTabs.scrollWidth > elAppTabs.clientWidth + 4;
+    const overflow = !manyTabs && elAppTabs.scrollWidth > elAppTabs.clientWidth + 4;
     if (btnL) btnL.hidden = !overflow;
     if (btnR) btnR.hidden = !overflow;
   };
@@ -2064,6 +2158,18 @@ async function selectTabByIndex(idx: number, recordHistory = true) {
   Array.from(elAppTabs.children).forEach((el, i) => {
     el.setAttribute("aria-selected", i === idx ? "true" : "false");
   });
+  syncAdaptiveTabsOverflow(
+    document,
+    elAppTabs,
+    document.getElementById("btn-tabs-overflow") as HTMLButtonElement | null,
+    document.getElementById("tabs-overflow-menu"),
+    activeSchema.views,
+    vid,
+    (nextIdx) => {
+      void selectTabByIndex(nextIdx);
+    },
+    6
+  );
   updateAppBreadcrumb(String(view.title ?? view.id));
   // Fase 9 #405: Subtle View Transition when switching declarative views (respects prefers-reduced-motion)
   const reducedMotion =
@@ -2113,8 +2219,8 @@ async function executeAction(
     return res;
   } catch (err: unknown) {
     recordActionPerfTiming(modId, action, Date.now() - startedAt, false);
-    // Fase 2 #92: Recoverable error toast with direct "Reintentar" button
-    const msg = errorMessage(err);
+    // Fase 2 #92 + Fase 11 #542: Canonical 3-part error message + direct "Reintentar" button
+    const msg = formatCanonicalThreePartError(errorMessage(err)).formatted;
     const isRecoverable =
       isRecoverableError(err) ||
       /timeout|tiempo límite|offline|conexión|reintent|cancelad/i.test(msg);
@@ -2219,11 +2325,16 @@ async function renderView(view: DeclarativeViewSpec, tablePage: number = 1) {
           const res = await executeAction(modId, String(view.action ?? ""), payload);
           await handleActionResponse(res, outputSlot);
         } catch (err: unknown) {
-          showToast("error", errorMessage(err));
+          showToast("error", formatCanonicalThreePartError(errorMessage(err)).formatted);
+          // Fase 11 #544: Re-throw so renderDeclarativeForm keeps all typed inputs & session draft intact!
+          throw err;
         }
       },
       {
         draftKey: viewKey,
+        disabledReason: getActiveModuleRecord()?.profiles?.[activeProfileId]?.archived
+          ? "Deshabilitado: este perfil está archivado en modo solo lectura."
+          : undefined,
         onDirtyChange: (dirty) => {
           if (dirty) dirtyDraftViews.add(viewKey);
           else dirtyDraftViews.delete(viewKey);
@@ -2255,6 +2366,16 @@ async function renderView(view: DeclarativeViewSpec, tablePage: number = 1) {
     return;
   }
 
+  // Fase 11 #541 (Doherty Threshold): Zero-CLS delayed skeleton (>150 ms) for async data_action views
+  const skeletonCtrl = createDelayedSkeletonController(
+    elAppContent,
+    document.getElementById("app-skeleton-status"),
+    150
+  );
+  if (view.data_action) {
+    skeletonCtrl.start(`Cargando ${String(view.title ?? view.id)}…`);
+  }
+  try {
   if (view.type === "data_table") {
     try {
       // Fase 3 #142: Use prefetched page if already cached, then silently prefetch next page
@@ -2485,6 +2606,10 @@ async function renderView(view: DeclarativeViewSpec, tablePage: number = 1) {
     );
     restoreScroll();
   }
+  } finally {
+    skeletonCtrl.finish();
+    enforceSinglePrimaryCta(elAppContent);
+  }
 }
 
 async function exportMarkdownToPdf(title: string, markdown: string) {
@@ -2592,6 +2717,39 @@ async function persistLastPrintChoices() {
   }).catch(() => {});
 }
 
+function syncPrintToolbarErgonomics() {
+  const paper = (document.getElementById("preview-paper") as HTMLSelectElement | null)?.value ?? "a4";
+  // Fase 11 #526: Visual schematic orientation/paper mini-badge
+  const paperIcon = document.getElementById("preview-paper-icon");
+  if (paperIcon) {
+    if (paper.startsWith("ticket-")) {
+      paperIcon.textContent = "🧾 Rollo térmico";
+    } else if (paper.includes("landscape")) {
+      paperIcon.textContent = "▭ Apaisado";
+    } else {
+      paperIcon.textContent = "▯ Vertical";
+    }
+  }
+  // Fase 11 #529: Hide/disable controls that do not apply to thermal receipt templates
+  const rel = getRelevantPrintControlsForTemplate(activePrintJob?.template ?? "", paper);
+  const duplexWrap = document.getElementById("preview-duplex")?.closest("label") as HTMLElement | null;
+  if (duplexWrap) duplexWrap.hidden = !rel.supportsDuplex;
+  const twoUpBtn = document.getElementById("btn-preview-twoup") as HTMLButtonElement | null;
+  if (twoUpBtn) twoUpBtn.hidden = !rel.supportsTwoUp;
+}
+
+document.getElementById("preview-paper")?.addEventListener("change", () => {
+  syncPrintToolbarErgonomics();
+});
+
+// Fase 11 #527: Toggle visual printable margin guides on Print Preview
+document.getElementById("btn-preview-margin-guides")?.addEventListener("click", (ev) => {
+  const btn = ev.currentTarget as HTMLButtonElement;
+  const next = btn.getAttribute("aria-pressed") !== "true";
+  btn.setAttribute("aria-pressed", next ? "true" : "false");
+  elPreviewPagesContainer.classList.toggle("show-margin-guides", next);
+});
+
 async function openPrintPreviewModal(job: ActivePrintJob | null) {
   if (!activeModuleId) return;
   activePrintJob = job;
@@ -2677,6 +2835,7 @@ async function openPrintPreviewModal(job: ActivePrintJob | null) {
   if (logoHeightOut) logoHeightOut.textContent = String(hMm);
   renderNamedBrandingsSelect(pp);
   (document.getElementById("preview-paper") as HTMLSelectElement).value = pp.paper || "a4";
+  syncPrintToolbarErgonomics();
   // Fase 1 #28: Restore last PDF standard & preset remembered for this profile
   (document.getElementById("preview-standard") as HTMLSelectElement).value = pp.pdf_standard || "1.7";
   const wmSel = document.getElementById("preview-watermark") as HTMLSelectElement;
@@ -2849,6 +3008,7 @@ function getActiveDirectPrintStyleOptions() {
 
 async function refreshPrintPreview() {
   if (!activeModuleId || !activePrintJob) return;
+  syncPrintToolbarErgonomics();
   const paper = (document.getElementById("preview-paper") as HTMLSelectElement).value;
   const pdfStandard = (document.getElementById("preview-standard") as HTMLSelectElement).value;
   const watermark = getActiveWatermarkText();
@@ -3115,6 +3275,12 @@ function renderProfilesModal() {
         ? `${prefixEmoji}${p.label} (${p.profile_id}) — Activo`
         : `${prefixEmoji}${p.label} (${p.profile_id})`;
     info.append(dot, lblText);
+    // Fase 11 #522: Human-language backup freshness badge per profile
+    const bakFresh = describeBackupFreshnessHuman(p.last_backup_at);
+    const bakBadge = document.createElement("span");
+    bakBadge.className = bakFresh.tone === "warn" ? "badge badge-warn" : "badge";
+    bakBadge.textContent = bakFresh.label;
+    info.appendChild(bakBadge);
     if (p.notes) {
       const noteEl = document.createElement("span");
       noteEl.className = "muted";
@@ -3367,10 +3533,23 @@ elBtnHome.addEventListener("click", async () => {
 
 elProfileSelect.addEventListener("change", async () => {
   if (!activeModuleId) return;
+  const modId = activeModuleId;
+  const prevProfile = activeProfileId;
+  const prevLabel =
+    getActiveModuleRecord()?.profiles?.[prevProfile]?.label ?? prevProfile;
   const nextProfile = elProfileSelect.value;
   if (nextProfile && nextProfile !== activeProfileId) {
     if (dlgSettings.open) dlgSettings.close();
-    await openApp(activeModuleId, nextProfile, false);
+    await openApp(modId, nextProfile, false);
+    // Fase 11 #523 (H3 User freedom): Reversible profile switch with quick "Volver al perfil anterior"
+    const nextLabel =
+      getActiveModuleRecord()?.profiles?.[nextProfile]?.label ?? nextProfile;
+    showToast("info", `Cambiaste al perfil «${nextLabel}».`, activeSourceLabel(modId), {
+      label: `Volver a «${prevLabel}»`,
+      onClick: () => {
+        void openApp(modId, prevProfile, false);
+      },
+    });
   }
 });
 
@@ -4143,6 +4322,8 @@ function openInstallConsentModal(zipPath: string, insp: InstallInspection) {
   }
   const sumEl = document.getElementById("install-summary") as HTMLElement;
   sumEl.replaceChildren();
+  // Fase 11 #536: Executive layered consent summary badges above detailed permissions
+  sumEl.appendChild(renderLayeredConsentSummary(document, insp));
   const p = document.createElement("p");
   p.textContent = `${insp.name} (${insp.module_id}) v${insp.version} — ${insp.summary}`;
   sumEl.appendChild(p);
@@ -4353,6 +4534,70 @@ function renderPrivateFilesList() {
     }
     return a.key.localeCompare(b.key, "es-AR");
   });
+
+  // Fase 11 #535: Clickable breadcrumb bar (`Todo › carpeta › subcarpeta`) for hierarchical private files
+  const bcNav = document.getElementById("private-files-breadcrumbs");
+  const filterInput = document.getElementById("private-files-filter") as HTMLInputElement | null;
+  if (bcNav) {
+    bcNav.replaceChildren();
+    const anyNested = lastPrivateFilesSnapshot.some((f) => f.key.includes("/"));
+    if (anyNested) {
+      const setFolderFilter = (prefix: string) => {
+        if (filterInput) filterInput.value = prefix;
+        renderPrivateFilesList();
+      };
+      const rootBtn = document.createElement("button");
+      rootBtn.type = "button";
+      rootBtn.className = !filterVal ? "btn btn-sm btn-primary" : "btn btn-sm btn-ghost";
+      rootBtn.textContent = "Todo";
+      rootBtn.addEventListener("click", () => setFolderFilter(""));
+      bcNav.appendChild(rootBtn);
+
+      const rawFilter = (filterInput?.value ?? "").trim().replace(/\/+$/, "");
+      const parts = rawFilter && rawFilter.includes("/")
+        ? rawFilter.split("/")
+        : rawFilter && lastPrivateFilesSnapshot.some((f) => f.key.toLowerCase().startsWith(`${rawFilter.toLowerCase()}/`))
+          ? [rawFilter]
+          : [];
+      parts.forEach((seg, idx) => {
+        const sep = document.createElement("span");
+        sep.className = "muted";
+        sep.setAttribute("aria-hidden", "true");
+        sep.textContent = "›";
+        const prefix = `${parts.slice(0, idx + 1).join("/")}/`;
+        const segBtn = document.createElement("button");
+        segBtn.type = "button";
+        segBtn.className = idx === parts.length - 1 ? "btn btn-sm btn-primary" : "btn btn-sm btn-ghost";
+        segBtn.textContent = seg;
+        segBtn.addEventListener("click", () => setFolderFilter(prefix));
+        bcNav.append(sep, segBtn);
+      });
+      if (parts.length === 0) {
+        const topDirs = Array.from(
+          new Set(
+            lastPrivateFilesSnapshot
+              .filter((f) => f.key.includes("/"))
+              .map((f) => f.key.split("/")[0])
+          )
+        ).slice(0, 5);
+        for (const td of topDirs) {
+          const sep = document.createElement("span");
+          sep.className = "muted";
+          sep.setAttribute("aria-hidden", "true");
+          sep.textContent = "·";
+          const dirBtn = document.createElement("button");
+          dirBtn.type = "button";
+          dirBtn.className = "btn btn-sm btn-ghost";
+          dirBtn.textContent = `📁 ${td}`;
+          dirBtn.addEventListener("click", () => setFolderFilter(`${td}/`));
+          bcNav.append(sep, dirBtn);
+        }
+      }
+      bcNav.hidden = false;
+    } else {
+      bcNav.hidden = true;
+    }
+  }
 
   if (filtered.length === 0) {
     const li = document.createElement("li");
@@ -4586,13 +4831,33 @@ function renderPrivateFilesList() {
     btnDel.addEventListener("click", async () => {
       if (!window.confirm(`¿Mover '${pf.key}' a la papelera temporal (7 días)?`)) return;
       try {
-        await invoke("move_private_file_to_trash_cmd", {
+        const trashed = await invoke<{ trash_id: string }>("move_private_file_to_trash_cmd", {
           moduleId: modId,
           profileId: pid,
           key: pf.key,
         });
         selectedPrivateFileKeys.delete(pf.key);
-        showToast("info", `Archivo '${pf.key}' movido a la papelera (recuperable por 7 días).`);
+        // Fase 11 #532 (H3 Undo): Immediate 1-click "Deshacer" toast on private file trash deletion
+        showToast(
+          "info",
+          `Archivo '${pf.key}' movido a la papelera (recuperable por 7 días).`,
+          activeSourceLabel(modId),
+          {
+            label: "Deshacer",
+            onClick: () => {
+              void invoke<string>("restore_private_file_from_trash_cmd", {
+                moduleId: modId,
+                profileId: pid,
+                trashId: trashed.trash_id,
+              })
+                .then(async (restoredKey) => {
+                  showToast("success", `Archivo '${restoredKey}' restaurado en su lugar.`);
+                  await refreshDataModal();
+                })
+                .catch((err: unknown) => showToast("error", errorMessage(err)));
+            },
+          }
+        );
         await refreshDataModal();
       } catch (e: unknown) {
         showToast("error", errorMessage(e));
@@ -4789,6 +5054,11 @@ async function refreshDataModal() {
   const quotaPct = document.getElementById("sqlite-quota-pct") as HTMLElement | null;
   const quotaFill = document.getElementById("sqlite-quota-fill") as HTMLElement | null;
   const quotaMb = stats.sqlite_quota_mb || 0;
+  const quotaGuidanceBox = document.getElementById("sqlite-quota-guidance");
+  if (quotaGuidanceBox) {
+    quotaGuidanceBox.replaceChildren();
+    quotaGuidanceBox.hidden = true;
+  }
   if (quotaWrap && quotaLbl && quotaPct && quotaFill) {
     if (quotaMb > 0) {
       const quotaBytes = quotaMb * 1024 * 1024;
@@ -4798,6 +5068,17 @@ async function refreshDataModal() {
       quotaFill.style.width = `${pct}%`;
       quotaFill.dataset.level = pct >= 85 ? "danger" : pct >= 70 ? "warn" : "ok";
       quotaWrap.hidden = false;
+      // Fase 11 #524: Guided preventive action card when SQLite quota reaches >= 85%
+      const guidanceCard = renderQuotaPreventiveGuidance(
+        document,
+        pct,
+        () => document.getElementById("btn-optimize-db")?.click(),
+        () => document.getElementById("btn-create-backup")?.click()
+      );
+      if (guidanceCard && quotaGuidanceBox) {
+        quotaGuidanceBox.appendChild(guidanceCard);
+        quotaGuidanceBox.hidden = false;
+      }
     } else {
       quotaWrap.hidden = true;
     }
@@ -5049,22 +5330,15 @@ function renderBackupInspectionBox(path: string, insp: BackupInspection) {
     box.appendChild(warn);
   }
 
-  // Fase 4 #174: Side-by-side DB row count comparison (Backup vs Live profile)
-  const backupCounts = insp.db_row_counts ?? {};
-  const liveCounts = insp.live_db_row_counts ?? {};
-  if (Object.keys(backupCounts).length > 0) {
-    const cmp = document.createElement("div");
-    cmp.className = "muted";
-    cmp.style.fontSize = "0.84rem";
-    const parts = Object.entries(backupCounts).map(([dbf, bRows]) => {
-      const lRows = liveCounts[dbf] ?? 0;
-      const diff = bRows - lRows;
-      const sign = diff > 0 ? `+${diff}` : `${diff}`;
-      return `${dbf}: respaldo ${bRows} reg. vs actual ${lRows} reg. (${sign})`;
-    });
-    cmp.textContent = `Comparación de registros: ${parts.join(" · ")}`;
-    box.appendChild(cmp);
-  }
+  // Fase 4 #174 + Fase 11 #521: Visual side-by-side impact summary table («Qué va a cambiar»)
+  box.appendChild(
+    renderBackupRestoreImpactSummary(
+      document,
+      insp.live_db_row_counts,
+      insp.db_row_counts,
+      insp.created_at
+    )
+  );
 
   if (insp.integrity_ok && insp.matches_module) {
     // Fase 4 #173: Selective component restore checkboxes
@@ -5239,21 +5513,15 @@ function renderAuditEntries(filterText: string) {
   for (const item of filtered.slice(0, 60)) {
     const li = document.createElement("li");
     li.className = "audit-item";
-    // Fase 2 #88 & Fase 4 #186: Show age, max_age_secs & Vigente/Vencido status on cached responses
+    // Fase 2 #88, Fase 4 #186 & Fase 11 #538: Human-readable cache freshness indicator
     let cacheSuffix = "";
     if (item.from_cache) {
-      const mins =
-        typeof item.cache_age_secs === "number" ? Math.max(0, Math.floor(item.cache_age_secs / 60)) : null;
-      const staleLabel =
-        item.cache_stale === true ? " · Vencido ⚠" : item.cache_stale === false ? " · Vigente ✓" : "";
+      const freshness = formatCacheFreshnessLabel(item.cache_age_secs, item.cache_stale);
       const maxMin =
         typeof item.cache_max_age_secs === "number"
-          ? ` / TTL ${Math.round(item.cache_max_age_secs / 60)} min`
+          ? ` · TTL ${Math.round(item.cache_max_age_secs / 60)} min`
           : "";
-      cacheSuffix =
-        mins !== null
-          ? ` (caché · hace ${mins} min${maxMin}${staleLabel})`
-          : ` (caché${staleLabel})`;
+      cacheSuffix = ` (${freshness}${maxMin})`;
     }
     const st = item.error_code
       ? `ERROR ${item.error_code}`
@@ -5726,7 +5994,9 @@ async function openSettingsModal(
         "check_keychain_health_cmd"
       ).catch(() => ({ available: false, message: "No se pudo verificar el llavero del SO." }));
       if (!kc.available) {
-        kcWarn.textContent = `⚠ ${kc.message}`;
+        // Fase 11 #540: Step-by-step OS keychain unlock/setup instructions by platform
+        const guide = getKeychainSetupGuide(typeof navigator !== "undefined" ? navigator.userAgent : "linux");
+        kcWarn.textContent = `⚠ ${kc.message} — Cómo habilitarlo: ${guide}`;
         kcWarn.hidden = false;
       } else {
         kcWarn.hidden = true;
@@ -7016,6 +7286,33 @@ async function refreshHostLogViewer() {
   }
 }
 
+// Fase 11 #508: Preventive live collision detection for customizable shortcuts
+function validateCustomShortcutInputsLive(): boolean {
+  const warnEl = document.getElementById("pref-shortcut-collision-warning");
+  const pVal = (document.getElementById("pref-key-palette") as HTMLInputElement | null)?.value ?? "";
+  const oVal = (document.getElementById("pref-key-offline") as HTMLInputElement | null)?.value ?? "";
+  const dVal = (document.getElementById("pref-key-dev-reload") as HTMLInputElement | null)?.value ?? "";
+  const collision = detectShortcutCollision(
+    { palette: pVal, offline: oVal, dev_reload: dVal },
+    { palette: "Paleta rápida", offline: "Modo sin conexión", dev_reload: "Recarga Dev" }
+  );
+  if (warnEl) {
+    warnEl.textContent = collision ?? "";
+    warnEl.hidden = !collision;
+  }
+  return !collision;
+}
+
+["pref-key-palette", "pref-key-offline", "pref-key-dev-reload"].forEach((id) => {
+  document.getElementById(id)?.addEventListener("input", () => {
+    validateCustomShortcutInputsLive();
+  });
+});
+
+// Fase 11 #501 & #505: Consistent contextual dialog `?` help + single primary CTA enforcement
+installConsistentDialogHelp(document);
+enforceSinglePrimaryCta(document);
+
 function openHostPrefsModal() {
   (document.getElementById("pref-theme") as HTMLSelectElement).value = hostSettings.theme;
   (document.getElementById("pref-density") as HTMLSelectElement).value = hostSettings.density;
@@ -7099,6 +7396,14 @@ function openHostPrefsModal() {
     "pref-autobackup-hour"
   ) as HTMLInputElement | null;
   if (prefSchedHour) prefSchedHour.value = String(hostSettings.auto_backup_hour ?? 18);
+  // Fase 11 #503: Progressive disclosure counter badge for modified advanced settings
+  const advModCount = countModifiedAdvancedPrefs(hostSettings);
+  const advBadge = document.getElementById("prefs-advanced-mod-badge");
+  if (advBadge) {
+    advBadge.hidden = advModCount === 0;
+    advBadge.textContent = `${advModCount} activo(s)`;
+  }
+  validateCustomShortcutInputsLive();
   renderBootTelemetryBox();
   void renderHostPrefsDynamicPanels();
   void refreshHostLogViewer();
@@ -7672,27 +7977,35 @@ async function initShell() {
       txt.textContent = `Descargando ${e.payload.artifact_id} (${pct}%)...`;
     }
   );
-  // QoL #61: Visual drop overlay on drag-enter / drag-leave
+  // QoL #61 + Fase 11 #531: Visual drop overlay with valid vs unsupported visual states
   await listen("tauri://drag-enter", () => {
     if (activeModuleId) {
       const mod = getActiveModuleRecord();
       const exts = mod?.granted_scopes.files?.read_extensions ?? [];
-      elDropOverlayTitle.textContent = `Soltá archivos para ${mod?.name ?? "la aplicación"}`;
-      elDropOverlayHint.textContent =
-        exts.length > 0
-          ? `Extensiones permitidas: ${exts.join(", ")}`
-          : "Esta aplicación no acepta archivos arrastrados.";
+      const acceptsDrop = exts.length > 0;
+      elDropOverlay.classList.toggle("is-drop-valid", acceptsDrop);
+      elDropOverlay.classList.toggle("is-drop-invalid", !acceptsDrop);
+      elDropOverlayTitle.textContent = acceptsDrop
+        ? `✓ Soltá archivos para ${mod?.name ?? "la aplicación"}`
+        : `✗ ${mod?.name ?? "Esta aplicación"} no admite archivos arrastrados`;
+      elDropOverlayHint.textContent = acceptsDrop
+        ? `Extensiones permitidas: ${exts.join(", ")}`
+        : "Esta aplicación no declara extensiones de lectura en [permissions.files].";
     } else {
-      elDropOverlayTitle.textContent = "Soltá un paquete .palta para instalarlo";
+      elDropOverlay.classList.add("is-drop-valid");
+      elDropOverlay.classList.remove("is-drop-invalid");
+      elDropOverlayTitle.textContent = "✓ Soltá un paquete .palta para instalarlo";
       elDropOverlayHint.textContent = "Se abrirá el modal de inspección y permisos antes de instalar.";
     }
     elDropOverlay.hidden = false;
   });
   await listen("tauri://drag-leave", () => {
     elDropOverlay.hidden = true;
+    elDropOverlay.classList.remove("is-drop-valid", "is-drop-invalid");
   });
   await listen<{ paths?: string[] }>("tauri://drag-drop", async (e) => {
     elDropOverlay.hidden = true;
+    elDropOverlay.classList.remove("is-drop-valid", "is-drop-invalid");
     const paths = e.payload?.paths ?? [];
     if (paths.length === 0) return;
 
@@ -8590,8 +8903,43 @@ document.getElementById("btn-export-all-profiles")?.addEventListener("click", as
   }
 });
 
+// Fase 11 #525: Step-by-step profile merge assistant with count preview & progress indicators
+function highlightMergeWizardStep(stepNum: 1 | 2 | 3 | 4) {
+  document.querySelectorAll<HTMLElement>("[data-merge-step]").forEach((el) => {
+    el.classList.toggle("is-step-active", Number(el.dataset.mergeStep) === stepNum);
+  });
+}
+document.getElementById("merge-source-profile")?.addEventListener("change", () => {
+  highlightMergeWizardStep(2);
+});
+document.getElementById("merge-tables-input")?.addEventListener("input", () => {
+  highlightMergeWizardStep(2);
+});
+document.getElementById("btn-merge-preview-counts")?.addEventListener("click", async () => {
+  if (!activeModuleId) return;
+  const sourceProfile = (
+    document.getElementById("merge-source-profile") as HTMLSelectElement | null
+  )?.value;
+  const previewBox = document.getElementById("merge-preview-box");
+  if (!sourceProfile) {
+    showToast("warning", "Elegí primero un perfil origen distinto al activo.");
+    return;
+  }
+  highlightMergeWizardStep(3);
+  const comparisons = await invoke<ProfileStorageComparison[]>("compare_profiles_storage", {
+    moduleId: activeModuleId,
+  }).catch(() => []);
+  const srcStats = comparisons.find((c) => c.profile_id === sourceProfile);
+  const dstStats = comparisons.find((c) => c.profile_id === activeProfileId);
+  if (previewBox) {
+    previewBox.hidden = false;
+    previewBox.textContent = `Vista previa antes de fusionar: Origen «${srcStats?.label ?? sourceProfile}» (${srcStats?.db_rows ?? 0} registro(s), ${formatBytes(srcStats?.db_bytes ?? 0)}) → Destino «${dstStats?.label ?? activeProfileId}» (${dstStats?.db_rows ?? 0} registro(s) actuales). Se usará INSERT OR IGNORE sin sobrescribir filas existentes.`;
+  }
+});
+
 // #321: Controlled merge of SQLite tables from another profile into active profile
 document.getElementById("btn-merge-profiles")?.addEventListener("click", async () => {
+  highlightMergeWizardStep(4);
   if (!activeModuleId) return;
   const sourceProfile = (
     document.getElementById("merge-source-profile") as HTMLSelectElement | null

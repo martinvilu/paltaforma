@@ -7,6 +7,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { describeMacroSteps } from "./fase11-ux";
 import { formatBytes } from "./declarative";
 import { createSafeSvgPreviewHost, type PreviewPage } from "./print-preview";
 import type {
@@ -222,39 +223,87 @@ document.getElementById("btn-clear-custom-theme")?.addEventListener("click", asy
   }
 });
 
-// #456: User-defined local chained macros
+// #456 + Fase 11 #509: User-defined local chained macros with numbered effect preview & inter-step cancellation
+let cancelMacroRequested = false;
+
 async function runUserMacro(macro: { id: string; name: string; steps: string[] }) {
-  ctx.showToast("info", `Ejecutando macro '${macro.name}' (${macro.steps.length} paso/s)…`);
-  for (const rawStep of macro.steps) {
-    const step = rawStep.trim().toLowerCase();
-    if (!step) continue;
-    if (step === "backup" && ctx.getActiveModuleId()) {
-      await invoke("run_auto_backup_now", {
-        moduleId: ctx.getActiveModuleId(),
-        profileId: ctx.getActiveProfileId(),
-      }).catch(() => {});
-    } else if (step === "offline") {
-      document.getElementById("btn-offline-toggle")?.click();
-    } else if (step === "print") {
-      const last = ctx.getActiveModuleId()
-        ? ctx.lastReportJobByKey.get(`${ctx.getActiveModuleId()}::${ctx.getActiveProfileId()}`)
-        : undefined;
-      if (last) await ctx.openPrintPreviewModal(last);
-      else window.print();
-    } else if (step === "diag" || step === "salud") {
-      ctx.openHostPrefsModal();
-    } else if (step.startsWith("app:")) {
-      const targetId = step.slice(4).trim();
-      if (ctx.getModules().some((m) => m.module_id === targetId)) {
-        await ctx.openApp(targetId, "default", false);
-      }
-    } else if (step.startsWith("tab:") && ctx.getActiveModuleId()) {
-      const tabId = step.slice(4).trim();
-      const idx = ctx.getActiveSchema().views.findIndex((v) => String(v.id).toLowerCase() === tabId);
-      if (idx >= 0) await ctx.selectTabByIndex(idx);
-    }
+  const previewLines = describeMacroSteps(macro.steps);
+  if (previewLines.length === 0) return;
+
+  // Fase 11 #509: Show numbered preview of steps before running multi-step macro
+  if (
+    previewLines.length > 1 &&
+    typeof window !== "undefined" &&
+    typeof window.confirm === "function"
+  ) {
+    const ok = window.confirm(
+      `La macro «${macro.name}» va a ejecutar estos pasos en orden:\n\n${previewLines.join("\n")}\n\n¿Querés ejecutarla ahora?`
+    );
+    if (!ok) return;
   }
-  ctx.showToast("success", `Macro '${macro.name}' finalizada ✓`);
+
+  cancelMacroRequested = false;
+  let banner = document.getElementById("macro-running-banner");
+  if (!banner) {
+    banner = document.createElement("div");
+    banner.id = "macro-running-banner";
+    banner.className = "banner banner-warn";
+    document.querySelector(".topbar")?.insertAdjacentElement("afterend", banner);
+  }
+  const statusSpan = document.createElement("span");
+  const btnCancelMacro = document.createElement("button");
+  btnCancelMacro.type = "button";
+  btnCancelMacro.className = "btn btn-sm btn-danger";
+  btnCancelMacro.textContent = "Cancelar serie";
+  btnCancelMacro.addEventListener("click", () => {
+    cancelMacroRequested = true;
+  });
+  banner.replaceChildren(statusSpan, btnCancelMacro);
+  banner.hidden = false;
+
+  try {
+    for (let idx = 0; idx < macro.steps.length; idx += 1) {
+      if (cancelMacroRequested) {
+        ctx.showToast("info", `Macro '${macro.name}' cancelada antes del paso ${idx + 1}.`);
+        return;
+      }
+      const rawStep = macro.steps[idx];
+      const step = rawStep.trim().toLowerCase();
+      if (!step) continue;
+      statusSpan.textContent = `Macro «${macro.name}» — ${previewLines[idx] ?? rawStep}`;
+
+      if (step === "backup" && ctx.getActiveModuleId()) {
+        await invoke("run_auto_backup_now", {
+          moduleId: ctx.getActiveModuleId(),
+          profileId: ctx.getActiveProfileId(),
+        }).catch(() => {});
+      } else if (step === "offline") {
+        document.getElementById("btn-offline-toggle")?.click();
+      } else if (step === "print") {
+        const last = ctx.getActiveModuleId()
+          ? ctx.lastReportJobByKey.get(`${ctx.getActiveModuleId()}::${ctx.getActiveProfileId()}`)
+          : undefined;
+        if (last) await ctx.openPrintPreviewModal(last);
+        else window.print();
+      } else if (step === "diag" || step === "salud") {
+        ctx.openHostPrefsModal();
+      } else if (step.startsWith("app:")) {
+        const targetId = step.slice(4).trim();
+        if (ctx.getModules().some((m) => m.module_id === targetId)) {
+          await ctx.openApp(targetId, "default", false);
+        }
+      } else if (step.startsWith("tab:") && ctx.getActiveModuleId()) {
+        const tabId = step.slice(4).trim();
+        const tabIdx = ctx
+          .getActiveSchema()
+          .views.findIndex((v) => String(v.id).toLowerCase() === tabId);
+        if (tabIdx >= 0) await ctx.selectTabByIndex(tabIdx);
+      }
+    }
+    ctx.showToast("success", `Macro '${macro.name}' finalizada ✓`);
+  } finally {
+    banner.hidden = true;
+  }
 }
 
 function renderMacrosList() {

@@ -1,5 +1,6 @@
 //! Bandeja del sistema (System Tray) y recuperación de ventana principal.
 
+use crate::backup::list_backup_history;
 use crate::config::GlobalSettings;
 use crate::HostState;
 use serde_json::json;
@@ -15,8 +16,88 @@ pub(crate) fn focus_main_window(app: &AppHandle) {
     }
 }
 
+/// Fase 11 #510 (H2 Real-world language): Human-readable status summary for the System Tray menu.
+pub(crate) fn format_tray_status_summary(
+    active_apps: usize,
+    offline: bool,
+    last_backup_iso: Option<&str>,
+) -> String {
+    let apps_part = match active_apps {
+        0 => "Sin apps abiertas".to_string(),
+        1 => "1 app abierta".to_string(),
+        n => format!("{n} apps abiertas"),
+    };
+    let net_part = if offline {
+        "Sin conexión"
+    } else {
+        "En línea"
+    };
+    let backup_part = match last_backup_iso {
+        Some(ts) if ts.len() >= 10 => {
+            let date_part = &ts[..10];
+            let time_part = ts.get(11..16).unwrap_or("");
+            if time_part.is_empty() {
+                format!("Último respaldo {date_part}")
+            } else {
+                format!("Último respaldo {date_part} {time_part}")
+            }
+        }
+        _ => "Sin respaldo reciente".to_string(),
+    };
+    format!("{apps_part} · {net_part} · {backup_part}")
+}
+
 pub(crate) fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri::Wry>> {
     let mut builder = MenuBuilder::new(app);
+    // Fase 11 #510: Verbalized plain-language system status at the top of the tray menu
+    if let Some(state) = app.try_state::<HostState>() {
+        let active = state.broker.list_active_instances();
+        let active_count = active.len();
+        let offline = state.broker.is_offline_mode();
+        let settings = GlobalSettings::load_or_default(&state.broker.paths.settings_path());
+        let mut latest_backup: Option<String> = None;
+        for (mod_id, pid, _) in active.iter() {
+            if let Ok(entries) = list_backup_history(&state.broker.paths, mod_id, pid) {
+                if let Some(first) = entries.first() {
+                    if latest_backup
+                        .as_deref()
+                        .map(|cur| first.timestamp.as_str() > cur)
+                        .unwrap_or(true)
+                    {
+                        latest_backup = Some(first.timestamp.clone());
+                    }
+                }
+            }
+        }
+        if latest_backup.is_none() {
+            for rec in settings.recent_sessions.iter().take(5) {
+                if let Ok(entries) =
+                    list_backup_history(&state.broker.paths, &rec.module_id, &rec.profile_id)
+                {
+                    if let Some(first) = entries.first() {
+                        if latest_backup
+                            .as_deref()
+                            .map(|cur| first.timestamp.as_str() > cur)
+                            .unwrap_or(true)
+                        {
+                            latest_backup = Some(first.timestamp.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let summary_text =
+            format_tray_status_summary(active_count, offline, latest_backup.as_deref());
+        if let Ok(status_item) = MenuItemBuilder::with_id("tray_status_summary", summary_text)
+            .enabled(false)
+            .build(app)
+        {
+            builder = builder.item(&status_item);
+            if let Ok(sep) = PredefinedMenuItem::separator(app) {
+                builder = builder.item(&sep);
+            }
+        }
+    }
     let show_item = MenuItemBuilder::with_id("show", "Mostrar paltaforma")
         .build(app)
         .ok()?;
@@ -243,4 +324,21 @@ pub(crate) fn setup_system_tray(app: &AppHandle) {
         builder = builder.icon(icon.clone());
     }
     let _ = builder.build(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_tray_status_summary;
+
+    #[test]
+    fn tray_status_summary_uses_plain_rioplatense_labels() {
+        assert_eq!(
+            format_tray_status_summary(2, true, Some("2026-12-25T14:20:00Z")),
+            "2 apps abiertas · Sin conexión · Último respaldo 2026-12-25 14:20"
+        );
+        assert_eq!(
+            format_tray_status_summary(0, false, None),
+            "Sin apps abiertas · En línea · Sin respaldo reciente"
+        );
+    }
 }
