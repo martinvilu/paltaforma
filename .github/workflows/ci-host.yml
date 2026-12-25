@@ -19,6 +19,24 @@ jobs:
       - run: npm run build
       - run: npm test
 
+  python-sdk:
+    name: Python SDK, CLI & Example Modules
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Python SDK simulator & contract tests
+        run: python3 -m unittest sdk/test_simulator.py
+      - name: Validate reference modules with paltaforma-cli
+        run: |
+          for d in examples/*/; do
+            python3 scripts/paltaforma-cli.py check "$d"
+          done
+      - name: Smoke-test SDK cookbook recipes
+        run: python3 sdk/cookbook.py
+
   rust-host:
     name: Rust Host (${{ matrix.os }})
     strategy:

@@ -1013,6 +1013,26 @@ class TestHostSimulatorAndCli(unittest.TestCase):
 
         asyncio.run(exercise_new_files_methods())
 
+    def test_sdk_docs_md_in_sync_with_host_pyi(self):
+        """Garantiza que docs/SDK.md esté 100% sincronizado con sdk/host.pyi."""
+        cli = REPO_ROOT / "scripts" / "paltaforma-cli.py"
+        sdk_md = (REPO_ROOT / "docs" / "SDK.md").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "SDK.md"
+            r = subprocess.run(
+                [sys.executable, str(cli), "sdk-docs", "--out", str(out_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            generated = out_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            sdk_md,
+            generated,
+            "docs/SDK.md está desactualizado respecto de sdk/host.pyi; regeneralo con `python3 scripts/paltaforma-cli.py sdk-docs`.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
