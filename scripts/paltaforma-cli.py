@@ -36,6 +36,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cli_docs import (
     EXAMPLE_MANIFEST_TOML,
+    compute_schema_ux_audit,
     render_module_docs,
     render_preview_schema_html,
     render_sdk_docs_from_pyi,
@@ -145,7 +146,12 @@ async def get_ui_schema():
                     "type": "object",
                     "required": ["texto"],
                     "properties": {{
-                        "texto": {{"type": "string", "title": "Mensaje", "minLength": 1}}
+                        "texto": {{
+                            "type": "string",
+                            "title": "Mensaje",
+                            "minLength": 1,
+                            "x-format-hint": "Escribí un mensaje breve para probar la respuesta declarativa",
+                        }}
                     }},
                 }},
             }},
@@ -345,9 +351,10 @@ async def get_ui_schema():
                 "submit_label": "Guardar nota",
                 "input_schema": {
                     "type": "object",
+                    "x-save-and-new": True,
                     "required": ["titulo"],
                     "properties": {
-                        "titulo": {"type": "string", "title": "Título", "minLength": 2}
+                        "titulo": {"type": "string", "title": "Título", "minLength": 2, "x-format-hint": "Usá un título descriptivo de al menos 2 caracteres"}
                     },
                 },
             },
@@ -365,11 +372,31 @@ async def run_action(action: str, payload: dict):
     db = host.sqlite("principal")
     if action == "crear_nota":
         titulo = str(payload.get("titulo", "")).strip()
+        if len(titulo) < 2:
+            return {
+                "type": "notification",
+                "level": "warning",
+                "message": "El título es demasiado corto — Causa: ingresaste menos de 2 caracteres. Acción sugerida: completá un título claro y volvé a guardar.",
+            }
         await db.execute("INSERT INTO notas (titulo) VALUES (?1)", [titulo])
+        last = await db.query("SELECT id FROM notas ORDER BY id DESC LIMIT 1")
+        last_id = last["rows"][0][0] if last.get("rows") else None
         return {
             "type": "notification",
             "level": "success",
             "message": f"Nota '{titulo}' guardada.",
+            "undo_action": "deshacer_nota" if last_id is not None else None,
+            "undo_payload": {"id": last_id} if last_id is not None else None,
+            "refresh_views": ["listado"],
+        }
+    if action == "deshacer_nota":
+        nota_id = payload.get("id")
+        if nota_id is not None:
+            await db.execute("DELETE FROM notas WHERE id = ?1", [nota_id])
+        return {
+            "type": "notification",
+            "level": "info",
+            "message": "Se deshizo el guardado de la nota.",
             "refresh_views": ["listado"],
         }
     if action == "listar_notas":
@@ -378,6 +405,7 @@ async def run_action(action: str, payload: dict):
             "type": "table",
             "columns": ["ID", "Título", "Creado"],
             "rows": res["rows"],
+            "empty_message": "Todavía no cargaste notas. Abrí la pestaña «Nueva nota» para registrar la primera.",
         }
     return {"type": "notification", "level": "warning", "message": f"Acción desconocida: {action}"}
 '''
@@ -1100,6 +1128,15 @@ def inspect_module_ui_schema_warnings(mod_dir: Path, entry: str, mod_meta: dict)
             input_schema = view.get("input_schema") or {}
             props = input_schema.get("properties") if isinstance(input_schema, dict) else None
             if isinstance(props, dict):
+                # Fase 11 #546: Heuristic UX lint for overloaded ungrouped forms (> 10 fields)
+                has_grouping = bool(
+                    (isinstance(input_schema, dict) and input_schema.get("x-steps"))
+                    or any(isinstance(p, dict) and str(p.get("x-section") or "").strip() for p in props.values())
+                )
+                if len(props) > 10 and not has_grouping:
+                    warns.append(
+                        f"Usabilidad UX (#546): El formulario '{vid}' tiene {len(props)} campos sin agrupar; organizalos con 'x-section' o 'x-steps' (stepper) para reducir la carga cognitiva."
+                    )
                 for prop_name, prop_def in props.items():
                     if not isinstance(prop_def, dict):
                         continue
@@ -1110,10 +1147,24 @@ def inspect_module_ui_schema_warnings(mod_dir: Path, entry: str, mod_meta: dict)
                         )
                     else:
                         _check_copy(ptitle, f"vista '{vid}'.properties.{prop_name}.title")
+                    # Fase 11 #546: Warn when a `pattern` field gives no visible hint or explanation
+                    if prop_def.get("pattern") and not (
+                        str(prop_def.get("description") or "").strip()
+                        or str(prop_def.get("x-format-hint") or "").strip()
+                        or str(prop_def.get("x-pattern-message") or "").strip()
+                    ):
+                        warns.append(
+                            f"Usabilidad UX (#546): El campo '{prop_name}' en '{vid}' exige 'pattern' pero no declara 'x-format-hint', 'description' ni 'x-pattern-message'."
+                        )
 
-        for act_key in ("actions", "row_actions"):
+        for act_key in ("header_actions", "actions", "row_actions"):
             acts = view.get(act_key)
             if isinstance(acts, list):
+                primary_count = sum(1 for a in acts if isinstance(a, dict) and a.get("primary") is True)
+                if primary_count > 1:
+                    warns.append(
+                        f"Usabilidad UX (#546): La vista '{vid}' ({act_key}) marca {primary_count} acciones con primary=True; destacá un único CTA principal por vista (#501)."
+                    )
                 for a_idx, act in enumerate(acts):
                     if isinstance(act, dict):
                         lbl = str(act.get("label") or act.get("title") or "").strip()
@@ -1139,10 +1190,14 @@ def cmd_preview_schema(args: argparse.Namespace) -> int:
     if schema is None:
         print("ERROR: No se pudo obtener un diccionario válido desde get_ui_schema().", file=sys.stderr)
         return 1
-    html_out = render_preview_schema_html(manifest, schema, sample_data)
+    ux_audit_on = bool(getattr(args, "ux_audit", False))
+    html_out = render_preview_schema_html(manifest, schema, sample_data, include_ux_audit=ux_audit_on)
     out_path = Path(args.out).resolve() if args.out else (mod_dir / "preview-schema.html")
     out_path.write_text(html_out, encoding="utf-8")
     print(f"Simulador HTML generado ✓ {out_path} ({len(schema.get('views') or [])} vista(s))")
+    if ux_audit_on:
+        ux_report = compute_schema_ux_audit(schema, sample_data)
+        print(str(ux_report["report_text"]))
     return 0
 
 
@@ -1845,11 +1900,11 @@ def audit_module_contract(mod_dir: Path) -> dict[str, object]:
 
     categories: dict[str, dict[str, object]] = {}
 
-    # 1. Manifiesto y contrato base (25 pts)
-    manifest_score = 25 if not errors and manifest is not None else max(0, 25 - len(errors) * 10)
+    # 1. Manifiesto y contrato base (20 pts)
+    manifest_score = 20 if not errors and manifest is not None else max(0, 20 - len(errors) * 8)
     categories["contrato_manifiesto"] = {
         "score": manifest_score,
-        "max": 25,
+        "max": 20,
         "notes": errors if errors else ["module.toml válido y conforme al esquema."],
     }
 
@@ -1870,6 +1925,29 @@ def audit_module_contract(mod_dir: Path) -> dict[str, object]:
         "notes": a11y_warns if a11y_warns else ["Vistas con títulos y etiquetas declarativas claras."],
     }
 
+    # 3b. Fase 11 #550: Usabilidad y ergonomía cognitiva (10 pts)
+    ux_warns = [w for w in warnings if "usabilidad ux" in w.lower() or "texto rioplatense" in w.lower()]
+    ux_score = max(0, 10 - len(ux_warns) * 4)
+    ux_notes: list[str] = list(ux_warns)
+    py_sources = "\n".join(
+        p.read_text(encoding="utf-8", errors="ignore")
+        for p in mod_dir.rglob("*.py")
+        if not any(part in IGNORED_DIR_NAMES for part in p.parts)
+    )
+    has_undo_or_hints = any(
+        tok in py_sources for tok in ("undo_action", "x-format-hint", "x-section", "empty_message")
+    )
+    if not ux_notes:
+        if has_undo_or_hints:
+            ux_notes.append("Jerarquía clara, microcopia rioplatense y patrones ergonómicos (undo/secciones/pistas).")
+        else:
+            ux_notes.append("Formularios y vistas con densidad cognitiva adecuada y microcopia consistente.")
+    categories["usabilidad_ux"] = {
+        "score": ux_score,
+        "max": 10,
+        "notes": ux_notes,
+    }
+
     # 4. Filosofía offline-first (10 pts)
     perms = (manifest or {}).get("permissions") or {}
     net_cfg = perms.get("net") if isinstance(perms, dict) else None
@@ -1887,12 +1965,12 @@ def audit_module_contract(mod_dir: Path) -> dict[str, object]:
         "notes": offline_notes,
     }
 
-    # 5. Pruebas automatizadas presentes (15 pts)
+    # 5. Pruebas automatizadas presentes (10 pts)
     test_files = list(mod_dir.glob("test_*.py")) + list((mod_dir / "tests").glob("test_*.py"))
-    test_score = 15 if test_files else 0
+    test_score = 10 if test_files else 0
     categories["tests"] = {
         "score": test_score,
-        "max": 15,
+        "max": 10,
         "notes": [f"{len(test_files)} archivo(s) de test detectado(s)."]
         if test_files
         else ["Faltan archivos test_*.py con host_simulator.py."],
@@ -2068,6 +2146,11 @@ def main(argv: list[str] | None = None) -> int:
     p_prev = sub.add_parser("preview-schema", help="Generar simulador HTML interactivo desde get_ui_schema() sin Tauri.")
     p_prev.add_argument("dir", help="Carpeta del módulo.")
     p_prev.add_argument("--out", help="Ruta del archivo HTML de salida (opcional).")
+    p_prev.add_argument(
+        "--ux-audit",
+        action="store_true",
+        help="Mostrar mapa visual de jerarquía, conteo de controles por vista y tiempo estimado de carga (#548).",
+    )
     p_prev.set_defaults(func=cmd_preview_schema)
 
     p_seed = sub.add_parser("seed", help="Poblar una base SQLite con filas realistas de prueba.")

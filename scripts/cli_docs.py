@@ -129,8 +129,87 @@ def render_module_docs(manifest: dict, lang: str = "es-AR") -> str:
     return "\n".join(lines)
 
 
-def render_preview_schema_html(manifest: dict, schema: dict, sample_data: dict[str, dict]) -> str:
-    """Fase 4 #196: Genera un simulador HTML standalone para probar get_ui_schema() en el navegador."""
+def compute_schema_ux_audit(schema: dict, sample_data: dict[str, dict] | None = None) -> dict[str, object]:
+    """Fase 11 #548: Mapa visual de jerarquía, conteo de controles por vista y tiempo estimado de carga."""
+    views = [v for v in (schema.get("views") or []) if isinstance(v, dict)]
+    view_summaries: list[dict[str, object]] = []
+    total_controls = 0
+    total_est_seconds = 0
+
+    for idx, view in enumerate(views):
+        vid = str(view.get("id") or f"v_{idx + 1}")
+        vtitle = str(view.get("title") or vid)
+        vtype = str(view.get("type") or "unknown")
+        ctrl_count = 0
+        est_seconds = 0
+        sections: set[str] = set()
+
+        if vtype == "form":
+            in_schema = view.get("input_schema") if isinstance(view.get("input_schema"), dict) else {}
+            props = in_schema.get("properties") if isinstance(in_schema.get("properties"), dict) else {}
+            for pdef in props.values():
+                if not isinstance(pdef, dict):
+                    continue
+                ctrl_count += 1
+                sec = str(pdef.get("x-section") or "").strip()
+                if sec:
+                    sections.add(sec)
+                ptype = str(pdef.get("type") or "string")
+                xui = str(pdef.get("x-ui") or pdef.get("format") or "")
+                if ptype == "boolean" or "enum" in pdef or xui in ("radio", "switch", "range", "color"):
+                    est_seconds += 4
+                elif xui in ("textarea", "markdown-editor", "repeater", "file-picker"):
+                    est_seconds += 14
+                else:
+                    est_seconds += 7
+        else:
+            hdr_acts = view.get("header_actions") if isinstance(view.get("header_actions"), list) else []
+            row_acts = view.get("row_actions") if isinstance(view.get("row_actions"), list) else []
+            ctrl_count = len(hdr_acts) + len(row_acts)
+
+        total_controls += ctrl_count
+        total_est_seconds += est_seconds
+        view_summaries.append(
+            {
+                "id": vid,
+                "title": vtitle,
+                "type": vtype,
+                "controls": ctrl_count,
+                "sections": sorted(sections),
+                "estimated_seconds": est_seconds,
+            }
+        )
+
+    lines = [
+        f"Mapa UX del esquema declarativo ({len(views)} vista(s) · {total_controls} control(es) totales)",
+    ]
+    if len(views) > 6:
+        lines.append(
+            f"  ℹ Pestañas adaptativas (#504): las vistas 7..{len(views)} se agruparán automáticamente bajo 'Más ▾'."
+        )
+    for vs in view_summaries:
+        est_part = f" · tiempo est. completado ~{vs['estimated_seconds']} s" if int(vs["estimated_seconds"]) > 0 else ""
+        sec_part = f" · secciones: {', '.join(vs['sections'])}" if vs["sections"] else ""
+        lines.append(
+            f"  ├─ [{vs['type']}] {vs['title']} (id={vs['id']}) → {vs['controls']} control(es){sec_part}{est_part}"
+        )
+
+    return {
+        "view_count": len(views),
+        "total_controls": total_controls,
+        "total_estimated_form_seconds": total_est_seconds,
+        "views": view_summaries,
+        "report_text": "\n".join(lines),
+    }
+
+
+def render_preview_schema_html(
+    manifest: dict,
+    schema: dict,
+    sample_data: dict[str, dict],
+    include_ux_audit: bool = False,
+) -> str:
+    """Fase 4 #196 + Fase 11 #548: Genera un simulador HTML standalone para probar get_ui_schema()."""
     mod = manifest.get("module") or {}
     app_name = html_lib.escape(str(mod.get("name", "Paltapp")))
     app_summary = html_lib.escape(str(mod.get("summary", "")))
@@ -207,6 +286,16 @@ def render_preview_schema_html(manifest: dict, schema: dict, sample_data: dict[s
             + "</section>"
         )
 
+    ux_audit_html = ""
+    if include_ux_audit:
+        audit_info = compute_schema_ux_audit(schema, sample_data)
+        ux_audit_html = (
+            '<section class="panel ux-audit-panel" style="margin-bottom: 14px">'
+            "<strong>Auditoría UX del esquema (#548)</strong>"
+            f'<pre class="md-box">{html_lib.escape(str(audit_info["report_text"]))}</pre>'
+            "</section>"
+        )
+
     return f"""<!doctype html>
 <html lang="es-AR">
 <head>
@@ -238,7 +327,7 @@ def render_preview_schema_html(manifest: dict, schema: dict, sample_data: dict[s
     <p>{app_summary or "Generado con paltaforma-cli preview-schema"}</p>
   </header>
   <nav>{"".join(nav_buttons)}</nav>
-  <main>{"".join(sections_html) or "<p>El esquema no declaró vistas.</p>"}</main>
+  <main>{ux_audit_html}{"".join(sections_html) or "<p>El esquema no declaró vistas.</p>"}</main>
   <script>
     const tabs = document.querySelectorAll(".tab");
     const panels = document.querySelectorAll(".panel");

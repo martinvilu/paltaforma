@@ -1033,6 +1033,88 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             "docs/SDK.md está desactualizado respecto de sdk/host.pyi; regeneralo con `python3 scripts/paltaforma-cli.py sdk-docs`.",
         )
 
+    def test_fase11_ux_cli_lint_preview_and_audit(self):
+        """Fase 11 #546–#550: Linting heurístico UI/UX, preview-schema --ux-audit, plantillas new y puntaje usabilidad_ux."""
+        import json
+
+        cli = REPO_ROOT / "scripts" / "paltaforma-cli.py"
+        self.assertTrue((REPO_ROOT / "docs" / "UI-UX-GUIDELINES.md").is_file())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "app-ux"
+            # #549: `paltaforma new` generates starter with x-format-hint, undo_action and actionable empty_message
+            r_new = subprocess.run(
+                [sys.executable, str(cli), "new", "Notas UX", "--dir", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_new.returncode, 0, r_new.stderr)
+            main_src = (mod_dir / "main.py").read_text(encoding="utf-8")
+            self.assertIn("x-format-hint", main_src)
+            self.assertIn("undo_action", main_src)
+            self.assertIn("empty_message", main_src)
+
+            # #548: `paltaforma preview-schema --ux-audit` outputs hierarchy & estimated completion time
+            out_html = Path(tmp) / "preview.html"
+            r_prev = subprocess.run(
+                [
+                    sys.executable,
+                    str(cli),
+                    "preview-schema",
+                    "--ux-audit",
+                    "--out",
+                    str(out_html),
+                    str(mod_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_prev.returncode, 0, r_prev.stderr)
+            self.assertIn("Mapa UX del esquema declarativo", r_prev.stdout)
+            self.assertIn("tiempo est. completado", r_prev.stdout)
+            self.assertIn("Auditoría UX del esquema (#548)", out_html.read_text(encoding="utf-8"))
+
+            # #550: `paltaforma audit-module --json` includes `usabilidad_ux` with full score
+            r_aud = subprocess.run(
+                [sys.executable, str(cli), "audit-module", str(mod_dir), "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_aud.returncode, 0, r_aud.stdout + r_aud.stderr)
+            aud = json.loads(r_aud.stdout)
+            self.assertIn("usabilidad_ux", aud["categories"])
+            self.assertEqual(aud["categories"]["usabilidad_ux"]["score"], 10)
+            self.assertEqual(aud["max_score"], 100)
+
+            # #546: `paltaforma check --strict` flags ungrouped >10-field forms and unhinted `pattern` fields
+            overloaded_fields = ",\n".join(
+                f'"c{i}": {{"type": "string", "title": "Campo {i}"}}' for i in range(12)
+            )
+            (mod_dir / "main.py").write_text(
+                "async def init():\n    return None\n\n"
+                "async def get_ui_schema():\n"
+                "    return {'views': [{'id': 'f', 'title': 'Carga densa', 'type': 'form', 'action': 'ok', "
+                "'input_schema': {'type': 'object', 'properties': {"
+                + overloaded_fields
+                + ", 'codigo': {'type': 'string', 'title': 'Código', 'pattern': '^[A-Z]{3}$'}}}}]}\n\n"
+                "async def run_action(action, payload):\n    return {'type': 'notification', 'message': 'ok'}\n",
+                encoding="utf-8",
+            )
+            r_strict = subprocess.run(
+                [sys.executable, str(cli), "check", "--strict", str(mod_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(r_strict.returncode, 0)
+            combined_out = r_strict.stdout + r_strict.stderr
+            self.assertIn("Usabilidad UX (#546)", combined_out)
+            self.assertIn("sin agrupar", combined_out)
+            self.assertIn("pattern", combined_out)
+
 
 if __name__ == "__main__":
     unittest.main()
