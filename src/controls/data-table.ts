@@ -1467,15 +1467,20 @@ export function renderSortableTable(
     });
     actTd.appendChild(btnCopy);
 
-    for (const act of opts?.rowActions ?? []) {
+    const rowActs = opts?.rowActions ?? [];
+    const buildRowActionButton = (act: RowActionSpec, inMenu = false): HTMLButtonElement => {
       const b = doc.createElement("button");
       b.type = "button";
-      b.className =
-        act.tone === "danger"
+      b.className = inMenu
+        ? act.tone === "danger"
+          ? "context-menu-item btn-danger"
+          : "context-menu-item"
+        : act.tone === "danger"
           ? "btn btn-sm btn-danger"
           : act.tone === "primary"
             ? "btn btn-sm btn-primary"
             : "btn btn-sm";
+      if (inMenu) b.setAttribute("role", "menuitem");
       b.textContent = act.label;
       let armed = false;
       let armTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1510,7 +1515,56 @@ export function renderSortableTable(
           values: row,
         });
       });
-      actTd.appendChild(b);
+      return b;
+    };
+
+    // Fase 12 #562 (Hick's Law / H8): Accessible `⋯` overflow menu when a row declares > 2 actions
+    if (rowActs.length > 2) {
+      actTd.appendChild(buildRowActionButton(rowActs[0], false));
+      const overflowWrap = doc.createElement("span");
+      overflowWrap.className = "row-overflow-wrap";
+      const overflowBtn = doc.createElement("button");
+      overflowBtn.type = "button";
+      overflowBtn.className = "btn btn-sm row-overflow-btn";
+      overflowBtn.textContent = "⋯";
+      overflowBtn.setAttribute("aria-label", `Más acciones para fila ${rowIdx + 1}`);
+      overflowBtn.setAttribute("aria-haspopup", "menu");
+      overflowBtn.setAttribute("aria-expanded", "false");
+      const menu = doc.createElement("div");
+      menu.className = "context-menu row-overflow-menu";
+      menu.setAttribute("role", "menu");
+      menu.hidden = true;
+      const menuButtons = rowActs.slice(1).map((a) => buildRowActionButton(a, true));
+      menuButtons.forEach((mb, mIdx) => {
+        mb.addEventListener("keydown", (ev: KeyboardEvent) => {
+          if (ev.key === "ArrowDown") {
+            ev.preventDefault();
+            menuButtons[(mIdx + 1) % menuButtons.length]?.focus();
+          } else if (ev.key === "ArrowUp") {
+            ev.preventDefault();
+            menuButtons[(mIdx - 1 + menuButtons.length) % menuButtons.length]?.focus();
+          } else if (ev.key === "Escape") {
+            ev.preventDefault();
+            menu.hidden = true;
+            overflowBtn.setAttribute("aria-expanded", "false");
+            overflowBtn.focus();
+          }
+        });
+        menu.appendChild(mb);
+      });
+      overflowBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const nextOpen = menu.hidden;
+        menu.hidden = !nextOpen;
+        overflowBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+        if (nextOpen) menuButtons[0]?.focus();
+      });
+      overflowWrap.append(overflowBtn, menu);
+      actTd.appendChild(overflowWrap);
+    } else {
+      for (const act of rowActs) {
+        actTd.appendChild(buildRowActionButton(act, false));
+      }
     }
 
     tr.addEventListener("keydown", (e: KeyboardEvent) => {
@@ -1670,9 +1724,31 @@ export function renderSortableTable(
 
     const btn = doc.createElement("button");
     btn.type = "button";
-    btn.setAttribute("aria-description", "Ordenable");
+    btn.setAttribute("aria-description", "Ordenable · Alt+←/→ para ajustar ancho");
     btn.textContent = col.label;
     btn.addEventListener("click", () => sortBy(btn));
+    // Fase 12 #563 (WCAG 2.2 SC 2.5.7): Keyboard column width resizing (`Alt+ArrowLeft` / `Alt+ArrowRight`) with persistence
+    const persistColWidths = () => {
+      if (!colWidthsKey) return;
+      try {
+        globalThis.localStorage?.setItem(colWidthsKey, JSON.stringify(savedWidths));
+      } catch {
+        // ignore storage errors
+      }
+    };
+    btn.addEventListener("keydown", (ev: KeyboardEvent) => {
+      if (!ev.altKey || (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight")) return;
+      ev.preventDefault();
+      const curW =
+        parseInt(th.style.width, 10) ||
+        Math.round(th.getBoundingClientRect().width) ||
+        140;
+      const nextW = Math.max(56, Math.min(640, curW + (ev.key === "ArrowRight" ? 24 : -24)));
+      th.style.width = `${nextW}px`;
+      savedWidths[String(idx)] = nextW;
+      persistColWidths();
+      status.textContent = `Ancho de columna ${col.label}: ${nextW} px`;
+    });
 
     const resizer = doc.createElement("span");
     resizer.className = "col-resize-handle";

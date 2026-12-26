@@ -584,14 +584,44 @@ export function renderSearchableMarkdown(
       btnNext.type = "button";
       btnNext.className = "btn btn-sm";
       btnNext.textContent = "Siguiente →";
+      // Fase 12 #569: Dedicated font-size (`+`/`-`) and high-contrast (`C`) controls inside slide mode
+      let slideScale = 100;
+      let slideHighContrast = false;
+      const btnFontDec = doc.createElement("button");
+      btnFontDec.type = "button";
+      btnFontDec.className = "btn btn-sm md-slide-font-dec";
+      btnFontDec.textContent = "A−";
+      btnFontDec.title = "Reducir texto (-)";
+      btnFontDec.setAttribute("aria-label", "Reducir tamaño de letra de presentación");
+      const btnFontInc = doc.createElement("button");
+      btnFontInc.type = "button";
+      btnFontInc.className = "btn btn-sm md-slide-font-inc";
+      btnFontInc.textContent = "A+";
+      btnFontInc.title = "Agrandar texto (+)";
+      btnFontInc.setAttribute("aria-label", "Aumentar tamaño de letra de presentación");
+      const btnContrast = doc.createElement("button");
+      btnContrast.type = "button";
+      btnContrast.className = "btn btn-sm md-slide-contrast-btn";
+      btnContrast.textContent = "Alto contraste (C)";
+      btnContrast.setAttribute("aria-pressed", "false");
       const btnClose = doc.createElement("button");
       btnClose.type = "button";
       btnClose.className = "btn btn-sm btn-primary";
       btnClose.textContent = "Salir (Esc)";
-      top.append(counter, btnPrev, btnNext, btnClose);
+      top.append(counter, btnPrev, btnNext, btnFontDec, btnFontInc, btnContrast, btnClose);
 
       const stage = doc.createElement("div");
       stage.className = "md-slides-stage md-preview";
+
+      const applySlideScale = (next: number) => {
+        slideScale = Math.max(80, Math.min(200, next));
+        stage.style.fontSize = `${slideScale}%`;
+      };
+      const toggleSlideContrast = () => {
+        slideHighContrast = !slideHighContrast;
+        overlay.classList.toggle("is-high-contrast", slideHighContrast);
+        btnContrast.setAttribute("aria-pressed", slideHighContrast ? "true" : "false");
+      };
 
       const showSlide = (idx: number) => {
         curSlide = Math.max(0, Math.min(slideParts.length - 1, idx));
@@ -609,9 +639,15 @@ export function renderSearchableMarkdown(
         if (ev.key === "Escape") closeOverlay();
         else if (ev.key === "ArrowRight" || ev.key === "PageDown") showSlide(curSlide + 1);
         else if (ev.key === "ArrowLeft" || ev.key === "PageUp") showSlide(curSlide - 1);
+        else if (ev.key === "+" || ev.key === "=") applySlideScale(slideScale + 15);
+        else if (ev.key === "-") applySlideScale(slideScale - 15);
+        else if (ev.key.toLowerCase() === "c") toggleSlideContrast();
       };
       btnPrev.addEventListener("click", () => showSlide(curSlide - 1));
       btnNext.addEventListener("click", () => showSlide(curSlide + 1));
+      btnFontDec.addEventListener("click", () => applySlideScale(slideScale - 15));
+      btnFontInc.addEventListener("click", () => applySlideScale(slideScale + 15));
+      btnContrast.addEventListener("click", toggleSlideContrast);
       btnClose.addEventListener("click", closeOverlay);
       doc.addEventListener("keydown", onKey);
 
@@ -623,7 +659,35 @@ export function renderSearchableMarkdown(
     bar.appendChild(btnSlides);
   }
 
-  wrap.append(bar, layout);
+  // Fase 12 #570 (H1 Visibility): Discrete top reading progress indicator (`%`) for long Markdown views
+  const readProgTrack = doc.createElement("div");
+  readProgTrack.className = "md-reading-progress";
+  readProgTrack.setAttribute("role", "progressbar");
+  readProgTrack.setAttribute("aria-label", "Progreso de lectura del documento");
+  readProgTrack.setAttribute("aria-valuemin", "0");
+  readProgTrack.setAttribute("aria-valuemax", "100");
+  readProgTrack.setAttribute("aria-valuenow", "0");
+  const readProgFill = doc.createElement("div");
+  readProgFill.className = "md-reading-progress-fill";
+  readProgTrack.appendChild(readProgFill);
+
+  const updateReadingProgress = () => {
+    const scrollEl = doc.documentElement;
+    const maxScroll = Math.max(0, (scrollEl?.scrollHeight ?? 0) - (doc.defaultView?.innerHeight ?? 0));
+    const curY = doc.defaultView?.scrollY ?? 0;
+    const pct = maxScroll > 0 ? Math.min(100, Math.max(0, Math.round((curY / maxScroll) * 100))) : 0;
+    readProgFill.style.width = `${pct}%`;
+    readProgTrack.setAttribute("aria-valuenow", String(pct));
+  };
+  doc.defaultView?.addEventListener("scroll", updateReadingProgress, { passive: true });
+  body.addEventListener("scroll", () => {
+    const maxB = Math.max(0, body.scrollHeight - body.clientHeight);
+    const pct = maxB > 0 ? Math.min(100, Math.max(0, Math.round((body.scrollTop / maxB) * 100))) : 0;
+    readProgFill.style.width = `${pct}%`;
+    readProgTrack.setAttribute("aria-valuenow", String(pct));
+  });
+
+  wrap.append(readProgTrack, bar, layout);
   return wrap;
 }
 
@@ -1889,6 +1953,29 @@ export function createMarkdownEditorControl(
       applySplitRatio(cur + 0.05, true);
     }
   });
+
+  // Fase 12 #566 (WCAG 2.2 SC 2.5.7): 1-click split-ratio preset buttons (`30/70`, `50/50`, `70/30`)
+  const splitPresets = doc.createElement("div");
+  splitPresets.className = "md-split-presets inline-actions";
+  splitPresets.setAttribute("role", "group");
+  splitPresets.setAttribute("aria-label", "Proporción de paneles editor y vista previa");
+  for (const [label, ratio] of [
+    ["30/70", 0.3],
+    ["50/50", 0.5],
+    ["70/30", 0.7],
+  ] as const) {
+    const pBtn = doc.createElement("button");
+    pBtn.type = "button";
+    pBtn.className = "btn btn-sm btn-ghost md-split-preset-btn";
+    pBtn.textContent = label;
+    pBtn.title = `Ajustar proporción ${label} sin arrastrar`;
+    pBtn.addEventListener("click", () => {
+      applySplitRatio(ratio, true);
+      if (mode !== "split") applyMode("split");
+    });
+    splitPresets.appendChild(pBtn);
+  }
+  toolbar.appendChild(splitPresets);
 
   // Fase 11 #519 (Fitts's Law): Contextual floating selection toolbar when text is selected
   const selectionToolbar = doc.createElement("div");

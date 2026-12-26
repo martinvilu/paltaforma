@@ -1106,6 +1106,8 @@ export function renderChart(
             "fill-opacity": "0.65",
             stroke: color,
             "stroke-width": 1.5,
+            "data-series-idx": String(idx),
+            class: "chart-series-el",
           });
           poly.addEventListener("mouseenter", () => showTip(s.name));
           poly.addEventListener("mouseleave", hideTip);
@@ -1143,6 +1145,17 @@ export function renderChart(
           else hiddenSeries.add(idx);
           drawStacked();
         });
+        // Fase 12 #568 (Gestalt): Cross-highlighting between legend and active series
+        const setHighlightSeries = (activeSeriesIdx: number | null) => {
+          svg.querySelectorAll<SVGElement>("[data-series-idx]").forEach((el) => {
+            const sIdx = Number(el.getAttribute("data-series-idx"));
+            el.classList.toggle("is-dimmed", activeSeriesIdx !== null && sIdx !== activeSeriesIdx);
+          });
+        };
+        btn.addEventListener("mouseenter", () => setHighlightSeries(idx));
+        btn.addEventListener("focus", () => setHighlightSeries(idx));
+        btn.addEventListener("mouseleave", () => setHighlightSeries(null));
+        btn.addEventListener("blur", () => setHighlightSeries(null));
         li.appendChild(btn);
         legendUl.appendChild(li);
       });
@@ -1562,6 +1575,7 @@ export function renderChart(
           height: Math.max(1, barH),
           rx: 3,
           fill: seriesFill(idx, d.color),
+          "data-point-idx": String(idx),
           class: "chart-bar",
         });
         rect.addEventListener("mouseenter", () => showTip(tipText));
@@ -1637,6 +1651,17 @@ export function renderChart(
           else hiddenBars.add(idx);
           drawCartesian();
         });
+        // Fase 12 #568: Cross-highlighting attenuating sibling bars when hovering/focusing a legend item
+        const setHighlightPoint = (activePointIdx: number | null) => {
+          svg.querySelectorAll<SVGElement>("[data-point-idx]").forEach((el) => {
+            const pIdx = Number(el.getAttribute("data-point-idx"));
+            el.classList.toggle("is-dimmed", activePointIdx !== null && pIdx !== activePointIdx);
+          });
+        };
+        btn.addEventListener("mouseenter", () => setHighlightPoint(idx));
+        btn.addEventListener("focus", () => setHighlightPoint(idx));
+        btn.addEventListener("mouseleave", () => setHighlightPoint(null));
+        btn.addEventListener("blur", () => setHighlightPoint(null));
         li.appendChild(btn);
         legendUl.appendChild(li);
       });
@@ -1706,7 +1731,38 @@ export function renderChart(
 
   drawCartesian();
   attachDownloadBtn(svg);
-  card.append(svg);
+
+  // Fase 12 #567: Full keyboard navigation (`ArrowLeft` / `ArrowRight`) across SVG chart points with `aria-live`
+  const chartLive = doc.createElement("div");
+  chartLive.className = "sr-only chart-kbd-live";
+  chartLive.setAttribute("role", "status");
+  chartLive.setAttribute("aria-live", "polite");
+  let kbdIdx = -1;
+  svg.setAttribute("tabindex", "0");
+  svg.setAttribute(
+    "aria-description",
+    "Usá las flechas izquierda y derecha para recorrer los puntos del gráfico"
+  );
+  svg.addEventListener("keydown", (ev: KeyboardEvent) => {
+    if (ev.key !== "ArrowRight" && ev.key !== "ArrowLeft") return;
+    const activeData = data.filter((_, i) => !hiddenBars.has(i));
+    if (activeData.length === 0) return;
+    ev.preventDefault();
+    if (kbdIdx < 0) kbdIdx = 0;
+    else if (ev.key === "ArrowRight") kbdIdx = (kbdIdx + 1) % activeData.length;
+    else kbdIdx = (kbdIdx - 1 + activeData.length) % activeData.length;
+    const pt = activeData[kbdIdx];
+    const prev = kbdIdx > 0 ? activeData[kbdIdx - 1] : null;
+    const deltaPart =
+      prev && typeof prev.value === "number"
+        ? ` (variación ${pt.value - prev.value >= 0 ? "+" : ""}${pt.value - prev.value}${unit})`
+        : "";
+    const msg = `Punto ${kbdIdx + 1} de ${activeData.length}: ${pt.label} = ${pt.value}${unit}${deltaPart}`;
+    chartLive.textContent = msg;
+    showTip(msg);
+  });
+
+  card.append(svg, chartLive);
   if (data.length > 1) card.appendChild(legendUl);
   card.appendChild(tooltip);
   appendSrChartTable(

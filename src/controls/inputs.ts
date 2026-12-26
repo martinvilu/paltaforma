@@ -15,6 +15,7 @@ import {
   saveFormDraft,
 } from "./drafts";
 import { normalizeForgivingInput } from "../fase11-ux";
+import { buildDecimalConversionPreview } from "../fase12-a11y";
 import {
   createCodeEditorControl,
   createMarkdownEditorControl,
@@ -1030,6 +1031,52 @@ export function renderDeclarativeForm(
           tbl.append(thead, tbody);
           csvPreviewBox.append(cap, tbl);
 
+          // Fase 12 #581 (H1 / H5): Live "Antes -> Después" preview on 3 real rows when toggling decimal converter `,` <-> `.`
+          const numericColIdx = prev.headers.findIndex((_, colI) =>
+            prev.rows.some((r) => /^\s*[$€£]?\s*-?\d[\d.,]*\s*$/.test(String(r[colI] ?? "")))
+          );
+          if (numericColIdx >= 0) {
+            const decWrap = doc.createElement("div");
+            decWrap.className = "csv-decimal-preview-wrap stack";
+            const decToggleLbl = doc.createElement("label");
+            decToggleLbl.className = "inline-option";
+            const decToggle = doc.createElement("input");
+            decToggle.type = "checkbox";
+            decToggle.className = "csv-decimal-toggle";
+            decToggleLbl.append(
+              decToggle,
+              doc.createTextNode("Convertir separador decimal (, ↔ .) con vista previa en vivo")
+            );
+            const decPreview = doc.createElement("div");
+            decPreview.className = "csv-decimal-preview-list muted tabular-nums";
+            decPreview.hidden = true;
+            decToggle.addEventListener("change", () => {
+              decPreview.replaceChildren();
+              if (!decToggle.checked) {
+                decPreview.hidden = true;
+                return;
+              }
+              const samples = buildDecimalConversionPreview(prev.rows, numericColIdx, "comma-to-dot", 3);
+              if (samples.length === 0) {
+                decPreview.textContent = "Sin valores numéricos para convertir en las primeras filas.";
+              } else {
+                const hdr = doc.createElement("strong");
+                hdr.textContent = `Antes → Después (${prev.headers[numericColIdx]}): `;
+                decPreview.appendChild(hdr);
+                samples.forEach((s, sIdx) => {
+                  const chip = doc.createElement("span");
+                  chip.className = "badge tabular-nums";
+                  chip.textContent = `${s.before} → ${s.after}`;
+                  if (sIdx > 0) decPreview.appendChild(doc.createTextNode(" "));
+                  decPreview.appendChild(chip);
+                });
+              }
+              decPreview.hidden = false;
+            });
+            decWrap.append(decToggleLbl, decPreview);
+            csvPreviewBox.appendChild(decWrap);
+          }
+
           // Fase 3 #131: Visual column mapping assistant when schema declares x-csv-target-fields
           const targetFields: string[] = Array.isArray(prop["x-csv-target-fields"])
             ? prop["x-csv-target-fields"].map(String)
@@ -1293,20 +1340,16 @@ export function renderDeclarativeForm(
 
       btnClear.addEventListener("click", clearPicked);
 
-      // Fase 7 #314: "Pegar tabla desde Excel/Sheets" button for CSV / tabular importers
-      const acceptsTabular =
-        prop["x-allow-paste-table"] === true ||
-        !accept ||
-        accept.some((ext) => [".csv", ".tsv", ".txt", ".xlsx"].includes(ext.toLowerCase()));
+      // Fase 7 #314 + Fase 12 #582 (WCAG 2.2 SC 2.5.7): Visible keyboard/click paste alternative beside every dropzone
       const pasteBox = doc.createElement("div");
       pasteBox.className = "tsv-paste-box";
       pasteBox.hidden = true;
-      if (acceptsTabular) {
+      {
         const btnPasteTbl = doc.createElement("button");
         btnPasteTbl.type = "button";
-        btnPasteTbl.className = "btn btn-sm";
-        btnPasteTbl.textContent = "Pegar tabla (Excel/Sheets)";
-        btnPasteTbl.title = "Pegá filas copiadas desde Excel o Google Sheets (formato TSV)";
+        btnPasteTbl.className = "btn btn-sm dropzone-paste-btn";
+        btnPasteTbl.textContent = "Pegar tabla / archivo del portapapeles";
+        btnPasteTbl.title = "Alternativa directa sin arrastrar: pegá datos o filas copiadas desde Excel, Sheets o texto";
 
         const applyPastedTsv = (raw: string) => {
           const parsed = parseTsvTable(raw);
@@ -1382,10 +1425,8 @@ export function renderDeclarativeForm(
           pasteBox.hidden = !pasteBox.hidden;
           if (!pasteBox.hidden) pasteArea.focus();
         });
-        actions.append(btnPick, btnPasteTbl, btnClear);
-      } else {
         if (btnSampleCsv) actions.appendChild(btnSampleCsv);
-      actions.append(btnPick, btnClear);
+        actions.append(btnPick, btnPasteTbl, btnClear);
       }
       card.append(info, actions);
       wrap.append(card, pasteBox, expiryWarn, listEl, csvPreviewBox);
@@ -2564,7 +2605,45 @@ export function renderDeclarativeForm(
       if (typeof prop.maxLength === "number") input.maxLength = prop.maxLength;
       if (required.has(key)) input.required = true;
       input.addEventListener("input", () => onFieldInteraction(key));
-      field.appendChild(input);
+
+      // Fase 12 #565 (Fitts's Law): Wide `−` / `+` stepper buttons alongside numeric/duration inputs
+      if (prop.type === "number" || prop.type === "integer" || xui === "duration") {
+        input.classList.add("tabular-nums");
+        const stepRow = doc.createElement("div");
+        stepRow.className = "number-stepper-wrap inline-actions";
+        const stepSize =
+          typeof prop["x-step"] === "number" && prop["x-step"] > 0
+            ? prop["x-step"]
+            : prop.type === "integer"
+              ? 1
+              : 1;
+        const applyDelta = (dir: -1 | 1) => {
+          const cur = Number(normalizeForgivingInput(input.value, "number")) || 0;
+          let next = Number((cur + dir * stepSize).toFixed(4));
+          if (typeof prop.minimum === "number") next = Math.max(prop.minimum, next);
+          if (typeof prop.maximum === "number") next = Math.min(prop.maximum, next);
+          input.value = String(next);
+          onFieldInteraction(key);
+        };
+        const btnDec = doc.createElement("button");
+        btnDec.type = "button";
+        btnDec.className = "btn number-step-btn";
+        btnDec.textContent = "−";
+        btnDec.setAttribute("aria-label", `Disminuir ${title}`);
+        btnDec.addEventListener("click", () => applyDelta(-1));
+
+        const btnInc = doc.createElement("button");
+        btnInc.type = "button";
+        btnInc.className = "btn number-step-btn";
+        btnInc.textContent = "+";
+        btnInc.setAttribute("aria-label", `Aumentar ${title}`);
+        btnInc.addEventListener("click", () => applyDelta(1));
+
+        stepRow.append(btnDec, input, btnInc);
+        field.appendChild(stepRow);
+      } else {
+        field.appendChild(input);
+      }
       fieldInputEls.set(key, input);
 
       valueReaders.set(key, () => {
@@ -3035,6 +3114,35 @@ export function renderDeclarativeForm(
     draftNotice.hidden = true;
     formOpts?.onDirtyChange?.(false);
   });
+
+  // Fase 12 #561 (WCAG 2.2 SC 3.3.7 Redundant Entry): Auto-prefill/reuse values from prior fields via `x-autofill-from`
+  const autofillLinks: Array<{ sourceKey: string; targetKey: string }> = [];
+  for (const [k, prop] of Object.entries(properties)) {
+    const srcKey = typeof prop["x-autofill-from"] === "string" ? prop["x-autofill-from"].trim() : "";
+    if (srcKey && srcKey !== k && valueReaders.has(srcKey) && valueSetters.has(k)) {
+      autofillLinks.push({ sourceKey: srcKey, targetKey: k });
+    }
+  }
+  if (autofillLinks.length > 0) {
+    const manuallyEditedTargets = new Set<string>();
+    for (const { sourceKey, targetKey } of autofillLinks) {
+      const targetEl = fieldInputEls.get(targetKey);
+      const sourceEl = fieldInputEls.get(sourceKey);
+      targetEl?.addEventListener("input", () => {
+        manuallyEditedTargets.add(targetKey);
+      });
+      const syncFromSource = () => {
+        if (manuallyEditedTargets.has(targetKey)) return;
+        const srcVal = valueReaders.get(sourceKey)?.();
+        if (srcVal !== undefined && srcVal !== null && String(srcVal).trim() !== "") {
+          valueSetters.get(targetKey)?.(srcVal);
+        }
+      };
+      sourceEl?.addEventListener("input", syncFromSource);
+      sourceEl?.addEventListener("change", syncFromSource);
+      syncFromSource();
+    }
+  }
 
   // Fase 1 #11: Auto-focus first editable field when opening a form view
   if (formOpts?.autoFocusFirst !== false) {

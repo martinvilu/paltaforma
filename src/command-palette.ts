@@ -8,6 +8,8 @@
  * - #14 Category prefixes: `>` actions, `@` profiles, `#` views
  */
 
+import { renderHighlightedFuzzyMatch } from "./fase12-a11y";
+
 export interface PaletteCommand {
   id: string;
   label: string;
@@ -19,6 +21,10 @@ export interface PaletteCommand {
   keywords?: string[];
   /** Fase 6 #257: Optional short action token supporting `> token argumento` quick execution */
   actionToken?: string;
+  /** Fase 12 #557: Marks actions scoped to the currently active view/app for `Ctrl+.` contextual mode */
+  contextual?: boolean;
+  /** Fase 12 #559: Groups destructive actions at the bottom with inline 2nd-Enter confirmation */
+  destructive?: boolean;
   run: () => void | Promise<void>;
   runWithArg?: (arg: string) => void | Promise<void>;
   runSecondary?: () => void | Promise<void>;
@@ -295,6 +301,10 @@ export function bindCommandPalette(
   let filtered: PaletteCommand[] = [];
   let selectedIdx = 0;
   let showAllInitial = false;
+  // Fase 12 #557: Contextual view-actions-only mode (`Ctrl+.`)
+  let contextualOnlyMode = false;
+  // Fase 12 #559: Inline 2nd-Enter confirmation state for destructive commands
+  let armedDestructiveId: string | null = null;
   // Fase 6 #258: Sub-menu drill-down state (ArrowRight expands an app's profiles; ArrowLeft returns)
   let activeSubScope: { title: string; commands: PaletteCommand[] } | null = null;
   // Fase 10 #459: Navigable search query history via Alt+ArrowUp / Alt+ArrowDown
@@ -362,16 +372,30 @@ export function bindCommandPalette(
   }
 
   function render() {
-    const sourceCommands = activeSubScope ? activeSubScope.commands : getCommands();
-    const allFiltered = filterPaletteCommands(
+    const rawSource = activeSubScope ? activeSubScope.commands : getCommands();
+    const sourceCommands =
+      contextualOnlyMode && !activeSubScope
+        ? rawSource.filter((c) => {
+            if (c.contextual) return true;
+            const cat = normalizeForSearch(c.category);
+            return cat === "vista" || cat === "modulo" || cat === "impresion";
+          })
+        : rawSource;
+    const baseFiltered = filterPaletteCommands(
       sourceCommands,
       input.value,
       activeSubScope ? undefined : tracker
     );
+    // Fase 12 #559: Always group destructive commands at the end so muscle memory never hits them first
+    const allFiltered = [
+      ...baseFiltered.filter((c) => !c.destructive),
+      ...baseFiltered.filter((c) => c.destructive),
+    ];
     // Fase 11 #507 (Hick's Law): Cap initial empty-query suggestions to top 5 contextual/recent commands
     const isCappedInitial =
       !input.value.trim() &&
       !activeSubScope &&
+      !contextualOnlyMode &&
       !showAllInitial &&
       allFiltered.length > MAX_INITIAL_PALETTE_SUGGESTIONS;
     filtered = isCappedInitial
@@ -411,8 +435,10 @@ export function bindCommandPalette(
       return;
     }
 
-    // Fase 3 #106: Group visual sections when rendering results
+    // Fase 3 #106 + Fase 12 #559: Group visual sections (destructive commands isolated at bottom)
     const sectionNameFor = (cmd: PaletteCommand): string => {
+      if (cmd.destructive) return "Acciones destructivas (requieren confirmar)";
+      if (contextualOnlyMode) return "Acciones de la vista actual";
       if (!input.value.trim() && tracker.recent.includes(cmd.id)) return "Recientes";
       const cat = normalizeForSearch(cmd.category);
       if (cat === "vista") return "Vistas";
@@ -435,7 +461,14 @@ export function bindCommandPalette(
       }
 
       const li = doc.createElement("li");
-      li.className = idx === selectedIdx ? "palette-item is-selected" : "palette-item";
+      li.className = [
+        "palette-item",
+        idx === selectedIdx ? "is-selected" : "",
+        cmd.destructive ? "is-destructive" : "",
+        armedDestructiveId === cmd.id ? "is-confirm-armed" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
       li.setAttribute("role", "option");
       li.setAttribute("aria-selected", idx === selectedIdx ? "true" : "false");
 
@@ -443,11 +476,18 @@ export function bindCommandPalette(
       leftCol.className = "palette-left";
       const lbl = doc.createElement("span");
       lbl.className = "palette-label";
-      lbl.textContent = cmd.label;
+      // Fase 12 #556: Highlight exact fuzzy-matched characters in palette results
+      lbl.appendChild(renderHighlightedFuzzyMatch(doc, cmd.label, input.value));
       leftCol.appendChild(lbl);
 
-      // Fase 2 #58: Optional subtitle showing category & profile context
-      if (cmd.subtitle) {
+      // Fase 12 #559: Inline 2nd-Enter confirmation prompt for destructive commands
+      if (cmd.destructive && armedDestructiveId === cmd.id) {
+        const confirmHint = doc.createElement("span");
+        confirmHint.className = "palette-destructive-confirm";
+        confirmHint.textContent = "Presioná Enter de nuevo (o hacé clic) para confirmar";
+        leftCol.appendChild(confirmHint);
+      } else if (cmd.subtitle) {
+        // Fase 2 #58: Optional subtitle showing category & profile context
         const sub = doc.createElement("span");
         sub.className = "palette-subtitle muted";
         sub.textContent = cmd.subtitle;
@@ -518,6 +558,13 @@ export function bindCommandPalette(
   async function executeIndex(idx: number, secondary = false) {
     const cmd = filtered[idx];
     if (!cmd) return;
+    // Fase 12 #559: Require inline 2nd Enter / click confirmation on destructive commands
+    if (cmd.destructive && armedDestructiveId !== cmd.id) {
+      armedDestructiveId = cmd.id;
+      render();
+      return;
+    }
+    armedDestructiveId = null;
     const trimmedQ = input.value.trim();
     if (trimmedQ) {
       const existingIdx = queryHistory.indexOf(trimmedQ);
@@ -535,9 +582,11 @@ export function bindCommandPalette(
     }
   }
 
-  function open(initialQuery = "") {
+  function open(initialQuery = "", opts?: { contextualOnly?: boolean }) {
     activeSubScope = null;
     showAllInitial = false;
+    contextualOnlyMode = Boolean(opts?.contextualOnly);
+    armedDestructiveId = null;
     input.value = initialQuery;
     selectedIdx = 0;
     render();
@@ -548,6 +597,7 @@ export function bindCommandPalette(
   }
 
   input.addEventListener("input", () => {
+    armedDestructiveId = null;
     selectedIdx = 0;
     render();
   });
