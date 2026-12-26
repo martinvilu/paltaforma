@@ -5,7 +5,7 @@ Este documento organiza **600 mejoras concretas de calidad de vida (QoL) y dise�
 > [!NOTE]
 > Las **100 mejoras QoL iniciales (`v0.3.0`)** (`100 / 100`, commit `f51e1bc`) y las **Fases 1 a 10 de este ledger (`#1–#500`, `500 / 500`)** ya fueron implementadas. Las nuevas **Fases 11 y 12 (`#501–#600`)** amplían el roadmap con **100 mejoras centradas en usabilidad, ergonomía cognitiva y mejores prácticas de diseño de interfaces (UI/UX)** —Heurísticas de Nielsen, Leyes de Fitts, Hick, Jakob, Proximidad (Gestalt), Umbral de Doherty y WCAG 2.2 AA/AAA— respetando siempre las invariantes de seguridad de `paltaforma` (sin `native.llm`, sin `native.crypto`, sin SVG inline no confiable en el DOM del shell y sin exponer rutas absolutas del SO a Python).
 
-## Progreso General del Ledger: **550 / 600** (91,7% — Fases 1–11 completadas; Fase 12 pendiente)
+## Progreso General del Ledger: **600 / 600** (100,0% — Fases 1–12 completadas)
 
 ### Resumen por Fase (Prioridad de Ejecución)
 
@@ -22,22 +22,22 @@ Este documento organiza **600 mejoras concretas de calidad de vida (QoL) y dise�
 | **Fase 9** | Diagnóstico proactivo, telemetría local y estabilidad | 401–450 | Media (P3) | 50 / 50 | Completada |
 | **Fase 10** | Ecosistema, automatización y DX de nivel profesional | 451–500 | Pulido (P4) | 50 / 50 | Completada |
 | **Fase 11** | Heurísticas de usabilidad, jerarquía visual y flujo cognitivo (UI/UX Core) | 501–550 | Alta (P1) | 50 / 50 | Completada |
-| **Fase 12** | Microinteracciones accesibles, diseño adaptativo y WCAG 2.2 AA/AAA | 551–600 | Media-Alta (P2) | 0 / 50 | Pendiente |
+| **Fase 12** | Microinteracciones accesibles, diseño adaptativo y WCAG 2.2 AA/AAA | 551–600 | Media-Alta (P2) | 50 / 50 | Completada |
 
 ### Resumen por Tipo (Agrupación Funcional)
 
 | Tipo | Código | Ítems por Fase | Total | Progreso |
 | --- | --- | --- | --- | --- |
-| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 60 | 55 / 60 |
-| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 60 | 55 / 60 |
-| 3. Controles, Formularios y Tablas | `Controles` | 5 | 60 | 55 / 60 |
-| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 60 | 55 / 60 |
-| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 60 | 55 / 60 |
-| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 60 | 55 / 60 |
-| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 60 | 55 / 60 |
-| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 60 | 55 / 60 |
-| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 60 | 55 / 60 |
-| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 60 | 55 / 60 |
+| 1. Shell, Lanzador y Navegación | `Shell` | 5 | 60 | 60 / 60 |
+| 2. Paleta `Ctrl+K`, Atajos y Bandeja | `Atajos` | 5 | 60 | 60 / 60 |
+| 3. Controles, Formularios y Tablas | `Controles` | 5 | 60 | 60 / 60 |
+| 4. Markdown, Redacción y Visualización | `Visualización` | 5 | 60 | 60 / 60 |
+| 5. Perfiles, SQLite y Respaldos `.appbackup` | `Datos` | 5 | 60 | 60 / 60 |
+| 6. Typst, Plantillas, Vista Previa e Impresión | `Typst` | 5 | 60 | 60 / 60 |
+| 7. Archivos, Carpetas `folder_id` y Drag & Drop | `Archivos` | 5 | 60 | 60 / 60 |
+| 8. Red, Offline, Llavero y Privacidad | `Red` | 5 | 60 | 60 / 60 |
+| 9. Rendimiento, Recuperación y Accesibilidad | `Estabilidad` | 5 | 60 | 60 / 60 |
+| 10. DX, CLI, SDK Python y Ecosistema | `DX` | 5 | 60 | 60 / 60 |
 
 ---
 
@@ -1078,7 +1078,7 @@ Este documento organiza **600 mejoras concretas de calidad de vida (QoL) y dise�
 
 ---
 
-## Fase 12 — Microinteracciones accesibles, diseño adaptativo y WCAG 2.2 AA/AAA (551–600) — **0 / 50** (Prioridad: P2 Media-Alta)
+## Fase 12 — Microinteracciones accesibles, diseño adaptativo y WCAG 2.2 AA/AAA (551–600) — **50 / 50** (Prioridad: P2 Media-Alta)
 
 > [!TIP]
 > Esta fase profundiza en los criterios nuevos de **WCAG 2.2** (`2.5.7 Dragging Movements`, `2.5.8 Target Size`, `3.3.7 Redundant Entry`, `3.3.8 Accessible Authentication`), **continuidad espacial** respetuosa de `prefers-reduced-motion`, **sistemas de diseño basados en tokens** (grilla `4/8 px` y contraste perceptual) y adaptabilidad fluida en pantallas chicas o escaladas al `150%–200%`.
@@ -1086,89 +1086,89 @@ Este documento organiza **600 mejoras concretas de calidad de vida (QoL) y dise�
 ### 1. Shell, Lanzador y Navegación (`Shell`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 551 | `[ ]` | Alternativas de un solo clic para reordenar tarjetas favoritas sin arrastrar (*WCAG 2.2 SC 2.5.7*) | Mostrar botones discretos «Mover antes / Mover después» al enfocar con teclado o menú contextual, complementando el *Drag & Drop*. | P2 | Bajo |
-| 552 | `[ ]` | Áreas táctiles/clicables mínimas garantizadas (`≥ 36×36 px` compacto / `≥ 44×44 px` cómodo) (*Ley de Fitts / WCAG 2.2 SC 2.5.8*) | Auditar y normalizar botones de cierre, chips de filtro, paginación y acciones de fila con separación segura mínima de `8 px` frente a acciones destructivas. | P2 | Medio |
-| 553 | `[ ]` | Continuidad espacial sutil (`140 ms`) entre tarjeta del lanzador y vista de aplicación (*Motion con propósito*) | Orientar visualmente la transición lanzador ↔ app activa y desactivarla al 100% cuando el sistema o el usuario activan `prefers-reduced-motion`. | P2 | Bajo |
-| 554 | `[ ]` | Reflujo fluido sin barras horizontales hasta ventanas de `640 px` o zoom del `200%` (*WCAG 1.4.10 Reflow*) | Garantizar que barras superiores, modales y paneles divididos colapsen a una sola columna legible en pantallas divididas a mitad de monitor. | P2 | Medio |
-| 555 | `[ ]` | Grilla espacial estricta de `4 / 8 px` y escala tipográfica modular documentada en tokens CSS (*Ritmo visual*) | Unificar márgenes, rellenos internos y radios de borde en todo `styles.css` para lograr armonía visual entre el shell y los controles declarativos. | P2 | Medio |
+| 551 | `[x]` | Alternativas de un solo clic para reordenar tarjetas favoritas sin arrastrar (*WCAG 2.2 SC 2.5.7*) | Mostrar botones discretos «Mover antes / Mover después» al enfocar con teclado o menú contextual, complementando el *Drag & Drop*. | P2 | Bajo |
+| 552 | `[x]` | Áreas táctiles/clicables mínimas garantizadas (`≥ 36×36 px` compacto / `≥ 44×44 px` cómodo) (*Ley de Fitts / WCAG 2.2 SC 2.5.8*) | Auditar y normalizar botones de cierre, chips de filtro, paginación y acciones de fila con separación segura mínima de `8 px` frente a acciones destructivas. | P2 | Medio |
+| 553 | `[x]` | Continuidad espacial sutil (`140 ms`) entre tarjeta del lanzador y vista de aplicación (*Motion con propósito*) | Orientar visualmente la transición lanzador ↔ app activa y desactivarla al 100% cuando el sistema o el usuario activan `prefers-reduced-motion`. | P2 | Bajo |
+| 554 | `[x]` | Reflujo fluido sin barras horizontales hasta ventanas de `640 px` o zoom del `200%` (*WCAG 1.4.10 Reflow*) | Garantizar que barras superiores, modales y paneles divididos colapsen a una sola columna legible en pantallas divididas a mitad de monitor. | P2 | Medio |
+| 555 | `[x]` | Grilla espacial estricta de `4 / 8 px` y escala tipográfica modular documentada en tokens CSS (*Ritmo visual*) | Unificar márgenes, rellenos internos y radios de borde en todo `styles.css` para lograr armonía visual entre el shell y los controles declarativos. | P2 | Medio |
 
 ### 2. Paleta `Ctrl+K`, Atajos y Bandeja (`Atajos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 556 | `[ ]` | Resaltado tipográfico de los caracteres exactos que coincidieron en la búsqueda difusa de `Ctrl+K` (*Feedback perceptual*) | Permitir entender de un vistazo por qué apareció cada resultado al escribir abreviaturas como `gast` o `resp`. | P2 | Bajo |
-| 557 | `[ ]` | Modo «Acciones de la vista actual» priorizado con `Ctrl+.` (*Menú de acciones contextuales*) | Abrir la paleta filtrada exclusivamente a las acciones de la pestaña, fila o formulario donde tenés el foco. | P2 | Medio |
-| 558 | `[ ]` | Retroalimentación háptica/visual inmediata al disparar un atajo global (`Ctrl+R`, `Alt+1..9`) (*H1 Visibilidad*) | Iluminar brevemente (`120 ms`) la pestaña o botón accionado por teclado para confirmar qué comando se ejecutó. | P2 | Bajo |
-| 559 | `[ ]` | Agrupar comandos destructivos al final de `Ctrl+K` con confirmación inline sin cambio brusco de modal (*H5*) | Pedir `Enter de nuevo para confirmar` dentro del propio ítem destructivo evitando clics o `Enter` accidentales por memoria muscular. | P2 | Bajo |
-| 560 | `[ ]` | Sincronización inmediata de etiquetas de idioma (`i18n`) en el menú nativo del System Tray | Reflejar cambios entre `es-AR`, `es-ES`, `en` y `pt-BR` también en las entradas de la bandeja del sistema sin reiniciar el host. | P2 | Bajo |
+| 556 | `[x]` | Resaltado tipográfico de los caracteres exactos que coincidieron en la búsqueda difusa de `Ctrl+K` (*Feedback perceptual*) | Permitir entender de un vistazo por qué apareció cada resultado al escribir abreviaturas como `gast` o `resp`. | P2 | Bajo |
+| 557 | `[x]` | Modo «Acciones de la vista actual» priorizado con `Ctrl+.` (*Menú de acciones contextuales*) | Abrir la paleta filtrada exclusivamente a las acciones de la pestaña, fila o formulario donde tenés el foco. | P2 | Medio |
+| 558 | `[x]` | Retroalimentación háptica/visual inmediata al disparar un atajo global (`Ctrl+R`, `Alt+1..9`) (*H1 Visibilidad*) | Iluminar brevemente (`120 ms`) la pestaña o botón accionado por teclado para confirmar qué comando se ejecutó. | P2 | Bajo |
+| 559 | `[x]` | Agrupar comandos destructivos al final de `Ctrl+K` con confirmación inline sin cambio brusco de modal (*H5*) | Pedir `Enter de nuevo para confirmar` dentro del propio ítem destructivo evitando clics o `Enter` accidentales por memoria muscular. | P2 | Bajo |
+| 560 | `[x]` | Sincronización inmediata de etiquetas de idioma (`i18n`) en el menú nativo del System Tray | Reflejar cambios entre `es-AR`, `es-ES`, `en` y `pt-BR` también en las entradas de la bandeja del sistema sin reiniciar el host. | P2 | Bajo |
 
 ### 3. Controles, Formularios y Tablas (`Controles`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 561 | `[ ]` | Eliminación de entrada redundante entre pasos de `stepper` y formularios encadenados (*WCAG 2.2 SC 3.3.7*) | Permitir reutilizar o prellenar automáticamente datos ya ingresados en pasos previos del mismo flujo sin obligar a tipearlos dos veces. | P2 | Medio |
-| 562 | `[ ]` | Menú de desborde accesible (`⋯`) cuando una fila de `data_table` declara más de 2 acciones (*Ley de Hick / H8*) | Mantener limpia la tabla mostrando la acción primaria visible y agrupando acciones secundarias/destructivas en un menú navegable con flechas. | P2 | Medio |
-| 563 | `[ ]` | Redimensionado de columnas en `data_table` accesible tanto con mouse como con teclado (`Alt+←/→`) (*WCAG 2.2 SC 2.5.7*) | Ajustar el ancho de columnas con textos largos y recordar la preferencia por vista sin depender exclusivamente de arrastrar bordes finos. | P2 | Medio |
-| 564 | `[ ]` | Alineación tabular numérica (`font-variant-numeric: tabular-nums`) garantizada en monedas, KPIs y duraciones | Asegurar que unidades, decimales y signos queden verticalmente alineados al comparar importes en columnas, tarjetas y repetidores. | P2 | Bajo |
-| 565 | `[ ]` | Botones paso a paso (`−` / `+`) amplios en controles numéricos y de duración además de edición directa (*Ley de Fitts*) | Facilitar ajustes finos de cantidades o minutos con un solo clic sin exigir seleccionar dígitos pequeños. | P2 | Bajo |
+| 561 | `[x]` | Eliminación de entrada redundante entre pasos de `stepper` y formularios encadenados (*WCAG 2.2 SC 3.3.7*) | Permitir reutilizar o prellenar automáticamente datos ya ingresados en pasos previos del mismo flujo sin obligar a tipearlos dos veces. | P2 | Medio |
+| 562 | `[x]` | Menú de desborde accesible (`⋯`) cuando una fila de `data_table` declara más de 2 acciones (*Ley de Hick / H8*) | Mantener limpia la tabla mostrando la acción primaria visible y agrupando acciones secundarias/destructivas en un menú navegable con flechas. | P2 | Medio |
+| 563 | `[x]` | Redimensionado de columnas en `data_table` accesible tanto con mouse como con teclado (`Alt+←/→`) (*WCAG 2.2 SC 2.5.7*) | Ajustar el ancho de columnas con textos largos y recordar la preferencia por vista sin depender exclusivamente de arrastrar bordes finos. | P2 | Medio |
+| 564 | `[x]` | Alineación tabular numérica (`font-variant-numeric: tabular-nums`) garantizada en monedas, KPIs y duraciones | Asegurar que unidades, decimales y signos queden verticalmente alineados al comparar importes en columnas, tarjetas y repetidores. | P2 | Bajo |
+| 565 | `[x]` | Botones paso a paso (`−` / `+`) amplios en controles numéricos y de duración además de edición directa (*Ley de Fitts*) | Facilitar ajustes finos de cantidades o minutos con un solo clic sin exigir seleccionar dígitos pequeños. | P2 | Bajo |
 
 ### 4. Markdown, Redacción y Visualización (`Visualización`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 566 | `[ ]` | Botones equivalentes de un clic para ajustar la proporción del divisor en `markdown-editor` (`30/70`, `50/50`, `70/30`) (*WCAG 2.2 SC 2.5.7*) | Permitir redimensionar paneles divididos sin arrastrar la barra divisoria con precisión fina del puntero. | P2 | Bajo |
-| 567 | `[ ]` | Navegación completa por teclado (`←` / `→`) entre puntos de datos de un gráfico SVG con anuncio `aria-live` (*Accesibilidad de datos*) | Permitir recorrer barras, puntos de línea o etapas de embudo con el teclado leyendo etiqueta, valor y variación sin abrir la tabla auxiliar. | P2 | Medio |
-| 568 | `[ ]` | Resaltado cruzado (*cross-highlighting*) entre leyenda y serie activa en gráficos multiserie (*Gestalt*) | Atenuar temporalmente las demás series al pasar el mouse o enfocar un ítem de la leyenda para distinguir tendencias superpuestas. | P2 | Bajo |
-| 569 | `[ ]` | Controles de tamaño de fuente y alto contraste propios dentro del modo presentación de diapositivas Markdown | Adaptar la legibilidad al proyectar informes en salas iluminadas o televisores lejanos con teclas `+` / `-` y `C`. | P2 | Bajo |
-| 570 | `[ ]` | Indicador discreto de posición de lectura (barra superior de progreso `%`) en vistas `markdown` extensas (*H1*) | Orientar cuánto falta por leer en manuales, actas o dictámenes de varias pantallas de extensión. | P2 | Bajo |
+| 566 | `[x]` | Botones equivalentes de un clic para ajustar la proporción del divisor en `markdown-editor` (`30/70`, `50/50`, `70/30`) (*WCAG 2.2 SC 2.5.7*) | Permitir redimensionar paneles divididos sin arrastrar la barra divisoria con precisión fina del puntero. | P2 | Bajo |
+| 567 | `[x]` | Navegación completa por teclado (`←` / `→`) entre puntos de datos de un gráfico SVG con anuncio `aria-live` (*Accesibilidad de datos*) | Permitir recorrer barras, puntos de línea o etapas de embudo con el teclado leyendo etiqueta, valor y variación sin abrir la tabla auxiliar. | P2 | Medio |
+| 568 | `[x]` | Resaltado cruzado (*cross-highlighting*) entre leyenda y serie activa en gráficos multiserie (*Gestalt*) | Atenuar temporalmente las demás series al pasar el mouse o enfocar un ítem de la leyenda para distinguir tendencias superpuestas. | P2 | Bajo |
+| 569 | `[x]` | Controles de tamaño de fuente y alto contraste propios dentro del modo presentación de diapositivas Markdown | Adaptar la legibilidad al proyectar informes en salas iluminadas o televisores lejanos con teclas `+` / `-` y `C`. | P2 | Bajo |
+| 570 | `[x]` | Indicador discreto de posición de lectura (barra superior de progreso `%`) en vistas `markdown` extensas (*H1*) | Orientar cuánto falta por leer en manuales, actas o dictámenes de varias pantallas de extensión. | P2 | Bajo |
 
 ### 5. Perfiles, SQLite y Respaldos `.appbackup` (`Datos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 571 | `[ ]` | Pegado sin restricciones y botón «Copiar frase generada» en campos de clave `.appbackup` (*WCAG 2.2 SC 3.3.8*) | Asegurar compatibilidad total con gestores de contraseñas sin bloquear `paste` ni exigir pruebas cognitivas de transcripción manual. | P2 | Bajo |
-| 572 | `[ ]` | Línea de tiempo visual de puntos de restauración y respaldos del perfil en «Mis datos» (*H6 Reconocimiento*) | Visualizar cronológicamente migraciones, auto-respaldos GFS y respaldos manuales con etiquetas claras de tamaño y estado. | P2 | Medio |
-| 573 | `[ ]` | Vista previa de las primeras 5 filas al explorar tablas en el asistente de respaldo selectivo (*H6*) | Ayudar a reconocer qué contiene cada tabla SQLite antes de decidir incluirla o excluirla de una restauración parcial. | P2 | Medio |
-| 574 | `[ ]` | Tarjetas de resumen ejecutivo con semáforo visual al tope de «Mis datos» (Respaldo · Espacio · Integridad) (*Escaneo rápido*) | Responder en menos de 2 segundos las 3 preguntas principales del usuario antes de mostrar tablas y controles detallados. | P2 | Bajo |
-| 575 | `[ ]` | Confirmación adaptativa proporcional al riesgo (*friction by risk level*) en operaciones de datos (*H5*) | Cero confirmación molesta en acciones reversibles, confirmación de 1 clic en cambios moderados y confirmación escrita solo en borrado irreversible. | P2 | Bajo |
+| 571 | `[x]` | Pegado sin restricciones y botón «Copiar frase generada» en campos de clave `.appbackup` (*WCAG 2.2 SC 3.3.8*) | Asegurar compatibilidad total con gestores de contraseñas sin bloquear `paste` ni exigir pruebas cognitivas de transcripción manual. | P2 | Bajo |
+| 572 | `[x]` | Línea de tiempo visual de puntos de restauración y respaldos del perfil en «Mis datos» (*H6 Reconocimiento*) | Visualizar cronológicamente migraciones, auto-respaldos GFS y respaldos manuales con etiquetas claras de tamaño y estado. | P2 | Medio |
+| 573 | `[x]` | Vista previa de las primeras 5 filas al explorar tablas en el asistente de respaldo selectivo (*H6*) | Ayudar a reconocer qué contiene cada tabla SQLite antes de decidir incluirla o excluirla de una restauración parcial. | P2 | Medio |
+| 574 | `[x]` | Tarjetas de resumen ejecutivo con semáforo visual al tope de «Mis datos» (Respaldo · Espacio · Integridad) (*Escaneo rápido*) | Responder en menos de 2 segundos las 3 preguntas principales del usuario antes de mostrar tablas y controles detallados. | P2 | Bajo |
+| 575 | `[x]` | Confirmación adaptativa proporcional al riesgo (*friction by risk level*) en operaciones de datos (*H5*) | Cero confirmación molesta en acciones reversibles, confirmación de 1 clic en cambios moderados y confirmación escrita solo en borrado irreversible. | P2 | Bajo |
 
 ### 6. Typst, Plantillas, Vista Previa e Impresión (`Typst`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 576 | `[ ]` | Panorámica (*pan*) cómoda con arrastrar o flechas cuando el zoom de Vista Previa supera `125%` | Inspeccionar detalles finos de tipografía, códigos QR y tablas densas sin barras de desplazamiento incómodas. | P2 | Bajo |
-| 577 | `[ ]` | Botones claros de posición del logo (Izquierda / Centro / Derecha) sincronizados con el estudio visual (*WCAG 2.2 SC 2.5.7*) | Garantizar que todo ajuste espacial del membrete pueda hacerse tanto arrastrando como con botones segmentados accesibles. | P2 | Bajo |
-| 578 | `[ ]` | Verificador automático de contraste legible al elegir color de acento personalizado para membretes PDF (*Legibilidad impresa*) | Avisar si el color elegido para encabezados o tablas tiene bajo contraste sobre papel blanco o al imprimirse en escala de grises. | P2 | Bajo |
-| 579 | `[ ]` | Carrusel/grilla visual de tarjetas en el catálogo de plantillas `@platform/*` con caso de uso recomendado (*H6*) | Mostrar descripción breve («Ideal para tickets 80 mm», «Informe ejecutivo con índice») para elegir la plantilla correcta sin prueba y error. | P2 | Bajo |
-| 580 | `[ ]` | Recordatorio no intrusivo de «Modo escala de grises activo» en el botón final de exportar/imprimir PDF (*H5*) | Evitar exportar por accidente un documento oficial en blanco y negro cuando quedó tildada la casilla de una impresión anterior. | P2 | Bajo |
+| 576 | `[x]` | Panorámica (*pan*) cómoda con arrastrar o flechas cuando el zoom de Vista Previa supera `125%` | Inspeccionar detalles finos de tipografía, códigos QR y tablas densas sin barras de desplazamiento incómodas. | P2 | Bajo |
+| 577 | `[x]` | Botones claros de posición del logo (Izquierda / Centro / Derecha) sincronizados con el estudio visual (*WCAG 2.2 SC 2.5.7*) | Garantizar que todo ajuste espacial del membrete pueda hacerse tanto arrastrando como con botones segmentados accesibles. | P2 | Bajo |
+| 578 | `[x]` | Verificador automático de contraste legible al elegir color de acento personalizado para membretes PDF (*Legibilidad impresa*) | Avisar si el color elegido para encabezados o tablas tiene bajo contraste sobre papel blanco o al imprimirse en escala de grises. | P2 | Bajo |
+| 579 | `[x]` | Carrusel/grilla visual de tarjetas en el catálogo de plantillas `@platform/*` con caso de uso recomendado (*H6*) | Mostrar descripción breve («Ideal para tickets 80 mm», «Informe ejecutivo con índice») para elegir la plantilla correcta sin prueba y error. | P2 | Bajo |
+| 580 | `[x]` | Recordatorio no intrusivo de «Modo escala de grises activo» en el botón final de exportar/imprimir PDF (*H5*) | Evitar exportar por accidente un documento oficial en blanco y negro cuando quedó tildada la casilla de una impresión anterior. | P2 | Bajo |
 
 ### 7. Archivos, Carpetas `folder_id` y Drag & Drop (`Archivos`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 581 | `[ ]` | Previsualización en vivo del resultado numérico al activar el conversor decimal `,` ↔ `.` en CSV (*H1 / H5*) | Mostrar una columna «Antes → Después» (`1.250,50 → 1250.50`) sobre 3 filas reales antes de confirmar la importación. | P2 | Bajo |
-| 582 | `[ ]` | Botón «Pegar archivo/tabla del portapapeles» visible junto a toda zona de Drag & Drop (*WCAG 2.2 SC 2.5.7*) | Ofrecer siempre una vía directa de teclado/clic equivalente a arrastrar desde otra ventana. | P2 | Bajo |
-| 583 | `[ ]` | Agrupación temporal («Hoy», «Esta semana», «Anteriores») en el historial de archivos exportados (*H6*) | Encontrar más rápido el último informe o CSV generado sin leer marcas de tiempo completas. | P2 | Bajo |
-| 584 | `[ ]` | Indicador de progreso byte a byte con botón «Cancelar» al exportar ZIPs grandes de `files/` (*H1 / H3*) | Mantener respuesta visual fluida cuando el perfil acumula cientos de megabytes en adjuntos privados. | P2 | Medio |
-| 585 | `[ ]` | Sugerencia automática de limpieza cuando la papelera privada `.trash/` supera el 20% de la cuota (*H8*) | Ofrecer vaciar selectivamente la papelera antes de que un guardado nuevo falle por falta de espacio privado. | P2 | Bajo |
+| 581 | `[x]` | Previsualización en vivo del resultado numérico al activar el conversor decimal `,` ↔ `.` en CSV (*H1 / H5*) | Mostrar una columna «Antes → Después» (`1.250,50 → 1250.50`) sobre 3 filas reales antes de confirmar la importación. | P2 | Bajo |
+| 582 | `[x]` | Botón «Pegar archivo/tabla del portapapeles» visible junto a toda zona de Drag & Drop (*WCAG 2.2 SC 2.5.7*) | Ofrecer siempre una vía directa de teclado/clic equivalente a arrastrar desde otra ventana. | P2 | Bajo |
+| 583 | `[x]` | Agrupación temporal («Hoy», «Esta semana», «Anteriores») en el historial de archivos exportados (*H6*) | Encontrar más rápido el último informe o CSV generado sin leer marcas de tiempo completas. | P2 | Bajo |
+| 584 | `[x]` | Indicador de progreso byte a byte con botón «Cancelar» al exportar ZIPs grandes de `files/` (*H1 / H3*) | Mantener respuesta visual fluida cuando el perfil acumula cientos de megabytes en adjuntos privados. | P2 | Medio |
+| 585 | `[x]` | Sugerencia automática de limpieza cuando la papelera privada `.trash/` supera el 20% de la cuota (*H8*) | Ofrecer vaciar selectivamente la papelera antes de que un guardado nuevo falle por falta de espacio privado. | P2 | Bajo |
 
 ### 8. Red, Offline, Llavero y Privacidad (`Red`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 586 | `[ ]` | Resumen visual de «Permisos sin uso reciente» en Ajustes de la aplicación (*Principio de mínimo privilegio UX*) | Señalar amablemente permisos otorgados hace semanas que la app nunca utilizó por si preferís revocarlos. | P2 | Medio |
-| 587 | `[ ]` | Comparador visual tipo «Antes / Después» de permisos al actualizar un paquete `.palta` (*H6 / H5*) | Resaltar en verde permisos eliminados y en ámbar permisos nuevos con íconos claros en el diálogo de actualización. | P2 | Bajo |
-| 588 | `[ ]` | Botón «Copiar diagnóstico saneado» en 1 clic cuando falla el asistente de proxy o conectividad (*H9*) | Facilitar compartir el detalle técnico libre de secretos con el área de soporte o sistemas de tu organización. | P2 | Bajo |
-| 589 | `[ ]` | Indicador de cuenta regresiva discreto antes de que se active la cortina de bloqueo por inactividad (*H1*) | Avisar 15 segundos antes de bloquear la pantalla para que puedas cancelar con cualquier tecla si estabas leyendo un informe. | P2 | Bajo |
-| 590 | `[ ]` | Tarjetas de suscripción a catálogos `registry.json` con estado de última verificación y clave pública abreviada legible | Distinguir claramente catálogos oficiales de catálogos internos verificados con insignia consistente y fecha relativa. | P2 | Bajo |
+| 586 | `[x]` | Resumen visual de «Permisos sin uso reciente» en Ajustes de la aplicación (*Principio de mínimo privilegio UX*) | Señalar amablemente permisos otorgados hace semanas que la app nunca utilizó por si preferís revocarlos. | P2 | Medio |
+| 587 | `[x]` | Comparador visual tipo «Antes / Después» de permisos al actualizar un paquete `.palta` (*H6 / H5*) | Resaltar en verde permisos eliminados y en ámbar permisos nuevos con íconos claros en el diálogo de actualización. | P2 | Bajo |
+| 588 | `[x]` | Botón «Copiar diagnóstico saneado» en 1 clic cuando falla el asistente de proxy o conectividad (*H9*) | Facilitar compartir el detalle técnico libre de secretos con el área de soporte o sistemas de tu organización. | P2 | Bajo |
+| 589 | `[x]` | Indicador de cuenta regresiva discreto antes de que se active la cortina de bloqueo por inactividad (*H1*) | Avisar 15 segundos antes de bloquear la pantalla para que puedas cancelar con cualquier tecla si estabas leyendo un informe. | P2 | Bajo |
+| 590 | `[x]` | Tarjetas de suscripción a catálogos `registry.json` con estado de última verificación y clave pública abreviada legible | Distinguir claramente catálogos oficiales de catálogos internos verificados con insignia consistente y fecha relativa. | P2 | Bajo |
 
 ### 9. Rendimiento, Recuperación y Accesibilidad (`Estabilidad`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 591 | `[ ]` | Verificador integrado de contraste WCAG AA/AAA (`≥ 4.5:1` texto normal / `≥ 7:1` alto contraste) al importar `theme.json` | Rechazar o corregir automáticamente combinaciones de colores personalizadas que vuelvan ilegible la interfaz. | P2 | Medio |
-| 592 | `[ ]` | Pila acotada de notificaciones toast (máximo 2 visibles + contador agrupado) con pausa automática al pasar el mouse o enfocar (*WCAG 2.2.1*) | Evitar que múltiples avisos tapen botones de trabajo o desaparezcan mientras estás intentando leerlos o pulsar «Deshacer». | P2 | Medio |
-| 593 | `[ ]` | Modo de densidad «Amplia / Táctil» adicional a Compacta y Cómoda en Preferencias (*Ergonomía universal*) | Pensado para pantallas táctiles, notebooks 2-en-1 o personas con dificultades motrices finas (`botones ≥ 48 px`). | P2 | Medio |
-| 594 | `[ ]` | Restauración exacta del campo enfocado y selección al volver de un diálogo modal o cambio temporal de ventana (*Continuidad de tarea*) | Retomar la carga exactamente donde estabas sin perder el cursor dentro de formularios extensos. | P2 | Bajo |
-| 595 | `[ ]` | Anuncios de lector de pantalla concisos y libres de ruido decorativo (auditoría `aria-hidden` en todos los símbolos Unicode) | Evitar que lectores NVDA/Orca/VoiceOver deletreen flechas o separadores decorativos (`──▶`, `•`, `✓`) en tarjetas y botones. | P2 | Bajo |
+| 591 | `[x]` | Verificador integrado de contraste WCAG AA/AAA (`≥ 4.5:1` texto normal / `≥ 7:1` alto contraste) al importar `theme.json` | Rechazar o corregir automáticamente combinaciones de colores personalizadas que vuelvan ilegible la interfaz. | P2 | Medio |
+| 592 | `[x]` | Pila acotada de notificaciones toast (máximo 2 visibles + contador agrupado) con pausa automática al pasar el mouse o enfocar (*WCAG 2.2.1*) | Evitar que múltiples avisos tapen botones de trabajo o desaparezcan mientras estás intentando leerlos o pulsar «Deshacer». | P2 | Medio |
+| 593 | `[x]` | Modo de densidad «Amplia / Táctil» adicional a Compacta y Cómoda en Preferencias (*Ergonomía universal*) | Pensado para pantallas táctiles, notebooks 2-en-1 o personas con dificultades motrices finas (`botones ≥ 48 px`). | P2 | Medio |
+| 594 | `[x]` | Restauración exacta del campo enfocado y selección al volver de un diálogo modal o cambio temporal de ventana (*Continuidad de tarea*) | Retomar la carga exactamente donde estabas sin perder el cursor dentro de formularios extensos. | P2 | Bajo |
+| 595 | `[x]` | Anuncios de lector de pantalla concisos y libres de ruido decorativo (auditoría `aria-hidden` en todos los símbolos Unicode) | Evitar que lectores NVDA/Orca/VoiceOver deletreen flechas o separadores decorativos (`──▶`, `•`, `✓`) en tarjetas y botones. | P2 | Bajo |
 
 ### 10. DX, CLI, SDK Python y Ecosistema (`DX`)
 | # | Estado | Mejora | Descripción práctica | Prioridad | Esfuerzo |
 | --- | --- | --- | --- | --- | --- |
-| 596 | `[ ]` | Catálogo interactivo de patrones UI/UX dentro de `examples/kitchen-sink` (estados vacíos, *forgiving inputs*, deshacer y divulgación progresiva) | Convertir *Kitchen Sink* en referencia viva tanto de controles técnicos como de buenas prácticas de diseño de interfaz. | P2 | Medio |
-| 597 | `[ ]` | Verificación automática de regresión de accesibilidad y tamaño de objetivos (`target-size`) en Vitest | Testear programáticamente etiquetas asociadas, roles ARIA, `aria-hidden` decorativo y ausencia de botones sin nombre accesible. | P2 | Medio |
-| 598 | `[ ]` | Validador de contraste perceptual y tokens CSS en `scripts/paltaforma-cli.py doctor` / tests de contrato | Asegurar que futuros temas del shell (`light`, `dark`, `sepia`, acentos) nunca caigan por debajo del umbral WCAG AA. | P2 | Bajo |
-| 599 | `[ ]` | Ayudantes declarativos tipados en `host_sdk` / `cookbook.py` para respuestas con `undo_action` y errores accionables | Facilitar que los desarrolladores Python implementen «Deshacer» y mensajes de error en 3 partes en dos líneas de código. | P2 | Bajo |
-| 600 | `[ ]` | Lista de verificación pre-publicación centrada en el usuario (*UX Release Checklist*) integrada en `paltaforma docs` | Generar junto al manual una autoevaluación breve de claridad verbal, flujo de primer uso, recuperación ante errores y accesibilidad por teclado. | P2 | Bajo |
+| 596 | `[x]` | Catálogo interactivo de patrones UI/UX dentro de `examples/kitchen-sink` (estados vacíos, *forgiving inputs*, deshacer y divulgación progresiva) | Convertir *Kitchen Sink* en referencia viva tanto de controles técnicos como de buenas prácticas de diseño de interfaz. | P2 | Medio |
+| 597 | `[x]` | Verificación automática de regresión de accesibilidad y tamaño de objetivos (`target-size`) en Vitest | Testear programáticamente etiquetas asociadas, roles ARIA, `aria-hidden` decorativo y ausencia de botones sin nombre accesible. | P2 | Medio |
+| 598 | `[x]` | Validador de contraste perceptual y tokens CSS en `scripts/paltaforma-cli.py doctor` / tests de contrato | Asegurar que futuros temas del shell (`light`, `dark`, `sepia`, acentos) nunca caigan por debajo del umbral WCAG AA. | P2 | Bajo |
+| 599 | `[x]` | Ayudantes declarativos tipados en `host_sdk` / `cookbook.py` para respuestas con `undo_action` y errores accionables | Facilitar que los desarrolladores Python implementen «Deshacer» y mensajes de error en 3 partes en dos líneas de código. | P2 | Bajo |
+| 600 | `[x]` | Lista de verificación pre-publicación centrada en el usuario (*UX Release Checklist*) integrada en `paltaforma docs` | Generar junto al manual una autoevaluación breve de claridad verbal, flujo de primer uso, recuperación ante errores y accesibilidad por teclado. | P2 | Bajo |
