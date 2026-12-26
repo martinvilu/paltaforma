@@ -1,0 +1,322 @@
+name: Release Binarios (Linux, macOS, Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag de release a publicar (ej. v0.3.0; vacío usa v<version> de tauri.conf.json)"
+        required: false
+        default: ""
+      draft:
+        description: "Crear como borrador (draft) en GitHub Releases"
+        type: boolean
+        default: false
+      prerelease:
+        description: "Marcar como prerelease"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Solo compilar y generar checksums sin publicar GitHub Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: "release-${{ github.ref }}"
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validar versión y metadatos
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+      draft: ${{ steps.meta.outputs.draft }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolver versión y tag
+        id: meta
+        shell: bash
+        run: |
+          VERSION="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            DRY_RUN="false"
+            DRAFT="false"
+            if [[ "$TAG" == *"-"* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          else
+            INPUT_TAG="${{ inputs.tag }}"
+            TAG="${INPUT_TAG:-v${VERSION}}"
+            DRY_RUN="${{ inputs.dry_run }}"
+            DRAFT="${{ inputs.draft }}"
+            PRERELEASE="${{ inputs.prerelease }}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
+          echo "draft=${DRAFT}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Preparando release tag=${TAG} (tauri.conf.json version=${VERSION}, dry_run=${DRY_RUN})"
+
+      - name: Verificar coherencia entre tag y tauri.conf.json
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          TAG_BASE="${TAG#v}"
+          TAG_CORE="${TAG_BASE%%-*}"
+          if [[ "$TAG_CORE" != "$VERSION" ]]; then
+            echo "Error: el tag '${TAG}' no coincide con la versión '${VERSION}' en src-tauri/tauri.conf.json." >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Verificar frontend y tests antes de compilar binarios
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+  build-release:
+    name: Compilar binarios (${{ matrix.label }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64
+            platform_key: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: "deb,rpm,appimage"
+          - label: macOS Apple Silicon (arm64)
+            platform_key: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: "dmg"
+          - label: macOS Intel (x64)
+            platform_key: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: "dmg"
+          - label: Windows x64
+            platform_key: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: "msi,nsis"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache de Cargo
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: release-${{ matrix.platform_key }}
+
+      - name: Instalar dependencias del sistema (Linux WebKitGTK 4.1 + AppImage)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm \
+            file
+
+      - name: Instalar dependencias Node
+        run: npm ci
+
+      - name: Compilar paquete nativo Tauri v2
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          npx tauri build --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}"
+
+      - name: Recolectar instaladores generados
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
+          if [[ ! -d "$BUNDLE_DIR" ]]; then
+            echo "Error: no se encontró el directorio de bundles en $BUNDLE_DIR" >&2
+            exit 1
+          fi
+          find "$BUNDLE_DIR" -maxdepth 2 -type f \( \
+            -name "*.AppImage" -o \
+            -name "*.deb" -o \
+            -name "*.rpm" -o \
+            -name "*.dmg" -o \
+            -name "*.msi" -o \
+            -name "*.exe" \
+          \) -print0 | while IFS= read -r -d '' f; do
+            cp -v "$f" release-artifacts/
+          done
+          ls -lh release-artifacts/
+          COUNT="$(find release-artifacts -type f | wc -l | tr -d ' ')"
+          if [[ "$COUNT" -eq 0 ]]; then
+            echo "Error: no se generó ningún instalador para ${{ matrix.label }}." >&2
+            exit 1
+          fi
+
+      - name: Subir artefactos de plataforma
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform_key }}
+          path: release-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Generar checksums y publicar GitHub Release
+    needs: [prepare, build-release]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Descargar artefactos de todas las plataformas
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generar SHA256SUMS.txt y releases-manifest.json
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import importlib.util
+          import json
+          import os
+          from datetime import UTC, datetime
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("bpd", "scripts/build-pages-directory.py")
+          assert spec and spec.loader
+          bpd = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bpd)
+
+          dist_dir = Path("dist-release")
+          tag = os.environ["RELEASE_TAG"]
+          version = os.environ["RELEASE_VERSION"]
+          repo_slug = os.environ["REPO_SLUG"]
+          published_at = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+          files = sorted(
+              p for p in dist_dir.iterdir()
+              if p.is_file() and p.name not in {"SHA256SUMS.txt", "releases-manifest.json"}
+          )
+          if not files:
+              raise SystemExit("Error: no hay instaladores para publicar en dist-release/")
+
+          checksum_lines = []
+          assets = []
+          for p in files:
+              raw = p.read_bytes()
+              digest = hashlib.sha256(raw).hexdigest()
+              checksum_lines.append(f"{digest}  {p.name}")
+              assets.append({
+                  "name": p.name,
+                  "size": len(raw),
+                  "browser_download_url": f"https://github.com/{repo_slug}/releases/download/{tag}/{p.name}",
+              })
+
+          checksums_text = "\n".join(checksum_lines) + "\n"
+          (dist_dir / "SHA256SUMS.txt").write_text(checksums_text, encoding="utf-8")
+
+          catalog = bpd.build_releases_catalog(
+              repo_slug=repo_slug,
+              host_version=version,
+              release_payload={
+                  "tag_name": tag,
+                  "name": f"paltaforma {tag}",
+                  "html_url": f"https://github.com/{repo_slug}/releases/tag/{tag}",
+                  "published_at": published_at,
+                  "prerelease": "-" in tag,
+                  "assets": assets,
+              },
+              checksums_text=checksums_text,
+          )
+          (dist_dir / "releases-manifest.json").write_text(
+              json.dumps(catalog, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+          print(f"OK ✓ Generados SHA256SUMS.txt y releases-manifest.json para {len(files)} instalador(es).")
+          PY
+          cat dist-release/SHA256SUMS.txt
+
+      - name: Subir bundle consolidado de release (artefacto CI)
+        uses: actions/upload-artifact@v4
+        with:
+          name: paltaforma-${{ needs.prepare.outputs.tag }}-all-binaries
+          path: dist-release/*
+          retention-days: 30
+
+      - name: Publicar o actualizar GitHub Release
+        if: needs.prepare.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          IS_DRAFT: ${{ needs.prepare.outputs.draft }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "El release $RELEASE_TAG ya existe; subiendo artefactos con --clobber..."
+            gh release upload "$RELEASE_TAG" dist-release/* --clobber
+          else
+            FLAGS=(--title "paltaforma ${RELEASE_TAG}" --generate-notes)
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              FLAGS+=(--draft)
+            fi
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" dist-release/* "${FLAGS[@]}"
+          fi
+
+      - name: Actualizar GitHub Pages con el nuevo release
+        if: needs.prepare.outputs.dry_run != 'true' && needs.prepare.outputs.draft != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run pages.yml --ref main || echo "Aviso: no se pudo disparar pages.yml manualmente (se actualizará con el evento release)."
