@@ -721,7 +721,7 @@ impl GlobalSettings {
         if !matches!(self.toast_duration_mode.as_str(), "4s" | "8s" | "manual") {
             self.toast_duration_mode = "4s".to_string();
         }
-        if !matches!(self.density.as_str(), "comfortable" | "compact") {
+        if !matches!(self.density.as_str(), "comfortable" | "compact" | "touch") {
             self.density = "comfortable".to_string();
         }
         if !matches!(self.launcher_view_mode.as_str(), "grid" | "list") {

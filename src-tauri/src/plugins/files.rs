@@ -1433,14 +1433,21 @@ pub fn read_private_file_preview_for_profile(
     }))
 }
 
-/// Fase 4 #182: Packs all private files of `(module_id, profile_id)` into a ZIP archive atomically.
-pub fn export_private_files_zip_for_profile(
+/// Fase 4 #182 + Fase 12 #584: Packs all private files of `(module_id, profile_id)` into a ZIP archive atomically,
+/// reporting byte-by-byte progress and honoring cooperative cancellation.
+pub fn export_private_files_zip_with_progress<F>(
     paths: &AppPaths,
     module_id: &str,
     profile_id: &str,
     dest_zip: &Path,
-) -> HostResult<usize> {
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: F,
+) -> HostResult<usize>
+where
+    F: FnMut(u64, u64, &str),
+{
     use std::io::Cursor;
+    use std::sync::atomic::Ordering;
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
@@ -1450,24 +1457,52 @@ pub fn export_private_files_zip_for_profile(
             "No hay archivos privados en este perfil para exportar.",
         ));
     }
+    let total_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+    let mut processed_bytes = 0u64;
     let mut buf = Cursor::new(Vec::new());
     let mut count = 0usize;
     {
         let mut zw = ZipWriter::new(&mut buf);
         let opts = SimpleFileOptions::default();
         for info in items {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(HostError::cancelled());
+            }
             let data = read_private_file_for_profile(paths, module_id, profile_id, &info.key)?;
             zw.start_file(&info.key, opts)
                 .map_err(|_| HostError::backend("Error al añadir archivo privado al ZIP."))?;
             zw.write_all(&data)
                 .map_err(|_| HostError::backend("Error al escribir archivo privado en ZIP."))?;
+            processed_bytes = processed_bytes.saturating_add(data.len() as u64);
             count += 1;
+            on_progress(processed_bytes, total_bytes, &info.key);
         }
         zw.finish()
             .map_err(|_| HostError::backend("No se pudo finalizar el archivo ZIP."))?;
     }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(HostError::cancelled());
+    }
     write_file_atomic(dest_zip, buf.get_ref())?;
     Ok(count)
+}
+
+/// Fase 4 #182: Packs all private files of `(module_id, profile_id)` into a ZIP archive atomically.
+pub fn export_private_files_zip_for_profile(
+    paths: &AppPaths,
+    module_id: &str,
+    profile_id: &str,
+    dest_zip: &Path,
+) -> HostResult<usize> {
+    let never_cancel = std::sync::atomic::AtomicBool::new(false);
+    export_private_files_zip_with_progress(
+        paths,
+        module_id,
+        profile_id,
+        dest_zip,
+        &never_cancel,
+        |_, _, _| {},
+    )
 }
 
 /// Fase 4 #183: Reads a validated private image (PNG/JPEG/WEBP, <= 5 MB) as base64 for safe `blob:` preview.

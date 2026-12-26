@@ -16,6 +16,61 @@ pub(crate) fn focus_main_window(app: &AppHandle) {
     }
 }
 
+/// Fase 12 #560: Localized System Tray menu labels synced with host `locale` (`es-AR`, `es-ES`, `en`, `pt-BR`).
+pub(crate) struct TrayLabels {
+    pub show: &'static str,
+    pub palette: &'static str,
+    pub quick_capture: &'static str,
+    pub lock: &'static str,
+    pub dnd_on: &'static str,
+    pub dnd_off: &'static str,
+    pub offline_on: &'static str,
+    pub offline_off: &'static str,
+    pub close_all: &'static str,
+    pub quit: &'static str,
+}
+
+pub(crate) fn tray_labels_for_locale(locale: &str) -> TrayLabels {
+    match locale.to_ascii_lowercase().as_str() {
+        "en" | "en-us" | "en-gb" => TrayLabels {
+            show: "Show paltaforma",
+            palette: "Quick Palette (Ctrl+K)",
+            quick_capture: "Quick Capture (favorite app)",
+            lock: "Lock Screen (Ctrl+L)",
+            dnd_on: "Disable Do Not Disturb",
+            dnd_off: "Do Not Disturb (mute notices)",
+            offline_on: "Network: Offline (click to reconnect)",
+            offline_off: "Network: Online (enable offline mode)",
+            close_all: "Close all warm instances",
+            quit: "Quit",
+        },
+        "pt" | "pt-br" => TrayLabels {
+            show: "Mostrar paltaforma",
+            palette: "Paleta rápida (Ctrl+K)",
+            quick_capture: "Captura rápida (app favorito)",
+            lock: "Bloquear tela (Ctrl+L)",
+            dnd_on: "Desativar Não perturbe",
+            dnd_off: "Modo Não perturbe (silenciar avisos)",
+            offline_on: "Rede: Offline (clique para reconectar)",
+            offline_off: "Rede: Online (ativar modo offline)",
+            close_all: "Fechar todas as instâncias ativas",
+            quit: "Sair",
+        },
+        _ => TrayLabels {
+            show: "Mostrar paltaforma",
+            palette: "Paleta rápida (Ctrl+K)",
+            quick_capture: "Captura rápida (app favorita)",
+            lock: "Bloquear pantalla (Ctrl+L)",
+            dnd_on: "Desactivar No molestar",
+            dnd_off: "Modo No molestar (silenciar avisos)",
+            offline_on: "Red: Offline (clic para reconectar)",
+            offline_off: "Red: Conectado (activar modo offline)",
+            close_all: "Cerrar todas las instancias tibias",
+            quit: "Salir",
+        },
+    }
+}
+
 /// Fase 11 #510 (H2 Real-world language): Human-readable status summary for the System Tray menu.
 pub(crate) fn format_tray_status_summary(
     active_apps: usize,
@@ -98,18 +153,24 @@ pub(crate) fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri
             }
         }
     }
-    let show_item = MenuItemBuilder::with_id("show", "Mostrar paltaforma")
+    let active_locale = app
+        .try_state::<HostState>()
+        .map(|st| GlobalSettings::load_or_default(&st.broker.paths.settings_path()).locale)
+        .unwrap_or_else(|| "es-AR".to_string());
+    let lbls = tray_labels_for_locale(&active_locale);
+
+    let show_item = MenuItemBuilder::with_id("show", lbls.show)
         .build(app)
         .ok()?;
-    let palette_item = MenuItemBuilder::with_id("palette", "Paleta rápida (Ctrl+K)")
+    let palette_item = MenuItemBuilder::with_id("palette", lbls.palette)
         .build(app)
         .ok()?;
     // Fase 10 #458: Quick capture shortcut from System Tray to favorite app's primary capture view
-    let quick_cap_item = MenuItemBuilder::with_id("quick_capture", "Captura rápida (app favorita)")
+    let quick_cap_item = MenuItemBuilder::with_id("quick_capture", lbls.quick_capture)
         .build(app)
         .ok()?;
     // Fase 5 #208: Quick privacy lock directly from the System Tray menu
-    let lock_item = MenuItemBuilder::with_id("lock_screen", "Bloquear pantalla (Ctrl+L)")
+    let lock_item = MenuItemBuilder::with_id("lock_screen", lbls.lock)
         .build(app)
         .ok()?;
     // Fase 6 #260: Do Not Disturb toggle directly from System Tray
@@ -118,9 +179,9 @@ pub(crate) fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri
         .map(|st| GlobalSettings::load_or_default(&st.broker.paths.settings_path()).do_not_disturb)
         .unwrap_or(false);
     let dnd_label = if dnd_active {
-        "Desactivar No molestar"
+        lbls.dnd_on
     } else {
-        "Modo No molestar (silenciar avisos)"
+        lbls.dnd_off
     };
     let dnd_item = MenuItemBuilder::with_id("toggle_dnd", dnd_label)
         .build(app)
@@ -131,9 +192,9 @@ pub(crate) fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri
         .map(|st| st.broker.is_offline_mode())
         .unwrap_or(false);
     let offline_label = if offline_active {
-        "Red: Offline (clic para reconectar)"
+        lbls.offline_on
     } else {
-        "Red: Conectado (activar modo offline)"
+        lbls.offline_off
     };
     let offline_item = MenuItemBuilder::with_id("toggle_offline", offline_label)
         .build(app)
@@ -179,9 +240,7 @@ pub(crate) fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri
                     builder = builder.item(&mi);
                 }
             }
-            if let Ok(close_all) =
-                MenuItemBuilder::with_id("close_all", "Cerrar todas las instancias tibias")
-                    .build(app)
+            if let Ok(close_all) = MenuItemBuilder::with_id("close_all", lbls.close_all).build(app)
             {
                 builder = builder.item(&close_all);
             }
@@ -206,7 +265,9 @@ pub(crate) fn build_tray_menu(app: &AppHandle) -> Option<tauri::menu::Menu<tauri
     if let Ok(sep) = PredefinedMenuItem::separator(app) {
         builder = builder.item(&sep);
     }
-    let quit_item = MenuItemBuilder::with_id("quit", "Salir").build(app).ok()?;
+    let quit_item = MenuItemBuilder::with_id("quit", lbls.quit)
+        .build(app)
+        .ok()?;
     builder = builder.item(&quit_item);
     builder.build().ok()
 }
@@ -328,7 +389,7 @@ pub(crate) fn setup_system_tray(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::format_tray_status_summary;
+    use super::{format_tray_status_summary, tray_labels_for_locale};
 
     #[test]
     fn tray_status_summary_uses_plain_rioplatense_labels() {
@@ -340,5 +401,15 @@ mod tests {
             format_tray_status_summary(0, false, None),
             "Sin apps abiertas · En línea · Sin respaldo reciente"
         );
+    }
+
+    #[test]
+    fn tray_labels_sync_with_locale() {
+        assert_eq!(tray_labels_for_locale("en").show, "Show paltaforma");
+        assert_eq!(
+            tray_labels_for_locale("pt-BR").lock,
+            "Bloquear tela (Ctrl+L)"
+        );
+        assert_eq!(tray_labels_for_locale("es-AR").quit, "Salir");
     }
 }

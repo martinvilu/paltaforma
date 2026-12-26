@@ -8,6 +8,11 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { describeMacroSteps } from "./fase11-ux";
+import {
+  evaluateTrashQuotaWarning,
+  formatRegistryTrustCard,
+  validateThemeJsonContrast,
+} from "./fase12-a11y";
 import { formatBytes } from "./declarative";
 import { createSafeSvgPreviewHost, type PreviewPage } from "./print-preview";
 import type {
@@ -201,14 +206,35 @@ function renderLauncherGlobalResults(query: string) {
   box.hidden = false;
 }
 
-// #455: Load & clear custom local theme.json
+// #455 + Fase 12 #591: Load & clear custom local theme.json with automatic WCAG AA/AAA contrast validation
 document.getElementById("btn-load-custom-theme")?.addEventListener("click", async () => {
   try {
     const updated = await invoke<GlobalSettings | null>("pick_and_load_custom_theme_dialog");
     if (!updated) return;
+    const vars = updated.custom_theme_vars ?? {};
+    const check = validateThemeJsonContrast({
+      bg: vars["--bg"],
+      surface: vars["--surface"],
+      text: vars["--text"],
+      primary: vars["--primary"],
+      high_contrast: Boolean(updated.high_contrast),
+    });
+    if (!check.valid) {
+      const reverted = await invoke<GlobalSettings>("clear_custom_theme_cmd");
+      ctx.setHostSettings(reverted);
+      ctx.applyHostAppearance(ctx.getHostSettings());
+      ctx.showToast(
+        "error",
+        `Tema theme.json rechazado por contraste inaccesible WCAG: ${check.issues.join(" ")}`
+      );
+      return;
+    }
     ctx.setHostSettings(updated);
     ctx.applyHostAppearance(ctx.getHostSettings());
-    ctx.showToast("success", "Tema corporativo local (theme.json) aplicado.");
+    ctx.showToast(
+      "success",
+      `Tema corporativo local aplicado (contraste WCAG OK: ${check.textOnBgRatio}:1).`
+    );
   } catch (e: unknown) {
     ctx.showToast("error", e instanceof Error ? e.message : String(e));
   }
@@ -709,6 +735,17 @@ async function refreshPrivateFilesStatsAndTrash(modId: string, pid: string) {
     const trash = await invoke<
       Array<{ trash_id: string; original_key: string; size_bytes: number; deleted_at: string }>
     >("list_private_trash_cmd", { moduleId: modId, profileId: pid }).catch(() => []);
+    // Fase 12 #585: Suggest selective cleanup when `.trash/` exceeds 20% of profile private storage quota
+    const totalTrashBytes = trash.reduce((acc, it) => acc + (it.size_bytes ?? 0), 0);
+    const activeMod = ctx.getModules().find((m) => m.module_id === modId);
+    const quotaMb = activeMod?.granted_scopes.files?.private_storage_mb ?? 0;
+    const trashWarn = evaluateTrashQuotaWarning(totalTrashBytes, quotaMb);
+    if (trashWarn.warn) {
+      const warnLi = document.createElement("li");
+      warnLi.className = "warning-box";
+      warnLi.textContent = `⚠ ${trashWarn.message}`;
+      trashUl.appendChild(warnLi);
+    }
     if (trash.length === 0) {
       const li = document.createElement("li");
       li.className = "muted";
@@ -760,8 +797,28 @@ function renderRegistrySubscriptionsList() {
   subs.forEach((s, idx) => {
     const li = document.createElement("li");
     li.className = "profile-row";
-    const span = document.createElement("span");
-    span.textContent = `${s.label} — ${s.url} (clave ${s.pubkey.slice(0, 12)}…)`;
+    // Fase 12 #590: Trust card with official/internal badge, readable short pubkey & last check status
+    const cardMeta = formatRegistryTrustCard({
+      name: s.label,
+      url: s.url,
+      pubkey: s.pubkey,
+    });
+    const infoCol = document.createElement("div");
+    infoCol.className = "stack";
+    infoCol.style.gap = "0.2rem";
+    const headRow = document.createElement("div");
+    headRow.className = "inline-actions";
+    const titleEl = document.createElement("strong");
+    titleEl.textContent = s.label;
+    const trustBadge = document.createElement("span");
+    trustBadge.className = "badge";
+    trustBadge.textContent = cardMeta.trustBadge;
+    headRow.append(titleEl, trustBadge);
+    const metaEl = document.createElement("span");
+    metaEl.className = "muted";
+    metaEl.style.fontSize = "0.8rem";
+    metaEl.textContent = `${s.url} · Clave ${cardMeta.shortPubkey} · ${cardMeta.checkedLabel}`;
+    infoCol.append(headRow, metaEl);
     const btnRem = document.createElement("button");
     btnRem.type = "button";
     btnRem.className = "btn btn-sm btn-ghost";
@@ -773,7 +830,7 @@ function renderRegistrySubscriptionsList() {
       }));
       renderRegistrySubscriptionsList();
     });
-    li.append(span, btnRem);
+    li.append(infoCol, btnRem);
     ul.appendChild(li);
   });
 }

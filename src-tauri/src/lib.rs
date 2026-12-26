@@ -53,7 +53,7 @@ use crate::logger::{export_sanitized_diagnostic_zip, log_event, read_host_log_ta
 use crate::manifest::ModuleManifest;
 use crate::plugins::files::{
     compute_private_file_sha256_for_profile, delete_private_file_for_profile,
-    delete_private_files_batch_for_profile, export_private_files_zip_for_profile,
+    delete_private_files_batch_for_profile, export_private_files_zip_with_progress,
     inspect_private_pdf_for_profile, list_granted_folders_for_profile,
     list_private_files_for_profile, read_private_file_for_profile,
     read_private_file_preview_for_profile, read_private_image_preview_for_profile,
@@ -234,6 +234,8 @@ pub struct HostState {
     pub last_window_save_at: Mutex<std::time::Instant>,
     // Fase 10 (#491)
     pub is_portable_mode: bool,
+    // Fase 12 (#584): Cooperative cancellation flag for large private ZIP exports
+    pub private_zip_cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[tauri::command]
@@ -948,11 +950,14 @@ fn get_global_settings(state: State<'_, HostState>) -> GlobalSettings {
 
 #[tauri::command]
 fn save_global_settings(
+    app: AppHandle,
     state: State<'_, HostState>,
     settings: GlobalSettings,
 ) -> Result<GlobalSettings, HostError> {
     let path = state.broker.paths.settings_path();
     settings.save(&path)?;
+    // Fase 12 #560: Immediately sync System Tray labels when locale or preferences change
+    crate::tray::rebuild_tray_menu(&app);
     Ok(GlobalSettings::load_or_default(&path))
 }
 
@@ -1887,8 +1892,27 @@ async fn export_private_files_zip_dialog(
         .ok_or_else(|| HostError::invalid_params("Ruta destino inválida."))?;
     let paths = state.broker.paths.clone();
     let dest_c = dest.clone();
+    let cancel_flag = state.private_zip_cancel.clone();
+    cancel_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    let app_prog = app.clone();
     let count = tokio::task::spawn_blocking(move || {
-        export_private_files_zip_for_profile(&paths, &module_id, &pid, &dest_c)
+        export_private_files_zip_with_progress(
+            &paths,
+            &module_id,
+            &pid,
+            &dest_c,
+            &cancel_flag,
+            |done_bytes, total_bytes, current_key| {
+                let _ = app_prog.emit(
+                    "paltaforma://private-zip-progress",
+                    json!({
+                        "done_bytes": done_bytes,
+                        "total_bytes": total_bytes,
+                        "current_key": current_key,
+                    }),
+                );
+            },
+        )
     })
     .await
     .map_err(|_| HostError::backend("Error al empaquetar archivos privados."))??;
@@ -1897,6 +1921,44 @@ async fn export_private_files_zip_dialog(
         .ui_sink
         .emit_file_exported("host", "Archivos privados exportados (.zip)", &dest);
     Ok(count)
+}
+
+/// Fase 12 #584: Cancels an in-flight private files ZIP export cooperatively.
+#[tauri::command]
+fn cancel_private_files_zip_export(state: State<'_, HostState>) {
+    state
+        .private_zip_cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Fase 12 #573: Safely previews the first 5 rows of a profile SQLite table for restore/data inspection.
+#[tauri::command]
+fn preview_profile_table_sample_cmd(
+    state: State<'_, HostState>,
+    module_id: String,
+    profile_id: Option<String>,
+    db_alias: String,
+    table_name: String,
+) -> Result<Value, HostError> {
+    let pid = profile_id.unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+    let valid_ident = !table_name.is_empty()
+        && table_name.len() <= 64
+        && table_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_ident {
+        return Err(HostError::invalid_params("Nombre de tabla inválido."));
+    }
+    let sql = format!("SELECT * FROM \"{table_name}\" LIMIT 5");
+    let res = crate::plugins::sqlite::run_adhoc_readonly_sql(
+        &state.broker.paths,
+        &module_id,
+        &pid,
+        &db_alias,
+        &sql,
+        5,
+    )?;
+    serde_json::to_value(res).map_err(|_| HostError::backend("Error al serializar muestra SQLite."))
 }
 
 #[tauri::command]
@@ -3128,6 +3190,7 @@ pub fn run() {
                         .unwrap_or_else(std::time::Instant::now),
                 ),
                 is_portable_mode,
+                private_zip_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
 
             setup_system_tray(app.handle());
@@ -3351,6 +3414,8 @@ pub fn run() {
             export_typst_template_dialog,
             import_typst_template_dialog,
             export_private_files_zip_dialog,
+            cancel_private_files_zip_export,
+            preview_profile_table_sample_cmd,
             read_private_image_preview,
             set_tray_unread_count,
             check_disk_space_mb,

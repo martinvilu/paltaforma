@@ -4290,3 +4290,274 @@ mark.table-search-mark {
   color: var(--primary);
   font-weight: 600;
 }
+
+/* ── Fase 12 — Microinteracciones Accesibles, Diseño Adaptativo y WCAG 2.2 AA/AAA (#551–#595) ── */
+
+/* #555 Strict 4/8 px spatial grid & modular typographic scale tokens */
+:root {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --text-xs: 0.78rem;
+  --text-sm: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.18rem;
+  --text-xl: 1.45rem;
+  --text-2xl: 1.8rem;
+}
+
+/* #552 Guaranteed minimum target sizes (WCAG 2.2 SC 2.5.8 / Fitts's Law) & safe destructive separation */
+.btn,
+.chip-btn,
+.tab-btn {
+  min-block-size: 36px;
+  min-inline-size: 36px;
+}
+
+.btn-danger {
+  margin-inline-start: var(--space-2);
+}
+
+/* #593 Wide / Touch density mode (≥ 48 px targets) + coarse pointer auto-bump */
+html[data-density="touch"] :is(.btn, .chip-btn, .tab-btn, select, input:not([type="checkbox"]):not([type="radio"]):not([type="range"])) {
+  min-block-size: 48px;
+  min-inline-size: 48px;
+  padding-inline: var(--space-4);
+}
+
+@media (pointer: coarse) {
+  .btn,
+  .chip-btn,
+  .tab-btn {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+}
+
+/* #553 Subtle spatial continuity (140 ms) strictly opted-in under prefers-reduced-motion: no-preference */
+@media (prefers-reduced-motion: no-preference) {
+  #app-view:not([hidden]),
+  #launcher-view:not([hidden]) {
+    animation: palta-spatial-enter 140ms ease-out;
+  }
+}
+
+@keyframes palta-spatial-enter {
+  from {
+    opacity: 0.72;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* #554 Fluid WCAG 1.4.10 Reflow at 640 px / 200% zoom without horizontal overflow */
+@media (max-width: 680px) {
+  .topbar,
+  .launcher-header,
+  .launcher-controls,
+  .app-tabs-row,
+  .print-toolbar,
+  .table-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .card-grid,
+  .kpi-grid,
+  .data-exec-summary-grid,
+  .md-layout.has-toc,
+  .app-content-split.is-split,
+  .templates-catalog-grid {
+    grid-template-columns: 1fr !important;
+  }
+  dialog.dialog-wide {
+    width: 98vw;
+    max-width: 98vw;
+    padding: var(--space-3);
+  }
+}
+
+/* #556 Fuzzy match highlighted characters in Ctrl+K */
+.palette-match-char {
+  background: color-mix(in srgb, var(--primary) 22%, transparent);
+  color: inherit;
+  font-weight: 700;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+/* #558 Brief 120 ms visual feedback on global keyboard shortcuts */
+.is-shortcut-flash {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+  background-color: color-mix(in srgb, var(--primary) 18%, var(--surface)) !important;
+}
+
+/* #559 Destructive commands inline confirmation styling in Ctrl+K */
+.palette-item.is-destructive .palette-label {
+  color: var(--danger);
+}
+
+.palette-item.is-confirm-armed {
+  border: 1px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+}
+
+.palette-destructive-confirm {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--danger);
+}
+
+/* #562 Row actions overflow menu */
+.row-overflow-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.row-overflow-menu {
+  position: absolute;
+  right: 0;
+  top: 100%;
+  z-index: 30;
+  min-width: 150px;
+}
+
+/* #564 Guaranteed tabular numerals for aligned numbers, KPIs, currencies & durations */
+.tabular-nums,
+.kpi-value,
+.cell-num,
+.cell-currency,
+.table-summary-footer,
+.chart-direct-label,
+.storage-stat-card strong {
+  font-variant-numeric: tabular-nums;
+}
+
+/* #565 Wide +/- number stepper controls */
+.number-stepper-wrap {
+  display: inline-flex;
+  align-items: stretch;
+  gap: var(--space-1);
+}
+
+.number-step-btn {
+  font-weight: 700;
+  min-inline-size: 38px;
+}
+
+/* #568 Legend-to-series cross-highlighting attenuation */
+.chart-svg .is-dimmed {
+  opacity: 0.22;
+}
+
+/* #569 High-contrast Markdown presentation slide mode */
+.md-slides-overlay.is-high-contrast {
+  background: #000000;
+  color: #ffffff;
+}
+
+.md-slides-overlay.is-high-contrast .md-slides-stage {
+  background: #000000;
+  color: #ffffff;
+  border-color: #ffffff;
+}
+
+/* #570 Discrete top reading progress bar on long Markdown views */
+.md-reading-progress {
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  height: 3px;
+  background: color-mix(in srgb, var(--border) 60%, transparent);
+  border-radius: 999px;
+  overflow: hidden;
+  margin-bottom: var(--space-2);
+}
+
+.md-reading-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--primary);
+}
+
+/* #572 & #574 Backup timeline & Executive 3-card summary */
+.data-exec-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.backup-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 var(--space-4);
+  border-left: 2px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.backup-timeline-item {
+  position: relative;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+/* #576 Pan cursor on high-zoom print preview */
+.preview-pages.is-pan-enabled {
+  cursor: grab;
+  overflow: auto;
+}
+
+.preview-pages.is-panning {
+  cursor: grabbing;
+}
+
+/* #579 Builtin template cards visual grid */
+.templates-catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--space-2);
+}
+
+.template-catalog-card.is-builtin {
+  border-left: 3px solid var(--primary);
+}
+
+/* #587 Visual Antes/Después permission diff */
+.perm-diff-added {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning, #d97706) 10%, var(--surface));
+}
+
+.perm-diff-removed {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--primary) 10%, var(--surface));
+}
+
+.perm-diff-ok {
+  background: color-mix(in srgb, var(--primary) 18%, var(--surface));
+  color: var(--primary);
+}
+
+/* #592 Overflow counter badge for bounded toast stack (max 2 visible) */
+.toast-overflow-badge {
+  font-size: var(--text-xs);
+  padding: var(--space-1) var(--space-3);
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  align-self: flex-end;
+}

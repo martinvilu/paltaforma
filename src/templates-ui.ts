@@ -37,6 +37,25 @@ const TYPST_SNIPPETS: Record<string, string> = {
   logo: '\n#if meta.branding.logo_file != none [#image("/_assets/" + meta.branding.logo_file, height: 12mm)]\n',
 };
 
+const BUILTIN_TEMPLATE_USE_CASES: Record<string, { title: string; useCase: string }> = {
+  "@platform/report:1.0": {
+    title: "Informe ejecutivo",
+    useCase: "Ideal para informes mensuales, dictámenes con portada, KPIs y secciones narrativas.",
+  },
+  "@platform/table:1.0": {
+    title: "Listado tabular",
+    useCase: "Ideal para balances, extractos, inventarios y tablas extensas con totales al pie.",
+  },
+  "@platform/receipt:1.0": {
+    title: "Comprobante / Ticket",
+    useCase: "Ideal para recibos, órdenes de trabajo y tickets térmicos de 58 mm o 80 mm.",
+  },
+  "@platform/letter:1.0": {
+    title: "Nota / Carta formal",
+    useCase: "Ideal para notas administrativas, presupuestos firmados y constancias con membrete.",
+  },
+};
+
 export function initTemplatesUi(ctx: TemplatesUiContext) {
   const tplDraftPreviewRenderer = createSafeSvgPreviewHost(document, ctx.elTplLivePreview);
   let tplDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -163,11 +182,29 @@ export function initTemplatesUi(ctx: TemplatesUiContext) {
     ]);
 
     listEl.replaceChildren();
+    listEl.classList.add("templates-catalog-grid");
     for (const tpl of templates) {
       const li = document.createElement("li");
-      li.className = "profile-row";
-      const lbl = document.createElement("span");
-      lbl.textContent = tpl.builtin ? `${tpl.id} (integrada)` : `${tpl.id} (${tpl.size_bytes} B)`;
+      li.className = tpl.builtin ? "profile-row template-catalog-card is-builtin" : "profile-row template-catalog-card";
+      const lblWrap = document.createElement("div");
+      lblWrap.className = "stack";
+      lblWrap.style.gap = "0.15rem";
+      const lbl = document.createElement("strong");
+      const metaUse = BUILTIN_TEMPLATE_USE_CASES[tpl.id];
+      lbl.textContent = metaUse
+        ? `${metaUse.title} (${tpl.id})`
+        : tpl.builtin
+          ? `${tpl.id} (integrada)`
+          : `${tpl.id} (${tpl.size_bytes} B)`;
+      lblWrap.appendChild(lbl);
+      // Fase 12 #579 (H6 Recognition): Recommended use-case description on `@platform/*` catalog cards
+      if (metaUse) {
+        const useP = document.createElement("span");
+        useP.className = "muted";
+        useP.style.fontSize = "0.8rem";
+        useP.textContent = metaUse.useCase;
+        lblWrap.appendChild(useP);
+      }
       const acts = document.createElement("div");
       acts.className = "inline-actions";
       if (tpl.builtin) {
@@ -223,7 +260,7 @@ export function initTemplatesUi(ctx: TemplatesUiContext) {
         });
         acts.append(btnEdit, btnDel);
       }
-      li.append(lbl, acts);
+      li.append(lblWrap, acts);
       listEl.appendChild(li);
     }
 

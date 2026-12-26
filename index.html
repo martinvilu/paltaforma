@@ -109,6 +109,11 @@
         </div>
       </div>
 
+      <div id="inactivity-countdown-banner" class="banner" role="status" aria-live="polite" hidden>
+        <span id="inactivity-countdown-text">Bloqueo automático por inactividad en 15 s — presioná cualquier tecla para cancelar.</span>
+        <button id="btn-cancel-inactivity-lock" type="button" class="btn btn-sm">Seguir trabajando</button>
+      </div>
+
       <div id="drop-overlay" class="drop-overlay" hidden aria-hidden="true">
         <div class="drop-overlay-card">
           <strong id="drop-overlay-title">Soltá tus archivos acá</strong>
@@ -509,6 +514,7 @@
             <label class="form-field">
               <span>Color de acento</span>
               <input id="brand-accent-color" type="color" value="#2d6a4f" />
+              <span id="brand-accent-contrast-badge" class="badge" aria-live="polite" hidden></span>
             </label>
           </div>
 
@@ -593,6 +599,11 @@
                   <option value="right">Derecha</option>
                 </select>
               </label>
+              <div class="inline-actions logo-align-segmented" role="group" aria-label="Posición del logo sin arrastrar">
+                <button type="button" class="btn btn-sm btn-ghost" data-logo-align-btn="left" aria-pressed="true">Izq.</button>
+                <button type="button" class="btn btn-sm btn-ghost" data-logo-align-btn="center" aria-pressed="false">Centro</button>
+                <button type="button" class="btn btn-sm btn-ghost" data-logo-align-btn="right" aria-pressed="false">Der.</button>
+              </div>
               <label class="inline-option">
                 <span>Altura logo (<output id="brand-logo-height-out">14</output> mm)</span>
                 <input id="brand-logo-height" type="range" min="6" max="32" step="1" value="14" style="width: 96px" />
@@ -719,12 +730,16 @@
             </summary>
             <div class="stack" style="margin-top: 0.6rem">
               <h2>Diagnóstico de conectividad</h2>
-              <div class="inline-actions">
+              <div class="inline-actions" style="flex-wrap: wrap">
                 <button id="btn-run-net-diag" type="button" class="btn btn-sm">
                   Verificar conectividad, proxy y LAN
                 </button>
+                <button id="btn-copy-sanitized-net-diag" type="button" class="btn btn-sm btn-ghost" title="Copiar diagnóstico de red y proxy libre de secretos para soporte">
+                  Copiar diagnóstico saneado
+                </button>
                 <span id="settings-net-diag-out" class="muted"></span>
               </div>
+              <div id="settings-unused-perms-box" class="muted" hidden></div>
               <div id="settings-lan-diag-out" class="muted" hidden></div>
 
               <hr />
@@ -793,6 +808,7 @@
 
       <div id="panel-settings-data" role="tabpanel" aria-labelledby="tab-settings-data" hidden>
         <div class="dialog-tabpanel-body stack">
+          <div id="data-executive-summary"></div>
           <h2>Uso de disco del perfil activo</h2>
           <div id="storage-stats-box" class="storage-stats-box"></div>
           <div id="sqlite-quota-wrap" class="quota-bar-wrap" hidden>
@@ -926,6 +942,9 @@
                 <button id="btn-suggest-passphrase" type="button" class="btn btn-sm" title="Generar frase de contraseña fuerte en español (CSPRNG)">
                   Sugerir clave fuerte
                 </button>
+                <button id="btn-copy-passphrase" type="button" class="btn btn-sm btn-ghost" title="Copiar frase generada para pegarla en tu gestor de contraseñas">
+                  Copiar frase
+                </button>
               </div>
             </label>
             <div id="backup-strength-row" class="strength-meter muted">Sin cifrar</div>
@@ -986,8 +1005,9 @@
 
           <hr />
           <div class="inline-actions" style="justify-content: space-between">
-            <h2 style="margin: 0">Registro de últimos 10 respaldos y restauraciones</h2>
+            <h2 style="margin: 0">Línea de tiempo de respaldos y puntos de restauración</h2>
           </div>
+          <div id="backup-timeline-box"></div>
           <ul id="backup-history-list" class="profiles-list"></ul>
 
           <hr />
@@ -1035,6 +1055,11 @@
             </div>
           </div>
           <div id="private-files-type-stats" class="inline-actions" style="flex-wrap: wrap"></div>
+          <div id="priv-zip-progress-wrap" class="inline-actions" hidden>
+            <progress id="priv-zip-progress-meter" value="0" max="100"></progress>
+            <span id="priv-zip-progress-label" class="muted tabular-nums">Preparando ZIP…</span>
+            <button id="btn-cancel-priv-zip" type="button" class="btn btn-sm btn-danger">Cancelar</button>
+          </div>
           <nav id="private-files-breadcrumbs" class="priv-breadcrumbs inline-actions" aria-label="Ruta de carpetas privadas" hidden></nav>
           <ul id="private-files-list" class="profiles-list"></ul>
           <details class="branding-details">
@@ -1491,6 +1516,7 @@
             <select id="pref-density">
               <option value="comfortable">Cómoda (predeterminada)</option>
               <option value="compact">Compacta</option>
+              <option value="touch">Amplia / Táctil (botones ≥ 48 px)</option>
             </select>
           </label>
           <label class="form-field">

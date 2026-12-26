@@ -63,6 +63,20 @@ import {
   renderQuotaPreventiveGuidance,
   syncAdaptiveTabsOverflow,
 } from "./fase11-ux";
+import {
+  buildSanitizedNetworkDiagnostic,
+  createFocusRestorationManager,
+  evaluateAccentPrintContrast,
+  findUnusedGrantedPermissions,
+  flashShortcutFeedback,
+  getConfirmationFrictionLevel,
+  groupExportsByTimeBucket,
+  renderBackupTimeline,
+  renderDataExecutiveSummaryCards,
+  renderPermissionDiffVisual,
+  syncGrayscaleExportReminder,
+  type BackupTimelineEntry,
+} from "./fase12-a11y";
 import { initTemplatesUi } from "./templates-ui";
 
 import {
@@ -299,7 +313,11 @@ function applyHostAppearance(s: GlobalSettings) {
   });
   // Fase 8 #358: Opt-in Vim navigation flag for tables and lists
   root.dataset.vimNav = s.vim_navigation ? "true" : "false";
-  root.setAttribute("data-density", s.density === "compact" ? "compact" : "comfortable");
+  // Fase 12 #593: Support comfortable, compact and wide/touch (≥ 48 px) density modes
+  root.setAttribute(
+    "data-density",
+    s.density === "compact" || s.density === "touch" ? s.density : "comfortable"
+  );
   // Fase 3 #143: Explicit WCAG AAA High-Contrast mode
   root.setAttribute("data-contrast", s.high_contrast ? "high" : "normal");
   // Fase 6 #294 & #295: Line-height scale & accessible UI font family
@@ -772,13 +790,59 @@ function showToast(
   } else {
     div.textContent = effectiveMessage;
   }
-  // Fase 1 #42: aria-live="assertive" strictly for critical errors; polite for info/success/warning
+  // Fase 1 #42 + Fase 12 #592 (WCAG 2.2.1): Bounded toast stack (max 2 visible + grouped counter) & auto-pause on hover/focus
   const targetHost = effectiveLevel === "error" ? elToastContainerUrgent : elToastContainer;
+  const syncBoundedToasts = (hostEl: HTMLElement) => {
+    const items = Array.from(hostEl.querySelectorAll<HTMLElement>(":scope > .toast"));
+    let hiddenCount = 0;
+    items.forEach((it, idx) => {
+      const shouldHide = idx < items.length - 2;
+      it.hidden = shouldHide;
+      if (shouldHide) hiddenCount += 1;
+    });
+    let overflowBadge = hostEl.querySelector<HTMLElement>(":scope > .toast-overflow-badge");
+    if (hiddenCount > 0) {
+      if (!overflowBadge) {
+        overflowBadge = document.createElement("div");
+        overflowBadge.className = "toast-overflow-badge muted";
+        hostEl.prepend(overflowBadge);
+      }
+      overflowBadge.textContent = `+${hiddenCount} aviso(s) más en cola`;
+    } else if (overflowBadge) {
+      overflowBadge.remove();
+    }
+  };
   targetHost.appendChild(div);
-  // Fase 8 #392: Configurable toast timeout (4s, 8s, or manual dismiss)
+  syncBoundedToasts(targetHost);
+
+  const removeToast = () => {
+    div.remove();
+    syncBoundedToasts(targetHost);
+  };
+
+  // Fase 8 #392 + Fase 12 #592: Pause auto-dismiss while hovered or focused so users never miss "Deshacer"
   if (durMode !== "manual") {
     const baseMs = durMode === "8s" ? 8000 : 4500;
-    setTimeout(() => div.remove(), effectiveAction ? Math.max(baseMs, 7500) : baseMs);
+    let remainingMs = effectiveAction ? Math.max(baseMs, 7500) : baseMs;
+    let startedAt = Date.now();
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(removeToast, remainingMs);
+    const pauseTimer = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+        remainingMs = Math.max(1200, remainingMs - (Date.now() - startedAt));
+      }
+    };
+    const resumeTimer = () => {
+      if (!timer && div.isConnected) {
+        startedAt = Date.now();
+        timer = setTimeout(removeToast, remainingMs);
+      }
+    };
+    div.addEventListener("mouseenter", pauseTimer);
+    div.addEventListener("focusin", pauseTimer);
+    div.addEventListener("mouseleave", resumeTimer);
+    div.addEventListener("focusout", resumeTimer);
   }
 }
 
@@ -1499,6 +1563,49 @@ function renderLauncher() {
     });
 
     head.append(headLeft, favBtn);
+    // Fase 12 #551 (WCAG 2.2 SC 2.5.7): 1-click keyboard/mouse reorder controls on favorite cards without dragging
+    const favList = hostSettings.favorite_modules ?? [];
+    const favPos = favList.indexOf(mod.module_id);
+    if (favPos >= 0 && favList.length > 1) {
+      const moveFavorite = async (delta: -1 | 1) => {
+        const cur = [...(hostSettings.favorite_modules ?? [])];
+        const idx = cur.indexOf(mod.module_id);
+        const targetIdx = idx + delta;
+        if (idx < 0 || targetIdx < 0 || targetIdx >= cur.length) return;
+        const [moved] = cur.splice(idx, 1);
+        cur.splice(targetIdx, 0, moved);
+        hostSettings = await invoke<GlobalSettings>("save_global_settings", {
+          settings: { ...hostSettings, favorite_modules: cur },
+        });
+        renderLauncher();
+      };
+      const reorderGroup = document.createElement("div");
+      reorderGroup.className = "inline-actions fav-reorder-btns";
+      const btnPrevFav = document.createElement("button");
+      btnPrevFav.type = "button";
+      btnPrevFav.className = "btn btn-sm btn-ghost";
+      btnPrevFav.textContent = "←";
+      btnPrevFav.disabled = favPos === 0;
+      btnPrevFav.title = "Mover favorita antes";
+      btnPrevFav.setAttribute("aria-label", `Mover ${mod.name} antes en favoritas`);
+      btnPrevFav.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void moveFavorite(-1);
+      });
+      const btnNextFav = document.createElement("button");
+      btnNextFav.type = "button";
+      btnNextFav.className = "btn btn-sm btn-ghost";
+      btnNextFav.textContent = "→";
+      btnNextFav.disabled = favPos === favList.length - 1;
+      btnNextFav.title = "Mover favorita después";
+      btnNextFav.setAttribute("aria-label", `Mover ${mod.name} después en favoritas`);
+      btnNextFav.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void moveFavorite(1);
+      });
+      reorderGroup.append(btnPrevFav, btnNextFav);
+      head.appendChild(reorderGroup);
+    }
 
     const badgesRow = document.createElement("div");
     badgesRow.className = "card-badges-row";
@@ -3988,8 +4095,55 @@ document.querySelectorAll<HTMLButtonElement>(".hf-token-btn").forEach((btn) => {
   });
 });
 document.getElementById("preview-grayscale")?.addEventListener("change", (e) => {
-  elPreviewPagesContainer.classList.toggle("is-grayscale", (e.target as HTMLInputElement).checked);
+  const on = (e.target as HTMLInputElement).checked;
+  elPreviewPagesContainer.classList.toggle("is-grayscale", on);
+  // Fase 12 #580: Non-intrusive reminder on Export / Print buttons when grayscale simulation is active
+  syncGrayscaleExportReminder(
+    document.getElementById("btn-preview-export") as HTMLButtonElement | null,
+    "Guardar PDF",
+    on
+  );
+  syncGrayscaleExportReminder(
+    document.getElementById("btn-preview-print") as HTMLButtonElement | null,
+    "Imprimir",
+    on
+  );
 });
+
+// Fase 12 #577 (WCAG 2.2 SC 2.5.7): Segmented Left/Center/Right logo position buttons synced with select
+const syncLogoAlignButtons = (val: string) => {
+  document.querySelectorAll<HTMLButtonElement>("[data-logo-align-btn]").forEach((b) => {
+    const isAct = b.dataset.logoAlignBtn === val;
+    b.setAttribute("aria-pressed", isAct ? "true" : "false");
+    b.classList.toggle("btn-primary", isAct);
+    b.classList.toggle("btn-ghost", !isAct);
+  });
+};
+document.querySelectorAll<HTMLButtonElement>("[data-logo-align-btn]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const val = btn.dataset.logoAlignBtn ?? "left";
+    const sel = document.getElementById("brand-logo-align") as HTMLSelectElement | null;
+    if (sel) sel.value = val;
+    syncLogoAlignButtons(val);
+    if (activePrintJob) void refreshPrintPreview();
+  });
+});
+document.getElementById("brand-logo-align")?.addEventListener("change", (e) => {
+  syncLogoAlignButtons((e.target as HTMLSelectElement).value);
+});
+
+// Fase 12 #578: Automatic printed legibility & grayscale contrast checker on `#brand-accent-color`
+const syncBrandAccentContrast = () => {
+  const inp = document.getElementById("brand-accent-color") as HTMLInputElement | null;
+  const badge = document.getElementById("brand-accent-contrast-badge");
+  if (!inp || !badge) return;
+  const check = evaluateAccentPrintContrast(inp.value);
+  badge.textContent = check.message;
+  badge.className = check.ok ? "badge" : "badge badge-warn";
+  badge.hidden = false;
+};
+document.getElementById("brand-accent-color")?.addEventListener("input", syncBrandAccentContrast);
+document.getElementById("brand-accent-color")?.addEventListener("change", syncBrandAccentContrast);
 document.getElementById("btn-pick-signature")?.addEventListener("click", async () => {
   if (!activeModuleId) return;
   try {
@@ -4332,29 +4486,16 @@ function openInstallConsentModal(zipPath: string, insp: InstallInspection) {
   if (diffBox) {
     diffBox.replaceChildren();
     if (insp.is_upgrade && insp.previous_version) {
-      const h = document.createElement("strong");
-      h.textContent = `Qué cambió: v${insp.previous_version} → v${insp.version}`;
-      diffBox.appendChild(h);
-      const added = insp.added_permissions ?? [];
-      const removed = insp.removed_permissions ?? [];
-      if (added.length === 0 && removed.length === 0) {
-        const noDiff = document.createElement("div");
-        noDiff.className = "muted";
-        noDiff.textContent = "Sin cambios en los permisos solicitados.";
-        diffBox.appendChild(noDiff);
-      } else {
-        for (const a of added) {
-          const d = document.createElement("div");
-          d.textContent = `+ Nuevo permiso: ${a}`;
-          diffBox.appendChild(d);
-        }
-        for (const r of removed) {
-          const d = document.createElement("div");
-          d.className = "muted";
-          d.textContent = `− Permiso quitado: ${r}`;
-          diffBox.appendChild(d);
-        }
-      }
+      // Fase 12 #587: Visual Antes / Después permission diff comparator on `.palta` upgrade
+      diffBox.appendChild(
+        renderPermissionDiffVisual(
+          document,
+          insp.previous_version,
+          insp.version,
+          insp.added_permissions ?? [],
+          insp.removed_permissions ?? []
+        )
+      );
       diffBox.hidden = false;
     } else {
       diffBox.hidden = true;
@@ -4829,7 +4970,9 @@ function renderPrivateFilesList() {
     btnDel.textContent = "A papelera";
     btnDel.title = "Mover a la papelera temporal interna (recuperable durante 7 días)";
     btnDel.addEventListener("click", async () => {
-      if (!window.confirm(`¿Mover '${pf.key}' a la papelera temporal (7 días)?`)) return;
+      // Fase 12 #575 (Friction by risk level): Reversible 7-day trash requires zero modal friction (immediate Undo toast)
+      const friction = getConfirmationFrictionLevel("reversible");
+      if (friction !== "none" && !window.confirm(`¿Mover '${pf.key}' a la papelera temporal (7 días)?`)) return;
       try {
         const trashed = await invoke<{ trash_id: string }>("move_private_file_to_trash_cmd", {
           moduleId: modId,
@@ -5014,6 +5157,40 @@ async function refreshDataModal() {
     invoke<DbBackupEntry[]>("list_profile_db_backups", { moduleId: modId, profileId: pid }),
     invoke<PrivateFileInfo[]>("list_private_files", { moduleId: modId, profileId: pid }),
   ]);
+
+  // Fase 12 #574 (Rapid scan): Executive 3-card traffic-light summary at top of "Mis datos"
+  const execSummaryBox = document.getElementById("data-executive-summary");
+  if (execSummaryBox) {
+    execSummaryBox.replaceChildren();
+    const curProf = getActiveModuleRecord()?.profiles?.[pid];
+    const fresh = describeBackupFreshnessHuman(curProf?.last_backup_at);
+    const qMb = stats.sqlite_quota_mb || 0;
+    const spPct = qMb > 0 ? Math.min(100, Math.round((stats.db_bytes / (qMb * 1024 * 1024)) * 100)) : 0;
+    execSummaryBox.appendChild(
+      renderDataExecutiveSummaryCards(document, {
+        backupLabel: fresh.label,
+        backupTone: fresh.tone,
+        spaceLabel: qMb > 0 ? `${formatBytes(stats.total_bytes)} (${spPct}% SQLite)` : formatBytes(stats.total_bytes),
+        spacePct: spPct,
+        integrityLabel: `${stats.db_tables ?? 0} tabla(s) · ${(stats.db_rows ?? 0).toLocaleString("es-AR")} reg.`,
+        integrityOk: true,
+      })
+    );
+  }
+
+  // Fase 12 #572: Chronological visual timeline of restore points, auto-backups & DB migration snapshots
+  const timelineBox = document.getElementById("backup-timeline-box");
+  if (timelineBox) {
+    timelineBox.replaceChildren();
+    const tlEntries: BackupTimelineEntry[] = dbBackups.map((b) => ({
+      timestamp: b.modified_at,
+      kind: (b.reason ?? "").toLowerCase().includes("migra") ? "migration" : "auto",
+      label: b.file_name,
+      detail: `${b.db_alias} · ${formatBytes(b.size_bytes)}${b.reason ? ` · ${b.reason}` : ""}`,
+      status: "ok",
+    }));
+    timelineBox.appendChild(renderBackupTimeline(document, tlEntries));
+  }
 
   // #41 + Fase 1 #24 Storage breakdown cards with SQLite tables & row count
   const statsBox = document.getElementById("storage-stats-box") as HTMLElement;
@@ -6137,6 +6314,17 @@ async function openSettingsModal(
     const hStats = await invoke<HostNetStats[]>("get_network_host_stats", {
       moduleId: modId,
     }).catch(() => []);
+    // Fase 12 #586 (Least-privilege UX): Surface granted permissions not recently used
+    const unusedPermsBox = document.getElementById("settings-unused-perms-box");
+    if (unusedPermsBox && mod) {
+      const unused = findUnusedGrantedPermissions(mod, hStats);
+      if (unused.length > 0) {
+        unusedPermsBox.textContent = `Permisos sin uso reciente: ${unused.join(" · ")}. Podés revocarlos si ya no los necesitás.`;
+        unusedPermsBox.hidden = false;
+      } else {
+        unusedPermsBox.hidden = true;
+      }
+    }
     if (hStats.length === 0) {
       const p = document.createElement("p");
       p.className = "muted";
@@ -6204,9 +6392,46 @@ document.getElementById("btn-suggest-passphrase")?.addEventListener("click", () 
   showToast("info", "Frase fuerte sugerida (guardala en un lugar seguro).");
 });
 
-// Fase 4 #182: Export all private files of active profile as a single ZIP
+// Fase 12 #571 (WCAG 2.2 SC 3.3.8): Copy generated backup passphrase in 1 click without blocking paste
+document.getElementById("btn-copy-passphrase")?.addEventListener("click", async () => {
+  const val = (document.getElementById("backup-passphrase") as HTMLInputElement | null)?.value ?? "";
+  if (!val) {
+    showToast("info", "Generá o escribí primero una frase de contraseña.");
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(val);
+    showToast("success", "Frase de contraseña copiada al portapapeles.");
+  } catch {
+    showToast("warning", "No se pudo copiar al portapapeles; seleccionala directamente en el campo.");
+  }
+});
+
+// Fase 12 #588: 1-click "Copiar diagnóstico saneado" for network/proxy troubleshooting
+document.getElementById("btn-copy-sanitized-net-diag")?.addEventListener("click", async () => {
+  const report = buildSanitizedNetworkDiagnostic({
+    moduleId: activeModuleId ?? "lanzador",
+    offlineMode: Boolean(hostSettings.offline_mode),
+    navigatorOnline: typeof navigator === "undefined" ? true : navigator.onLine !== false,
+    diagOutput: document.getElementById("settings-net-diag-out")?.textContent ?? "",
+    lanOutput: document.getElementById("settings-lan-diag-out")?.textContent ?? "",
+  });
+  try {
+    await navigator.clipboard.writeText(report);
+    showToast("success", "Diagnóstico de conectividad saneado (sin secretos) copiado.");
+  } catch {
+    showToast("info", report);
+  }
+});
+
+// Fase 4 #182 + Fase 12 #584: Export all private files as ZIP with byte-by-byte progress & Cancel button
+document.getElementById("btn-cancel-priv-zip")?.addEventListener("click", () => {
+  void invoke("cancel_private_files_zip_export").catch(() => {});
+});
 document.getElementById("btn-export-private-zip")?.addEventListener("click", async () => {
   if (!activeModuleId) return;
+  const progWrap = document.getElementById("priv-zip-progress-wrap");
+  if (progWrap) progWrap.hidden = false;
   try {
     const count = await invoke<number>("export_private_files_zip_dialog", {
       moduleId: activeModuleId,
@@ -6217,6 +6442,8 @@ document.getElementById("btn-export-private-zip")?.addEventListener("click", asy
     }
   } catch (e: unknown) {
     showToast("error", errorMessage(e));
+  } finally {
+    if (progWrap) progWrap.hidden = true;
   }
 });
 
@@ -6835,6 +7062,7 @@ const commandPalette = bindCommandPalette(
         label: "Suspender todos los Workers activos en RAM",
         category: "Diagnóstico",
         subtitle: "Liberar memoria",
+        destructive: true,
         keywords: ["workers", "ram", "suspender", "memoria"],
         run: async () => {
           for (const inst of proxy.getActiveInstances()) {
@@ -7002,7 +7230,15 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
   }
   if (matchesShortcutExpr(e, hostSettings.custom_shortcuts?.palette, "Ctrl+K")) {
     e.preventDefault();
+    flashShortcutFeedback(elBtnPalette);
     commandPalette.open();
+    return;
+  }
+  // Fase 12 #557: `Ctrl+.` opens contextual actions mode scoped to the active view/app
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key === "." && activeModuleId) {
+    e.preventDefault();
+    flashShortcutFeedback(elBtnPalette);
+    commandPalette.open("", { contextualOnly: true });
     return;
   }
   // Fase 2 #71: Ctrl+Shift+P opens quick profile switcher in palette (`@`)
@@ -7043,20 +7279,23 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
     devDirByModule.has(activeModuleId)
   ) {
     e.preventDefault();
+    flashShortcutFeedback(elBtnDevReload);
     void reloadActiveLocalDevDir();
     return;
   }
   // Fase 1 #5: Alt+Home returns to launcher
   if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === "Home" && activeModuleId) {
     e.preventDefault();
+    flashShortcutFeedback(elBtnHome);
     elBtnHome.click();
     return;
   }
-  // #4 Tab keyboard shortcuts Alt+1..9
+  // #4 Tab keyboard shortcuts Alt+1..9 + Fase 12 #558 visual shortcut feedback
   if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && activeModuleId && /^[1-9]$/.test(e.key)) {
     const idx = Number(e.key) - 1;
     if (idx < activeSchema.views.length) {
       e.preventDefault();
+      flashShortcutFeedback(elAppTabs.children[idx] as HTMLElement | null);
       void selectTabByIndex(idx);
       return;
     }
@@ -7752,10 +7991,35 @@ function unlockPrivacyScreen() {
   overlay.hidden = true;
 }
 
+const focusRestoreMgr = createFocusRestorationManager();
+
+// Fase 12 #594: Preserve exact focused control & text caret across modal dialogs and window blur
+document.querySelectorAll<HTMLDialogElement>("dialog").forEach((dlg) => {
+  dlg.addEventListener("close", () => {
+    requestAnimationFrame(() => focusRestoreMgr.restore(document));
+  });
+});
+window.addEventListener("blur", () => {
+  focusRestoreMgr.capture(document);
+});
+window.addEventListener("focus", () => {
+  if (!document.querySelector("dialog[open]")) {
+    focusRestoreMgr.restore(document);
+  }
+});
+
+const elInactivityBanner = document.getElementById("inactivity-countdown-banner") as HTMLElement | null;
+const elInactivityText = document.getElementById("inactivity-countdown-text") as HTMLElement | null;
+const dismissInactivityCountdown = () => {
+  lastActivityAtMs = Date.now();
+  if (elInactivityBanner) elInactivityBanner.hidden = true;
+};
+document.getElementById("btn-cancel-inactivity-lock")?.addEventListener("click", dismissInactivityCountdown);
+
 document.getElementById("btn-lock-screen")?.addEventListener("click", () => lockPrivacyScreen());
 document.getElementById("btn-unlock-screen")?.addEventListener("click", () => unlockPrivacyScreen());
 window.addEventListener("keydown", (e: KeyboardEvent) => {
-  lastActivityAtMs = Date.now();
+  dismissInactivityCountdown();
   if (screenLocked && e.key === "Enter") {
     e.preventDefault();
     unlockPrivacyScreen();
@@ -7768,14 +8032,29 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
   }
 });
 window.addEventListener("pointerdown", () => {
-  lastActivityAtMs = Date.now();
+  dismissInactivityCountdown();
 });
+// Fase 12 #589: Discrete 15-second countdown banner before inactivity lock triggers
 setInterval(() => {
   const mins = hostSettings.screen_lock_minutes ?? 0;
-  if (mins > 0 && !screenLocked && activeModuleId && Date.now() - lastActivityAtMs >= mins * 60_000) {
-    lockPrivacyScreen();
+  if (mins <= 0 || screenLocked || !activeModuleId) {
+    if (elInactivityBanner) elInactivityBanner.hidden = true;
+    return;
   }
-}, 15_000);
+  const remainingMs = mins * 60_000 - (Date.now() - lastActivityAtMs);
+  if (remainingMs <= 0) {
+    if (elInactivityBanner) elInactivityBanner.hidden = true;
+    lockPrivacyScreen();
+  } else if (remainingMs <= 15_000) {
+    const secs = Math.max(1, Math.ceil(remainingMs / 1000));
+    if (elInactivityText) {
+      elInactivityText.textContent = `Bloqueo automático en ${secs} s — presioná cualquier tecla para cancelar.`;
+    }
+    if (elInactivityBanner) elInactivityBanner.hidden = false;
+  } else if (elInactivityBanner && !elInactivityBanner.hidden) {
+    elInactivityBanner.hidden = true;
+  }
+}, 1000);
 
 // Fase 5 #204: Reset dismissed notices & reminders
 document.getElementById("btn-reset-dismissed-notices")?.addEventListener("click", async () => {
@@ -7936,6 +8215,23 @@ async function initShell() {
       showToast(e.payload.level, e.payload.message, activeSourceLabel(e.payload.module_id));
     }
   );
+  // Fase 12 #584: Byte-by-byte progress updates for private files ZIP exports
+  await listen<{ done_bytes: number; total_bytes: number; current_key: string }>(
+    "paltaforma://private-zip-progress",
+    (e) => {
+      const meter = document.getElementById("priv-zip-progress-meter") as HTMLProgressElement | null;
+      const lbl = document.getElementById("priv-zip-progress-label");
+      const pct =
+        e.payload.total_bytes > 0
+          ? Math.min(100, Math.round((e.payload.done_bytes / e.payload.total_bytes) * 100))
+          : 100;
+      if (meter) meter.value = pct;
+      if (lbl) {
+        lbl.textContent = `${pct}% (${formatBytes(e.payload.done_bytes)} / ${formatBytes(e.payload.total_bytes)}) · ${e.payload.current_key}`;
+      }
+    }
+  );
+
   // QoL #67 + Fase 1 #33 + Fase 7 #309/#333: Track last 10 exported files + toast with reveal button
   await listen<{ module_id?: string; label: string; path: string; folder_name?: string }>(
     "paltaforma://file-exported",
@@ -7945,6 +8241,7 @@ async function initShell() {
         path: e.payload.path,
         folder_name: e.payload.folder_name,
         at: new Date().toLocaleTimeString("es-AR", { hour12: false }),
+        atIso: new Date().toISOString(),
       });
       if (sessionExportsHistory.length > 10) sessionExportsHistory.length = 10;
       renderSessionExportsList();
@@ -8425,13 +8722,16 @@ async function refreshSqliteTableStats() {
     tbl.className = "data-table";
     const thead = document.createElement("thead");
     const htr = document.createElement("tr");
-    for (const h of ["Base", "Tabla", "Filas", "Páginas aprox.", "Tamaño aprox."]) {
+    for (const h of ["Base", "Tabla", "Filas", "Páginas aprox.", "Tamaño aprox.", "Muestra"]) {
       const th = document.createElement("th");
       th.textContent = h;
       htr.appendChild(th);
     }
     thead.appendChild(htr);
     const tbody = document.createElement("tbody");
+    const samplePreviewBox = document.createElement("div");
+    samplePreviewBox.className = "inspect-box";
+    samplePreviewBox.hidden = true;
     for (const s of stats) {
       const tr = document.createElement("tr");
       for (const val of [
@@ -8445,10 +8745,44 @@ async function refreshSqliteTableStats() {
         td.textContent = val;
         tr.appendChild(td);
       }
+      // Fase 12 #573: 1-click preview of the first 5 rows of each SQLite table
+      const sampleTd = document.createElement("td");
+      const btnSample = document.createElement("button");
+      btnSample.type = "button";
+      btnSample.className = "btn btn-sm btn-ghost";
+      btnSample.textContent = "Ver 5 filas";
+      btnSample.addEventListener("click", async () => {
+        if (!activeModuleId) return;
+        try {
+          const data = await invoke<{ columns: string[]; rows: unknown[][] }>(
+            "preview_profile_table_sample_cmd",
+            {
+              moduleId: activeModuleId,
+              profileId: activeProfileId,
+              dbAlias: s.db_name,
+              tableName: s.table_name,
+            }
+          );
+          samplePreviewBox.replaceChildren();
+          const hdr = document.createElement("strong");
+          hdr.textContent = `Primeras ${data.rows.length} fila(s) de ${s.db_name}.${s.table_name}:`;
+          samplePreviewBox.append(
+            hdr,
+            renderSortableTable(document, `Muestra ${s.table_name}`, data.columns ?? [], data.rows ?? [], {
+              searchable: false,
+            })
+          );
+          samplePreviewBox.hidden = false;
+        } catch (err: unknown) {
+          showToast("error", errorMessage(err));
+        }
+      });
+      sampleTd.appendChild(btnSample);
+      tr.appendChild(sampleTd);
       tbody.appendChild(tr);
     }
     tbl.append(thead, tbody);
-    box.appendChild(tbl);
+    box.append(tbl, samplePreviewBox);
   } catch (err: unknown) {
     box.textContent = errorMessage(err) || "No se pudieron leer las estadísticas por tabla.";
   }
@@ -8730,12 +9064,13 @@ if (typeof navWithBattery.getBattery === "function") {
 
 // ── Fase 7 QoL UI wiring (#305, #306, #307, #321, #325, #326, #330, #331, #332, #333, #336, #341, #342) ──
 
-// #333: Session exports history (last 10)
+// #333 + Fase 12 #583: Session exports history grouped temporally (Hoy / Esta semana / Anteriores)
 interface SessionExportRecord {
   label: string;
   path: string;
   folder_name?: string;
   at: string;
+  atIso: string;
 }
 const sessionExportsHistory: SessionExportRecord[] = [];
 function renderSessionExportsList() {
@@ -8749,22 +9084,31 @@ function renderSessionExportsList() {
     ul.appendChild(li);
     return;
   }
-  for (const item of sessionExportsHistory) {
-    const li = document.createElement("li");
-    li.className = "profile-row";
-    const span = document.createElement("span");
-    span.textContent = `${item.at} · ${item.label}${item.folder_name ? ` (${item.folder_name})` : ""}`;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "btn btn-sm btn-ghost";
-    btn.textContent = "Mostrar en explorador";
-    btn.addEventListener("click", () => {
-      void invoke("reveal_in_explorer", { path: item.path }).catch((e: unknown) =>
-        showToast("error", errorMessage(e))
-      );
-    });
-    li.append(span, btn);
-    ul.appendChild(li);
+  const grouped = groupExportsByTimeBucket(sessionExportsHistory);
+  for (const grp of grouped) {
+    const hdrLi = document.createElement("li");
+    hdrLi.className = "muted";
+    hdrLi.style.fontWeight = "600";
+    hdrLi.textContent = grp.bucket;
+    ul.appendChild(hdrLi);
+    for (const item of grp.items) {
+      const li = document.createElement("li");
+      li.className = "profile-row";
+      const span = document.createElement("span");
+      span.className = "tabular-nums";
+      span.textContent = `${item.at} · ${item.label}${item.folder_name ? ` (${item.folder_name})` : ""}`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm btn-ghost";
+      btn.textContent = "Mostrar en explorador";
+      btn.addEventListener("click", () => {
+        void invoke("reveal_in_explorer", { path: item.path }).catch((e: unknown) =>
+          showToast("error", errorMessage(e))
+        );
+      });
+      li.append(span, btn);
+      ul.appendChild(li);
+    }
   }
 }
 

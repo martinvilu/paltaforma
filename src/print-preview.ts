@@ -52,6 +52,17 @@ export function createSafeSvgPreviewHost(
 
   function applyZoomToImages() {
     const imgs = container.querySelectorAll<HTMLImageElement>(".preview-page-img");
+    const panEnabled = currentZoom === "150";
+    container.classList.toggle("is-pan-enabled", panEnabled);
+    if (panEnabled) {
+      container.tabIndex = 0;
+      container.setAttribute(
+        "aria-description",
+        "Zoom alto activo: arrastrá o usá las flechas del teclado para recorrer la página"
+      );
+    } else {
+      container.removeAttribute("aria-description");
+    }
     for (const img of imgs) {
       img.dataset.zoom = currentZoom;
       if (currentZoom === "fit") {
@@ -63,6 +74,50 @@ export function createSafeSvgPreviewHost(
       }
     }
   }
+
+  // Fase 12 #576: Comfortable pointer-drag & arrow-key panning when Print Preview zoom > 125%
+  let isDraggingPan = false;
+  let panStartX = 0;
+  let panStartY = 0;
+  let panScrollLeft = 0;
+  let panScrollTop = 0;
+  container.addEventListener("mousedown", (ev: MouseEvent) => {
+    if (currentZoom !== "150" || ev.button !== 0) return;
+    isDraggingPan = true;
+    panStartX = ev.clientX;
+    panStartY = ev.clientY;
+    panScrollLeft = container.scrollLeft;
+    panScrollTop = container.scrollTop;
+    container.classList.add("is-panning");
+    ev.preventDefault();
+  });
+  doc.addEventListener("mousemove", (ev: MouseEvent) => {
+    if (!isDraggingPan) return;
+    container.scrollLeft = panScrollLeft - (ev.clientX - panStartX);
+    container.scrollTop = panScrollTop - (ev.clientY - panStartY);
+  });
+  doc.addEventListener("mouseup", () => {
+    if (!isDraggingPan) return;
+    isDraggingPan = false;
+    container.classList.remove("is-panning");
+  });
+  container.addEventListener("keydown", (ev: KeyboardEvent) => {
+    if (currentZoom !== "150") return;
+    const step = 48;
+    if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      container.scrollLeft += step;
+    } else if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      container.scrollLeft -= step;
+    } else if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      container.scrollTop += step;
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      container.scrollTop -= step;
+    }
+  });
 
   function setZoom(zoom: PreviewZoom) {
     currentZoom = zoom;

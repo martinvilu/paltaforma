@@ -39,7 +39,7 @@ export interface GlobalSettings {
   default_paper: string;
   idle_suspend_minutes: number;
   max_warm_workers: number;
-  density: "comfortable" | "compact";
+  density: "comfortable" | "compact" | "touch";
   font_scale: number;
   favorite_modules: string[];
   recent_sessions: RecentSession[];
@@ -238,7 +238,7 @@ export interface InstalledModule {
       allowed_local_hosts?: string[];
       auth_profiles?: Record<string, AuthProfileConfig>;
     };
-    files?: { read_extensions: string[] };
+    files?: { read_extensions: string[]; private_storage_mb?: number };
     folders?: { max_folders: number; read_only: boolean };
     sidecar?: { allowed_sidecars: string[] };
     exchange?: { consumes: string[]; max_links: number };
