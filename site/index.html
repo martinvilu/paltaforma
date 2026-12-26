@@ -20,9 +20,10 @@
         </a>
         <nav class="nav-links" aria-label="Navegación principal">
           <a href="index.html" aria-current="page">Inicio</a>
+          <a href="#descargar">Descargar</a>
           <a href="directorio.html">Directorio de Paltapps</a>
           <a href="manual.html">Manual</a>
-          <a href="registry.json">registry.json</a>
+          <a href="releases.json">releases.json</a>
         </nav>
       </div>
     </header>
@@ -37,14 +38,60 @@
             respaldos cifrados — sin pedirle a nadie que instale Python ni abra una consola.
           </p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="directorio.html">Explorar Paltapps</a>
+            <a id="hero-download-btn" class="btn btn-primary" href="#descargar">Paso 1: Descargar paltaforma</a>
+            <a class="btn" href="directorio.html">Paso 2: Explorar Paltapps</a>
             <a class="btn" href="manual.html">Leer el manual</a>
-            <a class="btn" href="registry.json">Metadata JSON</a>
           </div>
+          <p id="hero-download-meta" class="muted hero-download-meta">
+            Instaladores nativos para Windows, macOS y Linux verificados por SHA-256.
+          </p>
         </div>
         <div class="hero-art">
           <img src="assets/icono.jpeg" alt="Ícono oficial de paltaforma" />
         </div>
+      </section>
+
+      <section id="descargar" class="section download-section" aria-labelledby="descargar-heading">
+        <div class="step-kicker">
+          <span class="step-pill">Paso 1</span>
+          <span class="muted">Empezá en 2 minutos · Sin instalar Python ni abrir la terminal</span>
+        </div>
+        <h2 id="descargar-heading">Descargá paltaforma para tu computadora</h2>
+        <p class="muted" style="margin-top: 0">
+          Elegí el instalador de tu sistema operativo. Cada binario se compila automáticamente en GitHub Actions y se
+          publica junto a su suma criptográfica <code>SHA256SUMS.txt</code>.
+        </p>
+
+        <div id="release-meta-banner" class="card release-meta-banner" role="status" aria-live="polite">
+          <span class="muted">Consultando la última versión publicada…</span>
+        </div>
+
+        <div id="releases-grid" class="grid releases-grid">
+          <article class="card release-card">
+            <h3>Windows · macOS · Linux</h3>
+            <p class="muted">Cargando enlaces de descarga y sumas SHA-256…</p>
+          </article>
+        </div>
+
+        <ol class="steps-strip" aria-label="Cómo empezar con paltaforma">
+          <li class="card step-mini">
+            <span class="step-pill">Paso 1</span>
+            <strong>Instalá paltaforma</strong>
+            <p class="muted">Bajá el instalador nativo de arriba para Windows, macOS o Linux y abrilo.</p>
+          </li>
+          <li class="card step-mini">
+            <span class="step-pill">Paso 2</span>
+            <strong>Descargá una Paltapp (.palta)</strong>
+            <p class="muted">
+              Elegí las apps que necesites desde el <a href="directorio.html">Directorio de Paltapps</a>.
+            </p>
+          </li>
+          <li class="card step-mini">
+            <span class="step-pill">Paso 3</span>
+            <strong>Revisá permisos y trabajá offline</strong>
+            <p class="muted">Arrastrá el <code>.palta</code> a la ventana, confirmá sus permisos y listo.</p>
+          </li>
+        </ol>
       </section>
 
       <section class="section">
@@ -109,12 +156,15 @@
     <footer class="site-footer">
       <div class="container">
         <strong>paltaforma</strong> · Sitio estático preparado para GitHub Pages ·
+        <a href="#descargar">Descargar</a> ·
         <a href="directorio.html">Directorio</a> ·
         <a href="manual.html">Manual</a> ·
+        <a href="releases.json">releases.json</a> ·
         <a href="paltapps-metadata.json">paltapps-metadata.json</a>
       </div>
     </footer>
 
+    <script src="releases.js" defer></script>
     <script>
       (async () => {
         const grid = document.getElementById("featured-grid");

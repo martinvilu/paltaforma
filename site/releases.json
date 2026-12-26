@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "status": "pending",
+  "repo": "martinvilu/paltaforma",
+  "version": "0.3.0",
+  "tag": "v0.3.0",
+  "published_at": null,
+  "release_url": "https://github.com/martinvilu/paltaforma/releases/latest",
+  "releases_page_url": "https://github.com/martinvilu/paltaforma/releases",
+  "checksums_url": null,
+  "prerelease": false,
+  "platforms": {
+    "windows": {
+      "id": "windows",
+      "name": "Windows",
+      "requirements": "Windows 10 / 11 (64 bits, WebView2 incluido)",
+      "expected_formats": [
+        ".msi",
+        ".exe"
+      ],
+      "installers": []
+    },
+    "macos": {
+      "id": "macos",
+      "name": "macOS",
+      "requirements": "macOS 12+ (Apple Silicon y Intel)",
+      "expected_formats": [
+        ".dmg (arm64)",
+        ".dmg (x64)"
+      ],
+      "installers": []
+    },
+    "linux": {
+      "id": "linux",
+      "name": "Linux",
+      "requirements": "Ubuntu 22.04+, Debian 12+, Fedora (x86_64 · WebKitGTK 4.1)",
+      "expected_formats": [
+        ".AppImage",
+        ".deb",
+        ".rpm"
+      ],
+      "installers": []
+    }
+  },
+  "assets": []
+}

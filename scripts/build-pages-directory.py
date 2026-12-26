@@ -97,7 +97,219 @@ def discover_module_dirs() -> list[Path]:
     return found
 
 
-def build_pages_directory(base_url: str, output_dir: Path) -> None:
+DEFAULT_REPO_SLUG = "martinvilu/paltaforma"
+
+
+def read_host_version() -> str:
+    tauri_conf = REPO_ROOT / "src-tauri" / "tauri.conf.json"
+    if tauri_conf.is_file():
+        try:
+            data = json.loads(tauri_conf.read_text(encoding="utf-8"))
+            if data.get("version"):
+                return str(data["version"])
+        except (OSError, json.JSONDecodeError):
+            return "0.3.0"
+    return "0.3.0"
+
+
+def parse_sha256sums(text: str | None) -> dict[str, str]:
+    """Parsea un archivo estilo `SHA256SUMS.txt` (`<sha256>  <archivo>`)."""
+    if not text:
+        return {}
+    mapping: dict[str, str] = {}
+    for line in text.splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith("#"):
+            continue
+        parts = clean.split()
+        if len(parts) < 2:
+            continue
+        digest = parts[0].lower()
+        if len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest):
+            fname = parts[-1].lstrip("*")
+            mapping[Path(fname).name] = digest
+    return mapping
+
+
+def classify_release_asset(file_name: str) -> dict[str, object] | None:
+    """Clasifica un instalador binario de Tauri v2 por plataforma, arquitectura y formato."""
+    low = file_name.lower()
+    if low in {"sha256sums.txt", "releases-manifest.json"} or low.endswith((".sig", ".minisig", ".json", ".txt")):
+        return None
+
+    arch = "x64"
+    if any(tok in low for tok in ("aarch64", "arm64")):
+        arch = "arm64"
+    elif "universal" in low:
+        arch = "universal"
+
+    if low.endswith(".msi"):
+        return {
+            "platform": "windows",
+            "arch": arch,
+            "format": "msi",
+            "label": "Instalador Windows (.msi)",
+            "recommended": True,
+        }
+    if low.endswith(".exe"):
+        return {
+            "platform": "windows",
+            "arch": arch,
+            "format": "exe",
+            "label": "Instalador NSIS (.exe)",
+            "recommended": False,
+        }
+    if low.endswith(".dmg"):
+        arch_lbl = "Apple Silicon (M1–M4)" if arch == "arm64" else ("Universal" if arch == "universal" else "Intel (x64)")
+        return {
+            "platform": "macos",
+            "arch": arch,
+            "format": "dmg",
+            "label": f"Imagen macOS {arch_lbl} (.dmg)",
+            "recommended": True,
+        }
+    if low.endswith(".appimage"):
+        return {
+            "platform": "linux",
+            "arch": arch,
+            "format": "appimage",
+            "label": "AppImage portable (.AppImage)",
+            "recommended": True,
+        }
+    if low.endswith(".deb"):
+        return {
+            "platform": "linux",
+            "arch": arch,
+            "format": "deb",
+            "label": "Paquete Debian / Ubuntu (.deb)",
+            "recommended": False,
+        }
+    if low.endswith(".rpm"):
+        return {
+            "platform": "linux",
+            "arch": arch,
+            "format": "rpm",
+            "label": "Paquete Fedora / openSUSE (.rpm)",
+            "recommended": False,
+        }
+    return None
+
+
+def build_releases_catalog(
+    repo_slug: str = DEFAULT_REPO_SLUG,
+    host_version: str | None = None,
+    release_payload: dict | None = None,
+    checksums_text: str | None = None,
+) -> dict[str, object]:
+    """Construye el catálogo estático `releases.json` para GitHub Pages (Step 1 de la landing)."""
+    version = host_version or read_host_version()
+    clean_repo = (repo_slug or DEFAULT_REPO_SLUG).strip("/")
+    releases_page_url = f"https://github.com/{clean_repo}/releases"
+    checksums_map = parse_sha256sums(checksums_text)
+
+    platforms_meta = {
+        "windows": {
+            "id": "windows",
+            "name": "Windows",
+            "requirements": "Windows 10 / 11 (64 bits, WebView2 incluido)",
+            "expected_formats": [".msi", ".exe"],
+            "installers": [],
+        },
+        "macos": {
+            "id": "macos",
+            "name": "macOS",
+            "requirements": "macOS 12+ (Apple Silicon y Intel)",
+            "expected_formats": [".dmg (arm64)", ".dmg (x64)"],
+            "installers": [],
+        },
+        "linux": {
+            "id": "linux",
+            "name": "Linux",
+            "requirements": "Ubuntu 22.04+, Debian 12+, Fedora (x86_64 · WebKitGTK 4.1)",
+            "expected_formats": [".AppImage", ".deb", ".rpm"],
+            "installers": [],
+        },
+    }
+
+    if not release_payload:
+        return {
+            "schema_version": 1,
+            "status": "pending",
+            "repo": clean_repo,
+            "version": version,
+            "tag": f"v{version}",
+            "published_at": None,
+            "release_url": f"{releases_page_url}/latest",
+            "releases_page_url": releases_page_url,
+            "checksums_url": None,
+            "prerelease": False,
+            "platforms": platforms_meta,
+            "assets": [],
+        }
+
+    tag = str(release_payload.get("tag_name") or f"v{version}")
+    release_version = tag.lstrip("v") or version
+    checksums_url = None
+    all_assets: list[dict[str, object]] = []
+
+    for raw_asset in release_payload.get("assets") or []:
+        name = str(raw_asset.get("name") or "")
+        dl_url = str(raw_asset.get("browser_download_url") or "")
+        size_bytes = int(raw_asset.get("size") or 0)
+        if not name or not dl_url:
+            continue
+        if name.lower() == "sha256sums.txt":
+            checksums_url = dl_url
+            continue
+        meta = classify_release_asset(name)
+        if not meta:
+            continue
+        entry = {
+            "platform": meta["platform"],
+            "arch": meta["arch"],
+            "format": meta["format"],
+            "label": meta["label"],
+            "recommended": bool(meta["recommended"]),
+            "file_name": name,
+            "download_url": dl_url,
+            "size_bytes": size_bytes,
+            "sha256": checksums_map.get(name),
+        }
+        all_assets.append(entry)
+        plat_key = str(meta["platform"])
+        if plat_key in platforms_meta:
+            platforms_meta[plat_key]["installers"].append(entry)  # type: ignore[union-attr]
+
+    # Ordenar instaladores de cada plataforma poniendo recomendados primero
+    for pdata in platforms_meta.values():
+        installers = pdata["installers"]
+        assert isinstance(installers, list)
+        installers.sort(key=lambda it: (not bool(it["recommended"]), str(it["arch"]), str(it["format"])))
+
+    return {
+        "schema_version": 1,
+        "status": "published" if all_assets else "pending",
+        "repo": clean_repo,
+        "version": release_version,
+        "tag": tag,
+        "name": str(release_payload.get("name") or f"paltaforma {tag}"),
+        "published_at": release_payload.get("published_at"),
+        "release_url": str(release_payload.get("html_url") or f"{releases_page_url}/tag/{tag}"),
+        "releases_page_url": releases_page_url,
+        "checksums_url": checksums_url,
+        "prerelease": bool(release_payload.get("prerelease", False)),
+        "platforms": platforms_meta,
+        "assets": all_assets,
+    }
+
+
+def build_pages_directory(
+    base_url: str,
+    output_dir: Path,
+    repo_slug: str = DEFAULT_REPO_SLUG,
+    release_payload: dict | None = None,
+    checksums_text: str | None = None,
+) -> None:
     clean_base = base_url.rstrip("/")
     packages_dir = output_dir / "packages"
     icons_dir = output_dir / "assets" / "icons"
@@ -364,11 +576,24 @@ def build_pages_directory(base_url: str, output_dir: Path) -> None:
         encoding="utf-8",
     )
 
+    # ── Catálogo estático 4: Binarios de Release (`releases.json`) ──
+    releases_payload = build_releases_catalog(
+        repo_slug=repo_slug,
+        host_version=read_host_version(),
+        release_payload=release_payload,
+        checksums_text=checksums_text,
+    )
+    (output_dir / "releases.json").write_text(
+        json.dumps(releases_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
     print(
         f"OK ✓ Catálogos generados en {output_dir}: "
         f"{len(metadata_modules)} apps (apps-catalog.json), "
-        f"{len(templates_items)} plantillas (templates-catalog.json) y "
-        f"{len(extensions_items)} extensiones (extensions-catalog.json)."
+        f"{len(templates_items)} plantillas (templates-catalog.json), "
+        f"{len(extensions_items)} extensiones (extensions-catalog.json) y "
+        f"releases ({releases_payload['status']}, {len(releases_payload['assets'])} binario(s) en releases.json)."
     )
 
 
@@ -384,8 +609,46 @@ def main(argv: list[str] | None = None) -> int:
         default=str(SITE_DIR),
         help="Directorio de salida del sitio estático (por defecto: site/).",
     )
+    parser.add_argument(
+        "--repo",
+        default=DEFAULT_REPO_SLUG,
+        help="Repositorio GitHub (owner/repo) usado para enlaces de GitHub Releases.",
+    )
+    parser.add_argument(
+        "--release-json",
+        default="",
+        help="Ruta opcional a un JSON de GitHub Release (`gh api repos/.../releases/latest`).",
+    )
+    parser.add_argument(
+        "--checksums-file",
+        default="",
+        help="Ruta opcional a un archivo SHA256SUMS.txt descargado del release.",
+    )
     args = parser.parse_args(argv)
-    build_pages_directory(args.base_url, Path(args.out).resolve())
+
+    release_payload = None
+    if args.release_json:
+        rj = Path(args.release_json)
+        if rj.is_file():
+            raw_rj = rj.read_text(encoding="utf-8").strip()
+            if raw_rj:
+                parsed = json.loads(raw_rj)
+                if isinstance(parsed, dict) and parsed.get("tag_name"):
+                    release_payload = parsed
+
+    checksums_text = None
+    if args.checksums_file:
+        cf = Path(args.checksums_file)
+        if cf.is_file():
+            checksums_text = cf.read_text(encoding="utf-8")
+
+    build_pages_directory(
+        args.base_url,
+        Path(args.out).resolve(),
+        repo_slug=args.repo,
+        release_payload=release_payload,
+        checksums_text=checksums_text,
+    )
     return 0
 
 

@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "kind": "templates",
-  "published_at": "2026-12-24T04:50:45Z",
+  "published_at": "2026-12-26T14:50:55Z",
   "total": 4,
   "bundle": {
     "file": "templates/community-templates-pack.zip",
     "download_url": "templates/community-templates-pack.zip",
-    "sha256": "12027028e4453c26b7fb4305b03ea0da1445a149f933271c9aeb78ff1fdaa15f",
-    "size_bytes": 3772
+    "sha256": "0fc947acc2a1c9e3d06bf80246d41fc2cfde70ed2a8bb07942f9eca59810d9c9",
+    "size_bytes": 3773
   },
   "items": [
     {

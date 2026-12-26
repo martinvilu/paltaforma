@@ -2,7 +2,7 @@
   "schema_version": 1,
   "kind": "apps",
   "host_version": "0.3.0",
-  "published_at": "2026-12-24T04:50:45Z",
+  "published_at": "2026-12-26T14:50:55Z",
   "registry_url": "registry.json",
   "total": 3,
   "items": [
@@ -24,7 +24,7 @@
         "cache",
         "archivos"
       ],
-      "min_host_version": "0.2.0",
+      "min_host_version": "0.3.0",
       "ui_mode": "declarative",
       "supports_profiles": true,
       "dependencies": [
@@ -40,8 +40,8 @@
       "icon_url": "assets/icons/org.ejemplo.estudio-facturacion.png",
       "package_file": "packages/org.ejemplo.estudio-facturacion-1.0.0.palta",
       "download_url": "packages/org.ejemplo.estudio-facturacion-1.0.0.palta",
-      "sha256": "6fbcafbf320791aaf7b9cc1f9379cdbb406bb3a544367bc535cd5886a05675c5",
-      "size_bytes": 9960
+      "sha256": "5da9c6ad3b00ccde65a5f65b9470aed0c604fc105aaa4b32671361946b11af35",
+      "size_bytes": 9959
     },
     {
       "module_id": "org.ejemplo.gestor-gastos",
@@ -54,7 +54,7 @@
         "csv",
         "pdf"
       ],
-      "min_host_version": "0.1.0",
+      "min_host_version": "0.3.0",
       "ui_mode": "declarative",
       "supports_profiles": true,
       "dependencies": [
@@ -71,8 +71,8 @@
       "icon_url": "assets/icons/org.ejemplo.gestor-gastos.png",
       "package_file": "packages/org.ejemplo.gestor-gastos-1.0.0.palta",
       "download_url": "packages/org.ejemplo.gestor-gastos-1.0.0.palta",
-      "sha256": "5f4d0693bad4e74099039359f1c65480ff333327cd9f7f409672b320dfbc18a7",
-      "size_bytes": 3483
+      "sha256": "ffd55350f1d5527816fecc41230c689ad9405508330788890801eaffa49f50b5",
+      "size_bytes": 3482
     },
     {
       "module_id": "org.ejemplo.kitchen-sink",
@@ -102,8 +102,8 @@
       "icon_url": "assets/icons/org.ejemplo.kitchen-sink.png",
       "package_file": "packages/org.ejemplo.kitchen-sink-1.0.0.palta",
       "download_url": "packages/org.ejemplo.kitchen-sink-1.0.0.palta",
-      "sha256": "08c122d6d564a4d5e85002d0f514f83f90b1977440650b3f102191459119b1a0",
-      "size_bytes": 6248
+      "sha256": "aa2bdfc1ccceb887192052c2d460657b82f35f1ba899abf7a770b893d84fbcad",
+      "size_bytes": 7185
     }
   ]
 }

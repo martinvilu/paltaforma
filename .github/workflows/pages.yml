@@ -11,6 +11,9 @@ on:
       - "scripts/paltaforma-cli.py"
       - "icono.jpeg"
       - ".github/workflows/pages.yml"
+      - ".github/workflows/release.yml"
+  release:
+    types: [published, edited]
   workflow_dispatch:
 
 permissions:
@@ -44,9 +47,32 @@ jobs:
         id: pages
         uses: actions/configure-pages@v5
 
-      - name: Generar paquetes .palta, registry.json y paltapps-metadata.json
+      - name: Consultar último GitHub Release publicado (si existe)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/build-pages-directory.py --base-url "${{ steps.pages.outputs.base_url }}"
+          if gh api "repos/${{ github.repository }}/releases/latest" > /tmp/latest-release.json 2>/dev/null; then
+            echo "Release encontrado:"
+            python3 -c 'import json; d=json.load(open("/tmp/latest-release.json")); print(d.get("tag_name"), len(d.get("assets", [])), "assets")'
+            SUMS_URL="$(python3 -c 'import json; d=json.load(open("/tmp/latest-release.json")); print(next((a["browser_download_url"] for a in d.get("assets", []) if a.get("name","").lower()=="sha256sums.txt"), ""))')"
+            if [ -n "$SUMS_URL" ]; then
+              curl -fsSL "$SUMS_URL" -o /tmp/SHA256SUMS.txt || true
+            fi
+          else
+            echo "Sin release publicado todavía; se generará site/releases.json en modo pendiente."
+            rm -f /tmp/latest-release.json /tmp/SHA256SUMS.txt
+          fi
+
+      - name: Generar paquetes .palta, registry.json, paltapps-metadata.json y releases.json
+        run: |
+          ARGS=(--base-url "${{ steps.pages.outputs.base_url }}" --repo "${{ github.repository }}")
+          if [ -f /tmp/latest-release.json ]; then
+            ARGS+=(--release-json /tmp/latest-release.json)
+          fi
+          if [ -f /tmp/SHA256SUMS.txt ]; then
+            ARGS+=(--checksums-file /tmp/SHA256SUMS.txt)
+          fi
+          python3 scripts/build-pages-directory.py "${ARGS[@]}"
 
       - name: Firmar registry.json con minisign (opcional si hay secreto configurado)
         env:
