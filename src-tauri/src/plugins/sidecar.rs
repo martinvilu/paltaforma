@@ -410,4 +410,132 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, crate::error::E_PERMISSION_DENIED);
     }
+
+    #[tokio::test]
+    async fn validates_sidecar_scopes_health_checks_trust_mismatch_and_ping_errors() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+
+        // Missing scope denied
+        let no_scope = dispatch(
+            paths.clone(),
+            None,
+            "call",
+            json!({"sidecar": "x", "method": "ping"}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(no_scope.code, crate::error::E_PERMISSION_DENIED);
+
+        let scope = SidecarScope {
+            allowed_sidecars: vec!["tool-a".into()],
+            trust_level: SidecarTrustLevel::Sandboxed,
+        };
+
+        // Unknown method -> E_NOT_FOUND
+        let bad_method = dispatch(
+            paths.clone(),
+            Some(scope.clone()),
+            "stream",
+            json!({"sidecar": "tool-a", "method": "ping"}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_method.code, crate::error::E_NOT_FOUND);
+
+        // Unlisted sidecar -> E_PERMISSION_DENIED
+        let unlisted = dispatch(
+            paths.clone(),
+            Some(scope.clone()),
+            "call",
+            json!({"sidecar": "tool-other", "method": "ping"}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unlisted.code, crate::error::E_PERMISSION_DENIED);
+
+        // Missing in registry -> E_NOT_FOUND
+        let missing_reg = dispatch(
+            paths.clone(),
+            Some(scope.clone()),
+            "call",
+            json!({"sidecar": "tool-a", "method": "ping"}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_reg.code, crate::error::E_NOT_FOUND);
+
+        // ping_registered_sidecar fails with E_NOT_FOUND when unregistered
+        let missing_ping = ping_registered_sidecar(&paths, "nope").await.unwrap_err();
+        assert_eq!(missing_ping.code, crate::error::E_NOT_FOUND);
+
+        // Register 3 binaries: valid, tampered, missing -> check_registered_sidecars_health reports all 3 states
+        let bin_ok = dir.path().join("ok.bin");
+        let bin_tampered = dir.path().join("tampered.bin");
+        fs::write(&bin_ok, b"binary-v1").unwrap();
+        fs::write(&bin_tampered, b"binary-v2").unwrap();
+        let ok_hash = sha256_file_hex(&bin_ok).unwrap();
+
+        let mut reg = SidecarRegistry::default();
+        reg.sidecars.insert(
+            "tool-a".into(),
+            SidecarRegistryEntry {
+                name: "tool-a".into(),
+                executable: bin_ok.to_string_lossy().to_string(),
+                args: vec![],
+                sha256: ok_hash,
+                trust_level: SidecarTrustLevel::TrustedSigned, // mismatches Sandboxed scope
+                description: "Signed".into(),
+            },
+        );
+        reg.sidecars.insert(
+            "tool-tampered".into(),
+            SidecarRegistryEntry {
+                name: "tool-tampered".into(),
+                executable: bin_tampered.to_string_lossy().to_string(),
+                args: vec![],
+                sha256: "f".repeat(64),
+                trust_level: SidecarTrustLevel::Sandboxed,
+                description: "Tampered".into(),
+            },
+        );
+        reg.sidecars.insert(
+            "tool-missing".into(),
+            SidecarRegistryEntry {
+                name: "tool-missing".into(),
+                executable: dir.path().join("missing.bin").to_string_lossy().to_string(),
+                args: vec![],
+                sha256: "0".repeat(64),
+                trust_level: SidecarTrustLevel::Sandboxed,
+                description: "Missing".into(),
+            },
+        );
+        reg.save(&paths.sidecars_registry_path()).unwrap();
+
+        // Trust level mismatch rejected
+        let trust_err = dispatch(
+            paths.clone(),
+            Some(scope),
+            "call",
+            json!({"sidecar": "tool-a", "method": "ping"}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(trust_err.code, crate::error::E_PERMISSION_DENIED);
+
+        let health = check_registered_sidecars_health(&paths);
+        assert_eq!(health.len(), 3);
+        let h_ok = health.iter().find(|h| h.name == "tool-a").unwrap();
+        assert!(h_ok.exists && h_ok.sha256_ok);
+        let h_tamp = health.iter().find(|h| h.name == "tool-tampered").unwrap();
+        assert!(h_tamp.exists && !h_tamp.sha256_ok);
+        let h_miss = health.iter().find(|h| h.name == "tool-missing").unwrap();
+        assert!(!h_miss.exists && !h_miss.sha256_ok);
+    }
 }

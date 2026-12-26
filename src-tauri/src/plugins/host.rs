@@ -258,4 +258,164 @@ mod tests {
         .unwrap_err();
         assert_eq!(depth_err.code, crate::error::E_QUOTA_EXCEEDED);
     }
+
+    #[tokio::test]
+    async fn covers_ui_progress_notify_profile_fallback_settings_validation_and_unknown_method() {
+        struct RecordingSink {
+            progress: Mutex<Vec<(String, f64, String)>>,
+            notifies: Mutex<Vec<(String, String, String)>>,
+        }
+        impl UiEventSink for RecordingSink {
+            fn emit_progress(&self, m: &str, f: f64, msg: &str) {
+                self.progress
+                    .lock()
+                    .unwrap()
+                    .push((m.to_string(), f, msg.to_string()));
+            }
+            fn emit_notify(&self, m: &str, lvl: &str, msg: &str) {
+                self.notifies.lock().unwrap().push((
+                    m.to_string(),
+                    lvl.to_string(),
+                    msg.to_string(),
+                ));
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+        let sink = Arc::new(RecordingSink {
+            progress: Mutex::new(Vec::new()),
+            notifies: Mutex::new(Vec::new()),
+        });
+
+        // ui_progress clamps out-of-range values and always lets 0.0 and 1.0 through
+        dispatch(
+            paths.clone(),
+            "org.host.cov".into(),
+            "default".into(),
+            sink.clone(),
+            "ui_progress",
+            json!({"fraction": -0.5, "message": "Inicio"}),
+        )
+        .await
+        .unwrap();
+        dispatch(
+            paths.clone(),
+            "org.host.cov".into(),
+            "default".into(),
+            sink.clone(),
+            "ui_progress",
+            json!({"fraction": 2.5, "message": "Fin"}),
+        )
+        .await
+        .unwrap();
+        {
+            let p = sink.progress.lock().unwrap();
+            assert_eq!(p.len(), 2);
+            assert_eq!(p[0].1, 0.0);
+            assert_eq!(p[1].1, 1.0);
+        }
+
+        // ui_notify validates level and emits valid levels
+        let bad_lvl = dispatch(
+            paths.clone(),
+            "org.host.cov".into(),
+            "default".into(),
+            sink.clone(),
+            "ui_notify",
+            json!({"level": "critical", "message": "No valido"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_lvl.code, crate::error::E_INVALID_PARAMS);
+
+        dispatch(
+            paths.clone(),
+            "org.host.cov".into(),
+            "default".into(),
+            sink.clone(),
+            "ui_notify",
+            json!({"level": "success", "message": "Guardado"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.notifies.lock().unwrap().len(), 1);
+
+        // app_profile_name falls back to DEFAULT_PROFILE_LABEL or custom profile_id
+        let prof_def = dispatch(
+            paths.clone(),
+            "org.host.cov".into(),
+            "default".into(),
+            sink.clone(),
+            "app_profile_name",
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prof_def["label"], DEFAULT_PROFILE_LABEL);
+
+        let prof_custom = dispatch(
+            paths.clone(),
+            "org.host.cov".into(),
+            "cliente_b".into(),
+            sink.clone(),
+            "app_profile_name",
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prof_custom["label"], "cliente_b");
+
+        // app_settings_get returns explicit default or null when absent
+        let got_default = dispatch(
+            paths.clone(),
+            "org.host.cov".into(),
+            "default".into(),
+            sink.clone(),
+            "app_settings_get",
+            json!({"key": "inexistente", "default": 42}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_default["value"], 42);
+
+        // Empty key and >128 char key rejected
+        let empty_key = dispatch(
+            paths.clone(),
+            "org.host.cov".into(),
+            "default".into(),
+            sink.clone(),
+            "app_settings_set",
+            json!({"key": "", "value": 1}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(empty_key.code, crate::error::E_INVALID_PARAMS);
+
+        let long_key = dispatch(
+            paths.clone(),
+            "org.host.cov".into(),
+            "default".into(),
+            sink.clone(),
+            "app_settings_set",
+            json!({"key": "k".repeat(129), "value": 1}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(long_key.code, crate::error::E_INVALID_PARAMS);
+
+        // Unknown method rejected with E_NOT_FOUND
+        let unk = dispatch(
+            paths,
+            "org.host.cov".into(),
+            "default".into(),
+            sink,
+            "unknown_host_method",
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unk.code, crate::error::E_NOT_FOUND);
+    }
 }

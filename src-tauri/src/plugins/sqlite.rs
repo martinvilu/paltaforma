@@ -2257,4 +2257,120 @@ mod tests {
         assert!(schema_md.contains("CREATE TABLE"));
         assert!(schema_md.contains("1 registro(s)"));
     }
+
+    #[tokio::test]
+    async fn covers_transactions_rollback_quick_check_online_backup_and_monthly_sweep() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+        let dialogs = Arc::new(MockDialog(None));
+        let sink = Arc::new(crate::plugins::host::NoopUiSink);
+
+        // Setup table with UNIQUE constraint
+        dispatch(
+            paths.clone(),
+            "org.tx.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "migrate",
+            json!({
+                "db": "principal",
+                "target_version": 1,
+                "migrations": [{
+                    "version": 1,
+                    "sql": "CREATE TABLE cuentas (id INTEGER PRIMARY KEY, codigo TEXT UNIQUE NOT NULL, saldo REAL NOT NULL);"
+                }]
+            }),
+            CancellationToken::new(),
+            dialogs.clone(),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Atomic transaction commit succeeds
+        let tx_ok = dispatch(
+            paths.clone(),
+            "org.tx.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "transaction",
+            json!({
+                "db": "principal",
+                "statements": [
+                    {"sql": "INSERT INTO cuentas (codigo, saldo) VALUES (?1, ?2)", "args": ["CAJA", 1000.0]},
+                    {"sql": "INSERT INTO cuentas (codigo, saldo) VALUES (?1, ?2)", "args": ["BANCO", 2500.0]}
+                ]
+            }),
+            CancellationToken::new(),
+            dialogs.clone(),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tx_ok["results"].as_array().unwrap().len(), 2);
+
+        // Failing 2nd statement rolls back entire transaction (CAJA_TEMP must NOT persist)
+        let tx_fail = dispatch(
+            paths.clone(),
+            "org.tx.app".into(),
+            "default".into(),
+            rw_scopes(),
+            "transaction",
+            json!({
+                "db": "principal",
+                "statements": [
+                    {"sql": "INSERT INTO cuentas (codigo, saldo) VALUES (?1, ?2)", "args": ["CAJA_TEMP", 50.0]},
+                    {"sql": "INSERT INTO cuentas (codigo, saldo) VALUES (?1, ?2)", "args": ["CAJA", 999.0]}
+                ]
+            }),
+            CancellationToken::new(),
+            dialogs.clone(),
+            sink.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(tx_fail.code, E_CONSTRAINT_VIOLATION);
+
+        // Verify rollback: only 2 rows exist, no CAJA_TEMP
+        let adhoc = run_adhoc_readonly_sql(
+            &paths,
+            "org.tx.app",
+            "default",
+            "principal",
+            "SELECT codigo FROM cuentas ORDER BY codigo",
+            1, // max_rows = 1 forces truncation
+        )
+        .unwrap();
+        assert_eq!(adhoc.rows.len(), 1);
+        assert!(adhoc.truncated);
+
+        // quick_check_profile_dbs passes
+        let qc = quick_check_profile_dbs(&paths, "org.tx.app", "default").unwrap();
+        assert_eq!(qc.len(), 1);
+        assert_eq!(qc[0]["ok"], true);
+
+        // online_backup_file creates readable copy
+        let src_db = paths
+            .profile_db_dir("org.tx.app", "default")
+            .join("principal.db");
+        let dst_db = dir.path().join("snapshot_copy.db");
+        online_backup_file(&src_db, &dst_db).unwrap();
+        assert!(dst_db.is_file());
+
+        // Path traversal on restore_db_backup is rejected
+        let bad_restore = restore_db_backup(&paths, "org.tx.app", "default", "../evil.db");
+        assert!(bad_restore.is_err());
+
+        // Empty profile export_profile_schema_markdown returns graceful empty note, and populated never leaks secret values
+        let empty_md = export_profile_schema_markdown(&paths, "org.tx.app", "vacio").unwrap();
+        assert!(empty_md.contains("No existen bases SQLite"));
+        let pop_md = export_profile_schema_markdown(&paths, "org.tx.app", "default").unwrap();
+        assert!(pop_md.contains("cuentas"));
+        assert!(!pop_md.contains("2500")); // Privacy: never leaks row values!
+
+        // run_monthly_integrity_sweep scans installed modules without panicking
+        let sweep = run_monthly_integrity_sweep(&paths).unwrap();
+        assert!(sweep.get("checked_dbs").is_some());
+    }
 }

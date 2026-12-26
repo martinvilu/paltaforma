@@ -1249,4 +1249,252 @@ mod tests {
         assert!(!net_app_off.ok);
         assert_eq!(net_app_off.error.unwrap().code, crate::error::E_OFFLINE);
     }
+
+    #[tokio::test]
+    async fn covers_capability_parse_binary_errors_drop_detailed_taint_net_and_lifecycle() {
+        use crate::config::NetScope;
+
+        assert_eq!(
+            NativeCapability::parse("native.sqlite").unwrap(),
+            NativeCapability::Sqlite
+        );
+        assert_eq!(
+            NativeCapability::parse("native.typst").unwrap(),
+            NativeCapability::Typst
+        );
+        assert_eq!(
+            NativeCapability::parse("native.net").unwrap(),
+            NativeCapability::Net
+        );
+        assert_eq!(
+            NativeCapability::parse("native.files").unwrap(),
+            NativeCapability::Files
+        );
+        assert_eq!(
+            NativeCapability::parse("native.host").unwrap(),
+            NativeCapability::Host
+        );
+        assert_eq!(
+            NativeCapability::parse("native.sidecar").unwrap(),
+            NativeCapability::Sidecar
+        );
+        assert_eq!(
+            NativeCapability::parse("native.exchange").unwrap(),
+            NativeCapability::Exchange
+        );
+        assert_eq!(
+            NativeCapability::parse("native.unknown").unwrap_err().code,
+            crate::error::E_NOT_FOUND
+        );
+
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        paths.ensure_base_dirs().unwrap();
+
+        let mut store = PermissionsStore::default();
+        store.modules.insert(
+            "org.test.broker".into(),
+            InstalledModuleRecord {
+                module_id: "org.test.broker".into(),
+                name: "BrokerTest".into(),
+                summary: "Test".into(),
+                category: None,
+                keywords: vec![],
+                version: "1.0.0".into(),
+                entry: "main.py".into(),
+                ui_mode: "declarative".into(),
+                iframe_entry: None,
+                icon: None,
+                dependencies: vec![],
+                supports_profiles: true,
+                profiles: default_profiles_map(),
+                installed_at: "2026-12-23T00:00:00Z".into(),
+                granted_scopes: GrantedScopes {
+                    files: Some(FilesScope {
+                        read_extensions: vec![".txt".into()],
+                        write_extensions: vec![".txt".into()],
+                        max_file_size_mb: 1,
+                        private_storage_mb: 5,
+                    }),
+                    net: Some(NetScope {
+                        allowed_hosts: vec!["api.ejemplo.org".into()],
+                        allowed_methods: vec!["GET".into(), "POST".into()],
+                        allow_user_urls: false,
+                        allow_cache: false,
+                        auth_profiles: BTreeMap::new(),
+                        approved_user_hosts: vec![],
+                        allowed_local_hosts: vec![],
+                        allow_local_http: false,
+                    }),
+                    ..Default::default()
+                },
+                exchange_feeds: Default::default(),
+            },
+        );
+        store.save(&paths.permissions_path()).unwrap();
+
+        let broker =
+            CapabilityBroker::new(paths.clone(), Arc::new(NoopDialogs), Arc::new(NoopUiSink));
+
+        // Unknown module & profile fail cleanly
+        assert_eq!(
+            broker
+                .launch_instance("org.missing.app", None, false)
+                .unwrap_err()
+                .code,
+            crate::error::E_NOT_FOUND
+        );
+        assert_eq!(
+            broker
+                .launch_instance("org.test.broker", Some("inexistente"), false)
+                .unwrap_err()
+                .code,
+            crate::error::E_NOT_FOUND
+        );
+
+        let launch = broker
+            .launch_instance("org.test.broker", None, false)
+            .unwrap();
+        // Idempotent reuse when safe_mode matches
+        let launch_again = broker
+            .launch_instance("org.test.broker", None, false)
+            .unwrap();
+        assert_eq!(launch.instance_token, launch_again.instance_token);
+        assert_eq!(broker.list_active_instances().len(), 1);
+        assert!(broker.resolve_prefix(&launch.ephemeral_prefix).is_some());
+        assert_eq!(broker.in_flight_count(), 0);
+        assert!(!broker.cancel_request("nonexistent-req"));
+
+        // Oversized JSON payload > 2 MB rejected with E_QUOTA_EXCEEDED
+        let huge_resp = broker
+            .handle_call(CapabilityRequest {
+                request_id: "r_huge".into(),
+                instance_token: launch.instance_token.clone(),
+                capability: "native.host".into(),
+                method: "ui_notify".into(),
+                params: json!({"level": "info", "message": "a".repeat(MAX_IPC_JSON_BYTES + 128)}),
+            })
+            .await;
+        assert!(!huge_resp.ok);
+        assert_eq!(
+            huge_resp.error.unwrap().code,
+            crate::error::E_QUOTA_EXCEEDED
+        );
+
+        // handle_file_drop_detailed separates accepted (.txt) and rejected (.exe)
+        let ok_file = dir.path().join("ok.txt");
+        let bad_file = dir.path().join("bad.exe");
+        std::fs::write(&ok_file, b"ok").unwrap();
+        std::fs::write(&bad_file, b"nope").unwrap();
+        let detailed = broker
+            .handle_file_drop_detailed(&launch.instance_token, vec![ok_file, bad_file])
+            .unwrap();
+        assert_eq!(detailed["accepted"].as_array().unwrap().len(), 1);
+        assert_eq!(detailed["rejected"].as_array().unwrap().len(), 1);
+        assert_eq!(detailed["rejected"][0]["name"], "bad.exe");
+
+        // Binary IPC edge cases: too short, bad header len, invalid JSON, bad capability, unsupported method
+        assert_eq!(
+            broker
+                .handle_binary_call(vec![1, 2])
+                .await
+                .unwrap_err()
+                .code,
+            crate::error::E_QUOTA_EXCEEDED
+        );
+        assert_eq!(
+            broker
+                .handle_binary_call(vec![0, 0, 0, 0])
+                .await
+                .unwrap_err()
+                .code,
+            crate::error::E_INVALID_PARAMS
+        );
+        let mut bad_json_frame = Vec::new();
+        bad_json_frame.extend_from_slice(&(3u32).to_le_bytes());
+        bad_json_frame.extend_from_slice(b"{{{");
+        assert_eq!(
+            broker
+                .handle_binary_call(bad_json_frame)
+                .await
+                .unwrap_err()
+                .code,
+            crate::error::E_INVALID_PARAMS
+        );
+        let wrong_cap = pack_binary_frame(
+            &json!({
+                "instance_token": launch.instance_token,
+                "capability": "native.sqlite",
+                "method": "read_bytes"
+            }),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            broker.handle_binary_call(wrong_cap).await.unwrap_err().code,
+            crate::error::E_NOT_FOUND
+        );
+        let wrong_method = pack_binary_frame(
+            &json!({
+                "instance_token": launch.instance_token,
+                "capability": "native.files",
+                "method": "delete_all"
+            }),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            broker
+                .handle_binary_call(wrong_method)
+                .await
+                .unwrap_err()
+                .code,
+            crate::error::E_NOT_FOUND
+        );
+
+        // Taint blocks POST on native.net and write_text on native.files
+        broker
+            .set_instance_tainted(&launch.instance_token, true)
+            .unwrap();
+        let taint_post = broker
+            .handle_call(CapabilityRequest {
+                request_id: "t_post".into(),
+                instance_token: launch.instance_token.clone(),
+                capability: "native.net".into(),
+                method: "request".into(),
+                params: json!({"method": "POST", "url": "https://api.ejemplo.org/mutate"}),
+            })
+            .await;
+        assert!(!taint_post.ok);
+        assert_eq!(
+            taint_post.error.unwrap().code,
+            crate::error::E_PERMISSION_DENIED
+        );
+        let taint_write = broker
+            .handle_call(CapabilityRequest {
+                request_id: "t_write".into(),
+                instance_token: launch.instance_token.clone(),
+                capability: "native.files".into(),
+                method: "private_delete".into(),
+                params: json!({"key": "a.txt"}),
+            })
+            .await;
+        assert!(!taint_write.ok);
+        assert_eq!(
+            taint_write.error.unwrap().code,
+            crate::error::E_PERMISSION_DENIED
+        );
+
+        // revoke_module_handles & unload_profile cleanly tear down active instance
+        broker.revoke_module_handles("org.test.broker");
+        broker.unload_profile("org.test.broker", DEFAULT_PROFILE_ID);
+        assert!(broker.list_active_instances().is_empty());
+        assert_eq!(
+            broker
+                .set_instance_tainted(&launch.instance_token, false)
+                .unwrap_err()
+                .code,
+            crate::error::E_INVALID_PARAMS
+        );
+    }
 }

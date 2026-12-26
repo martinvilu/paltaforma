@@ -327,3 +327,86 @@ pub fn encode_qr_matrix(text: &str) -> Option<Vec<Vec<u8>>> {
 
     Some(grid)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_hex_colors_strictly() {
+        assert!(is_valid_hex_color("#000000"));
+        assert!(is_valid_hex_color("#2e7d32"));
+        assert!(is_valid_hex_color("#ABCDEF"));
+        assert!(!is_valid_hex_color("#fff"));
+        assert!(!is_valid_hex_color("2e7d32"));
+        assert!(!is_valid_hex_color("#2e7d3g"));
+        assert!(!is_valid_hex_color("#2e7d3200"));
+    }
+
+    #[test]
+    fn encodes_ean13_with_12_or_13_digits_and_rejects_bad_checksum() {
+        // 12 digits -> computes check digit automatically (95 modules total)
+        let bars12 = encode_ean13_bars("400638133393").unwrap();
+        assert_eq!(bars12.len(), 95);
+        // Starts with 101 guard, middle 01010 guard at 45..50, ends with 101 guard
+        assert_eq!(&bars12[..3], &[1, 0, 1]);
+        assert_eq!(&bars12[45..50], &[0, 1, 0, 1, 0]);
+        assert_eq!(&bars12[92..95], &[1, 0, 1]);
+
+        // Matching 13-digit code (with check digit 1) yields identical bars
+        let bars13 = encode_ean13_bars("4006381333931").unwrap();
+        assert_eq!(bars12, bars13);
+
+        // Wrong check digit rejected
+        assert!(encode_ean13_bars("4006381333939").is_none());
+        // Too short or too long rejected
+        assert!(encode_ean13_bars("12345").is_none());
+        assert!(encode_ean13_bars("12345678901234").is_none());
+
+        // Dispatcher supports case-insensitive "EAN13"
+        assert_eq!(
+            encode_barcode_1d_bars("4006381333931", "EAN13"),
+            Some(bars13)
+        );
+    }
+
+    #[test]
+    fn encodes_code128b_and_rejects_invalid_lengths_or_non_ascii() {
+        let bars = encode_barcode_1d_bars("FAC-2026-001", "code128").unwrap();
+        // Start (11) + 12*11 + check (11) + stop (13) = 167 modules
+        assert_eq!(bars.len(), 11 + 12 * 11 + 11 + 13);
+        assert!(bars.iter().all(|&b| b == 0 || b == 1));
+
+        // Empty, >64 chars, and non-ASCII rejected
+        assert!(encode_barcode_1d_bars("   ", "code128").is_none());
+        assert!(encode_barcode_1d_bars(&"A".repeat(65), "code128").is_none());
+        assert!(encode_code128b_bars("FACTURA-ÑOÑO").is_none());
+    }
+
+    #[test]
+    fn encodes_qr_versions_1_to_4_and_rejects_overflow() {
+        // Version 1 (<=17 bytes): 21x21
+        let q1 = encode_qr_matrix("paltaforma").unwrap();
+        assert_eq!(q1.len(), 21);
+        assert!(q1.iter().all(|row| row.len() == 21));
+        // Top-left finder corners and dark module (size - 8, 8)
+        assert_eq!(q1[0][0], 1);
+        assert_eq!(q1[3][3], 1);
+        assert_eq!(q1[21 - 8][8], 1);
+
+        // Version 2 (18..=32 bytes): 25x25
+        let q2 = encode_qr_matrix(&"a".repeat(25)).unwrap();
+        assert_eq!(q2.len(), 25);
+
+        // Version 3 (33..=53 bytes): 29x29
+        let q3 = encode_qr_matrix(&"b".repeat(45)).unwrap();
+        assert_eq!(q3.len(), 29);
+
+        // Version 4 (54..=78 bytes): 33x33
+        let q4 = encode_qr_matrix(&"c".repeat(78)).unwrap();
+        assert_eq!(q4.len(), 33);
+
+        // > 78 bytes overflows Version 4 L capacity -> None
+        assert!(encode_qr_matrix(&"d".repeat(79)).is_none());
+    }
+}

@@ -131,3 +131,65 @@ impl CapabilityResponse {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn constructors_set_expected_codes_recoverability_and_display() {
+        let perm = HostError::permission_denied("Sin permiso");
+        assert_eq!(perm.code, E_PERMISSION_DENIED);
+        assert!(!perm.recoverable);
+        assert_eq!(perm.to_string(), "[E_PERMISSION_DENIED] Sin permiso");
+        assert!(perm.details.is_none());
+
+        let invalid = HostError::invalid_params("Falta campo").with_details(json!({"field": "db"}));
+        assert_eq!(invalid.code, E_INVALID_PARAMS);
+        assert!(!invalid.recoverable);
+        assert_eq!(invalid.details, Some(json!({"field": "db"})));
+
+        let nf = HostError::not_found("No existe");
+        assert_eq!(nf.code, E_NOT_FOUND);
+        assert!(!nf.recoverable);
+
+        let quota = HostError::quota_exceeded("Límite superado");
+        assert_eq!(quota.code, E_QUOTA_EXCEEDED);
+        assert!(!quota.recoverable);
+
+        let timeout = HostError::timeout("Tiempo agotado");
+        assert_eq!(timeout.code, E_TIMEOUT);
+        assert!(timeout.recoverable);
+
+        let cancelled = HostError::cancelled();
+        assert_eq!(cancelled.code, E_CANCELLED);
+        assert!(cancelled.recoverable);
+        assert!(cancelled.message.contains("cancelada"));
+
+        let backend = HostError::backend("Fallo interno");
+        assert_eq!(backend.code, E_BACKEND_ERROR);
+        assert!(!backend.recoverable);
+    }
+
+    #[test]
+    fn capability_request_and_response_serde_roundtrip_and_skip_none() {
+        // Omitted params defaults to empty JSON object {}
+        let raw = r#"{"request_id":"req-1","instance_token":"tok","capability":"native.host","method":"ui_notify"}"#;
+        let req: CapabilityRequest = serde_json::from_str(raw).unwrap();
+        assert_eq!(req.params, json!({}));
+
+        let ok_resp = CapabilityResponse::ok("req-1".into(), json!({"rows": 3}));
+        let ok_val = serde_json::to_value(&ok_resp).unwrap();
+        assert_eq!(ok_val["ok"], true);
+        assert_eq!(ok_val["data"]["rows"], 3);
+        assert!(ok_val.get("error").is_none());
+
+        let err_resp = CapabilityResponse::err("req-2".into(), HostError::cancelled());
+        let err_val = serde_json::to_value(&err_resp).unwrap();
+        assert_eq!(err_val["ok"], false);
+        assert!(err_val.get("data").is_none());
+        assert_eq!(err_val["error"]["code"], E_CANCELLED);
+        assert!(err_val["error"].get("details").is_none());
+    }
+}

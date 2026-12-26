@@ -678,3 +678,61 @@ pub(crate) const TEMPLATE_LETTER_OFFICIAL_1_0: &str = r#"
 ]
 #render_qr_block()
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_templates_are_non_empty_and_expose_standard_page_and_blocks() {
+        let all: &[(&str, &str)] = &[
+            ("table", TEMPLATE_TABLE_1_0),
+            ("report", TEMPLATE_REPORT_1_0),
+            ("receipt", TEMPLATE_RECEIPT_1_0),
+            ("letter", TEMPLATE_LETTER_1_0),
+            ("invoice", TEMPLATE_INVOICE_1_0),
+            ("labels", TEMPLATE_LABELS_1_0),
+            ("certificate", TEMPLATE_CERTIFICATE_1_0),
+            ("calendar", TEMPLATE_CALENDAR_1_0),
+            ("catalog", TEMPLATE_CATALOG_1_0),
+            ("letter-official", TEMPLATE_LETTER_OFFICIAL_1_0),
+        ];
+
+        for (name, tpl) in all {
+            assert!(
+                !tpl.trim().is_empty(),
+                "template {name} should not be empty"
+            );
+            if *name == "calendar" {
+                assert!(
+                    tpl.contains("#table("),
+                    "template calendar should render a calendar grid #table("
+                );
+            } else {
+                assert!(
+                    tpl.contains("#set page("),
+                    "template {name} should configure #set page("
+                );
+            }
+            assert!(
+                tpl.contains("data.at("),
+                "template {name} should read structured fields via data.at("
+            );
+        }
+
+        // Key document templates support signature & QR helper blocks
+        for (name, tpl) in [
+            ("table", TEMPLATE_TABLE_1_0),
+            ("report", TEMPLATE_REPORT_1_0),
+            ("receipt", TEMPLATE_RECEIPT_1_0),
+            ("invoice", TEMPLATE_INVOICE_1_0),
+            ("catalog", TEMPLATE_CATALOG_1_0),
+            ("letter-official", TEMPLATE_LETTER_OFFICIAL_1_0),
+        ] {
+            assert!(
+                tpl.contains("#render_signature_block()") && tpl.contains("#render_qr_block()"),
+                "template {name} should include signature and QR blocks"
+            );
+        }
+    }
+}
