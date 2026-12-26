@@ -149,6 +149,44 @@ async def run_all_cookbook_recipes() -> dict[str, Any]:
     }
 
 
+def notify_with_undo(
+    message: str,
+    undo_action: str,
+    undo_payload: dict[str, Any] | None = None,
+    *,
+    level: str = "success",
+    undo_label: str = "Deshacer",
+    refresh_views: list[str] | None = None,
+) -> dict[str, Any]:
+    """Fase 12 #599: Ayudante declarativo tipado para respuestas con botón «Deshacer» en 1 línea."""
+    res: dict[str, Any] = {
+        "type": "notification",
+        "level": level,
+        "message": message,
+        "undo_action": undo_action,
+        "undo_label": undo_label,
+        "undo_payload": undo_payload or {},
+    }
+    if refresh_views:
+        res["refresh_views"] = list(refresh_views)
+    return res
+
+
+def actionable_error(
+    what: str,
+    cause: str,
+    action: str,
+    *,
+    level: str = "error",
+) -> dict[str, Any]:
+    """Fase 12 #599: Construye un aviso de error canónico en 3 partes (qué pasó + causa + acción directa)."""
+    return {
+        "type": "notification",
+        "level": level,
+        "message": f"{what.strip()} — Causa: {cause.strip()}. Acción sugerida: {action.strip()}",
+    }
+
+
 if __name__ == "__main__":
     summary = asyncio.run(run_all_cookbook_recipes())
     print("Cookbook paltaforma verificado ✓", summary)

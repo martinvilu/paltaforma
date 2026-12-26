@@ -293,6 +293,53 @@ async def get_ui_schema() -> dict:
                 ],
             },
             {
+                "id": "ux_patrones",
+                "title": "Patrones UI/UX",
+                "type": "form",
+                "action": "demo_ux_guardar",
+                "submit_label": "Guardar comprobante",
+                "input_schema": {
+                    "type": "object",
+                    "x-save-and-new": True,
+                    "required": ["cuit_emisor", "monto"],
+                    "properties": {
+                        "fecha_lote": {
+                            "type": "string",
+                            "format": "date",
+                            "title": "Fecha del lote (campo fijo)",
+                            "x-section": "Contexto repetitivo (x-sticky)",
+                            "x-sticky": True,
+                            "default": "2026-12-25",
+                            "x-format-hint": "Se conserva automáticamente al usar «Guardar y cargar otro»",
+                        },
+                        "cuit_emisor": {
+                            "type": "string",
+                            "title": "CUIT del emisor (entrada tolerante)",
+                            "x-section": "Entradas tolerantes y pistas persistentes",
+                            "pattern": r"^\d{2}-\d{8}-\d{1}$",
+                            "x-format": "cuit",
+                            "x-forgiving": "tax_id",
+                            "x-format-hint": "Formato: 20-12345678-9 (podés pegarlo con espacios o sin guiones)",
+                        },
+                        "monto": {
+                            "type": "number",
+                            "title": "Importe total",
+                            "x-section": "Entradas tolerantes y pistas persistentes",
+                            "x-forgiving": "currency",
+                            "minimum": 0,
+                            "x-format-hint": "Acepta formatos como $ 1.250,50 o 1250.50",
+                        },
+                        "referencia_copia": {
+                            "type": "string",
+                            "title": "Referencia replicada (sin re-ingresar)",
+                            "x-section": "Prevención de entrada redundante (WCAG 2.2)",
+                            "x-autofill-from": "cuit_emisor",
+                            "x-format-hint": "Se autocompleta desde el CUIT si no la editás manualmente",
+                        },
+                    },
+                },
+            },
+            {
                 "id": "guia",
                 "title": "Guía Markdown",
                 "type": "markdown",
@@ -555,6 +602,37 @@ async def run_action(action: str, payload: dict) -> dict:
             "type": "notification",
             "level": "success",
             "message": f"Tabla PDF guardada ({res['page_count']} páginas).",
+        }
+
+    if action == "demo_ux_guardar":
+        cuit = str(payload.get("cuit_emisor", "")).strip()
+        monto = float(payload.get("monto") or 0)
+        fecha = str(payload.get("fecha_lote", "2026-12-25")).strip() or "2026-12-25"
+        await db.execute(
+            "INSERT INTO registros (titulo, categoria, prioridad, puntaje, fecha, activo, etiquetas, color) "
+            "VALUES (?1, 'Operaciones', 'Media', ?2, ?3, 1, '[\"ux\"]', '#2d6a4f')",
+            [f"Comprobante {cuit}", min(100.0, max(0.0, monto)), fecha],
+        )
+        last = await db.query("SELECT id FROM registros ORDER BY id DESC LIMIT 1")
+        last_id = last["rows"][0][0] if last.get("rows") else None
+        return {
+            "type": "notification",
+            "level": "success",
+            "message": f"Comprobante {cuit} ($ {monto:,.2f}) guardado.",
+            "undo_action": "deshacer_demo_ux" if last_id is not None else None,
+            "undo_payload": {"id": last_id} if last_id is not None else None,
+            "refresh_views": ["tabla", "tablero"],
+        }
+
+    if action == "deshacer_demo_ux":
+        rec_id = payload.get("id")
+        if rec_id is not None:
+            await db.execute("DELETE FROM registros WHERE id = ?1", [rec_id])
+        return {
+            "type": "notification",
+            "level": "info",
+            "message": "Se deshizo el comprobante guardado.",
+            "refresh_views": ["tabla", "tablero"],
         }
 
     raise ValueError(f"Acción desconocida: {action}")

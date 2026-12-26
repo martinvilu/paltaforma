@@ -71,6 +71,17 @@ def render_module_docs(manifest: dict, lang: str = "es-AR") -> str:
                 lines.append(
                     f"- **Sidecars:** {', '.join(sp.get('allowed_sidecars', []))} (`{sp.get('trust_level', 'sandboxed')}`)."
                 )
+        lines.extend(
+            [
+                "",
+                "## UX Release Checklist (Pre-publication)",
+                "",
+                "- [ ] Plain-language labels without internal jargon; single primary CTA per view.",
+                "- [ ] Actionable empty states explaining the first step when tables have 0 rows.",
+                "- [ ] Destructive/stateful actions provide `undo_action` or safe confirmation.",
+                "- [ ] Keyboard navigation (`Tab`, `Esc`, `Ctrl+Enter`) verified with visible focus.",
+            ]
+        )
         lines.append("")
         return "\n".join(lines)
 
@@ -125,6 +136,17 @@ def render_module_docs(manifest: dict, lang: str = "es-AR") -> str:
                 f"- **Sidecars:** {', '.join(sp.get('allowed_sidecars', []))} (`{sp.get('trust_level', 'sandboxed')}`)."
             )
 
+    lines.extend(
+        [
+            "",
+            "## Lista de verificación UX pre-publicación (UX Release Checklist)",
+            "",
+            "- [ ] **Claridad verbal rioplatense:** etiquetas claras con voseo, sin códigos técnicos ni jerga interna.",
+            "- [ ] **Flujo de primer uso:** estados vacíos accionables (`empty_message`) cuando todavía no hay datos cargados.",
+            "- [ ] **Recuperación ante errores y deshacer:** mensajes en 3 partes (*qué pasó + causa + acción*) y `undo_action` en operaciones frecuentes.",
+            "- [ ] **Accesibilidad por teclado y contraste:** foco visible, `title` en todos los gráficos y `paltaforma check --strict` en verde.",
+        ]
+    )
     lines.append("")
     return "\n".join(lines)
 

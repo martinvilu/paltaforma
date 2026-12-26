@@ -1478,6 +1478,62 @@ def validate_sqlite_migrations(mod_dir: Path, entry: str = "main.py") -> tuple[l
     return errs, warns
 
 
+def _hex_luminance(hex_color: str) -> float | None:
+    cleaned = hex_color.strip().lstrip("#")
+    if len(cleaned) == 3 and all(c in "0123456789abcdefABCDEF" for c in cleaned):
+        cleaned = "".join(ch * 2 for ch in cleaned)
+    if len(cleaned) != 6 or not all(c in "0123456789abcdefABCDEF" for c in cleaned):
+        return None
+    vals = []
+    for i in (0, 2, 4):
+        s = int(cleaned[i : i + 2], 16) / 255.0
+        vals.append(s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+
+
+def _contrast_ratio(fg: str, bg: str) -> float:
+    l1 = _hex_luminance(fg)
+    l2 = _hex_luminance(bg)
+    if l1 is None or l2 is None:
+        return 1.0
+    hi, lo = max(l1, l2), min(l1, l2)
+    return round((hi + 0.05) / (lo + 0.05), 2)
+
+
+def validate_styles_css_contrast(css_path: Path) -> tuple[bool, str]:
+    """Fase 12 #598: Valida que los temas integrados en `src/styles.css` cumplan WCAG AA (≥ 4.5:1)."""
+    if not css_path.is_file():
+        return True, "src/styles.css no presente en este workspace."
+    raw = css_path.read_text(encoding="utf-8", errors="ignore")
+    blocks = {
+        "light": re.search(r":root\s*\{([^}]*)\}", raw),
+        "dark": re.search(r':root\[data-theme="dark"\]\s*\{([^}]*)\}', raw),
+        "sepia": re.search(r':root\[data-theme="sepia"\]\s*\{([^}]*)\}', raw),
+    }
+    issues: list[str] = []
+    checked = 0
+    for theme_name, match in blocks.items():
+        if not match:
+            continue
+        body = match.group(1)
+        vars_map = dict(re.findall(r"(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{3,6})\s*;", body))
+        bg = vars_map.get("--surface") or vars_map.get("--bg")
+        fg = vars_map.get("--text")
+        if bg and fg:
+            checked += 1
+            ratio = _contrast_ratio(fg, bg)
+            if ratio < 4.5:
+                issues.append(f"{theme_name}: text/surface {ratio}:1 < 4.5:1")
+        muted = vars_map.get("--muted")
+        if bg and muted:
+            ratio_m = _contrast_ratio(muted, bg)
+            if ratio_m < 4.5:
+                issues.append(f"{theme_name}: muted/surface {ratio_m}:1 < 4.5:1")
+    if issues:
+        return False, "; ".join(issues)
+    return True, f"{checked} temas verificados ≥ 4.5:1 WCAG AA (light, dark, sepia)"
+
+
 def run_doctor_checks() -> dict:
     """Fase 7 #346: Diagnóstico del entorno local de desarrollo de paltaforma."""
     def _tool_ver(cmd: list[str]) -> tuple[bool, str]:
@@ -1510,6 +1566,7 @@ def run_doctor_checks() -> dict:
             lock_detail = f"JSON inválido ({exc})"
 
     sdk_ok = (REPO_ROOT / "sdk" / "host_simulator.py").is_file()
+    contrast_ok, contrast_detail = validate_styles_css_contrast(REPO_ROOT / "src" / "styles.css")
     writable_ok = os.access(str(Path.cwd()), os.W_OK)
 
     checks = [
@@ -1520,11 +1577,12 @@ def run_doctor_checks() -> dict:
         {"name": "Cargo", "ok": cargo_ok, "detail": cargo_ver},
         {"name": "runtime-lock.json", "ok": lock_ok, "detail": lock_detail},
         {"name": "SDK host_simulator", "ok": sdk_ok, "detail": str(REPO_ROOT / "sdk")},
+        {"name": "Contraste WCAG temas CSS", "ok": contrast_ok, "detail": contrast_detail},
         {"name": "Permisos de escritura", "ok": writable_ok, "detail": str(Path.cwd())},
     ]
     return {
         "all_ok": all(c["ok"] for c in checks),
-        "core_ok": py_ok and lock_ok and sdk_ok and writable_ok,
+        "core_ok": py_ok and lock_ok and sdk_ok and contrast_ok and writable_ok,
         "checks": checks,
     }
 

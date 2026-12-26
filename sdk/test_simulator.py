@@ -1115,6 +1115,66 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             self.assertIn("sin agrupar", combined_out)
             self.assertIn("pattern", combined_out)
 
+    def test_fase12_contrast_cookbook_and_ux_release_checklist(self):
+        """Fase 12 #596–#600: Kitchen Sink patrones UX, doctor WCAG AA, cookbook helpers y UX Release Checklist."""
+        import json
+
+        cli = REPO_ROOT / "scripts" / "paltaforma-cli.py"
+
+        # #596: Kitchen Sink includes interactive `ux_patrones` view and passes `--strict`
+        r_ks = subprocess.run(
+            [sys.executable, str(cli), "check", "--strict", str(REPO_ROOT / "examples" / "kitchen-sink")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_ks.returncode, 0, r_ks.stdout + r_ks.stderr)
+        ks_src = (REPO_ROOT / "examples" / "kitchen-sink" / "main.py").read_text(encoding="utf-8")
+        self.assertIn('"id": "ux_patrones"', ks_src)
+        self.assertIn("x-autofill-from", ks_src)
+
+        # #598: `paltaforma doctor --json` validates WCAG AA contrast on built-in CSS themes
+        r_doc = subprocess.run(
+            [sys.executable, str(cli), "doctor", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_doc.returncode, 0, r_doc.stdout + r_doc.stderr)
+        doc_rep = json.loads(r_doc.stdout)
+        contrast_chk = next(
+            (c for c in doc_rep["checks"] if "Contraste WCAG" in c["name"]), None
+        )
+        self.assertIsNotNone(contrast_chk)
+        self.assertTrue(contrast_chk["ok"], contrast_chk)
+
+        # #599: Typed cookbook helpers for `undo_action` & 3-part actionable errors
+        sys.path.insert(0, str(REPO_ROOT / "sdk"))
+        import cookbook  # type: ignore[import-not-found]
+
+        undo_resp = cookbook.notify_with_undo(
+            "Registro borrado.", "restaurar", {"id": 7}, refresh_views=["tabla"]
+        )
+        self.assertEqual(undo_resp["undo_action"], "restaurar")
+        self.assertEqual(undo_resp["undo_payload"], {"id": 7})
+        err_resp = cookbook.actionable_error(
+            "No se pudo importar", "el CSV está vacío", "elegí un archivo con al menos 1 fila"
+        )
+        self.assertIn("Causa:", err_resp["message"])
+        self.assertIn("Acción sugerida:", err_resp["message"])
+
+        # #600: `paltaforma docs` includes UX Release Checklist
+        with tempfile.TemporaryDirectory() as tmp:
+            out_md = Path(tmp) / "FICHA.md"
+            r_docs = subprocess.run(
+                [sys.executable, str(cli), "docs", str(REPO_ROOT / "examples" / "kitchen-sink"), "--out", str(out_md)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_docs.returncode, 0, r_docs.stderr)
+            self.assertIn("Lista de verificación UX pre-publicación", out_md.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
