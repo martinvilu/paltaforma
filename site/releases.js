@@ -121,7 +121,7 @@
         heroBtn.textContent = `Paso 1: Descargar paltaforma ${catalog.tag}`;
       } else {
         heroBtn.href = "#descargar";
-        heroBtn.textContent = `Paso 1: Descargar paltaforma v${catalog?.version || "0.3.0"}`;
+        heroBtn.textContent = `Paso 1: Descargar paltaforma v${catalog?.version || "1.0.0"}`;
       }
     }
 
@@ -132,7 +132,7 @@
       } else if (isPublished) {
         heroSub.textContent = `Versión ${catalog.tag} disponible para Windows, macOS y Linux con verificación SHA-256.`;
       } else {
-        heroSub.textContent = `Instaladores para Windows, macOS y Linux vía GitHub Releases (v${catalog?.version || "0.3.0"}).`;
+        heroSub.textContent = `Instaladores para Windows, macOS y Linux vía GitHub Releases (v${catalog?.version || "1.0.0"}).`;
       }
     }
 
@@ -142,7 +142,7 @@
       const title = doc.createElement("strong");
       title.textContent = isPublished
         ? `Último release publicado: paltaforma ${catalog.tag}`
-        : `Release v${catalog?.version || "0.3.0"} listo para publicar vía CI`;
+        : `Release v${catalog?.version || "1.0.0"} listo para publicar vía CI`;
       left.appendChild(title);
 
       const sub = doc.createElement("div");
@@ -155,7 +155,7 @@
         sub.textContent = `Publicado el ${dateStr} · ${catalog.assets.length} instalador(es) nativos para escritorio.`;
       } else {
         sub.textContent =
-          "Al crear un tag v* (por ejemplo v0.3.0) o ejecutar el workflow Release Binarios, GitHub Actions compila y publica automáticamente los binarios acá.";
+          "Al crear un tag v* (por ejemplo v1.0.0) o ejecutar el workflow Release Binarios, GitHub Actions compila y publica automáticamente los binarios acá.";
       }
       left.appendChild(sub);
 
@@ -280,8 +280,8 @@
       schema_version: 1,
       status: "pending",
       repo: "martinvilu/paltaforma",
-      version: "0.3.0",
-      tag: "v0.3.0",
+      version: "1.0.0",
+      tag: "v1.0.0",
       releases_page_url: "https://github.com/martinvilu/paltaforma/releases",
       platforms: {
         windows: { id: "windows", name: "Windows", requirements: "Windows 10 / 11 (64 bits)", expected_formats: [".msi", ".exe"], installers: [] },

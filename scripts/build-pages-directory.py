@@ -108,8 +108,8 @@ def read_host_version() -> str:
             if data.get("version"):
                 return str(data["version"])
         except (OSError, json.JSONDecodeError):
-            return "0.3.0"
-    return "0.3.0"
+            return "1.0.0"
+    return "1.0.0"
 
 
 def parse_sha256sums(text: str | None) -> dict[str, str]:
@@ -389,9 +389,10 @@ def build_pages_directory(
         "published_at": published_at,
         "modules": registry_modules,
     }
+    host_ver = read_host_version()
     metadata_payload = {
         "schema_version": 1,
-        "host_version": "0.3.0",
+        "host_version": host_ver,
         "published_at": published_at,
         "registry_url": f"{clean_base}/registry.json" if clean_base else "registry.json",
         "total": len(metadata_modules),
@@ -411,7 +412,7 @@ def build_pages_directory(
     apps_catalog_payload = {
         "schema_version": 1,
         "kind": "apps",
-        "host_version": "0.3.0",
+        "host_version": host_ver,
         "published_at": published_at,
         "registry_url": f"{clean_base}/registry.json" if clean_base else "registry.json",
         "total": len(metadata_modules),

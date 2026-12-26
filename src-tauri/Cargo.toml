@@ -1,6 +1,6 @@
 [package]
 name = "paltaforma"
-version = "0.3.0"
+version = "1.0.0"
 description = "Plataforma modular de aplicaciones Python (Tauri v2 + Pyodide)"
 edition = "2021"
 rust-version = "1.89"

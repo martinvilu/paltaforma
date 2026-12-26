@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kind": "extensions",
-  "published_at": "2026-12-26T14:50:55Z",
+  "published_at": "2026-12-26T14:56:12Z",
   "total": 3,
   "items": [
     {
@@ -67,7 +67,7 @@
       ],
       "file": "templates/community-templates-pack.zip",
       "download_url": "templates/community-templates-pack.zip",
-      "sha256": "0fc947acc2a1c9e3d06bf80246d41fc2cfde70ed2a8bb07942f9eca59810d9c9",
+      "sha256": "a0f81ae0af1b0a728aa4cad5d61e21be683b07ff5048a392e4e26d86b19ef96b",
       "size_bytes": 3773
     }
   ]

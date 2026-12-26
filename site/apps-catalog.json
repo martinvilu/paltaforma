@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "kind": "apps",
-  "host_version": "0.3.0",
-  "published_at": "2026-12-26T14:50:55Z",
+  "host_version": "1.0.0",
+  "published_at": "2026-12-26T14:56:12Z",
   "registry_url": "registry.json",
   "total": 3,
   "items": [
