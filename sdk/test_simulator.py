@@ -1175,6 +1175,244 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             self.assertEqual(r_docs.returncode, 0, r_docs.stderr)
             self.assertIn("Lista de verificación UX pre-publicación", out_md.read_text(encoding="utf-8"))
 
+    def test_package_app_script_determinism_exclusions_and_validation(self) -> None:
+        """Cobertura directa de scripts/package-app.py: determinismo, exclusiones y validaciones."""
+        import hashlib
+        import importlib.util
+        import zipfile
+
+        spec = importlib.util.spec_from_file_location("package_app_mod", REPO_ROOT / "scripts" / "package-app.py")
+        assert spec and spec.loader
+        pkg_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pkg_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / "mi-app"
+            app_dir.mkdir()
+            (app_dir / "module.toml").write_text(
+                '[module]\nid = "org.test.pkg"\nversion = "1.0.0"\nentry = "main.py"\nicon = "icon.png"\n',
+                encoding="utf-8",
+            )
+            (app_dir / "main.py").write_text("def render(ctx): return {'type': 'text', 'text': 'hola'}\n", encoding="utf-8")
+            # Valid 8-byte PNG signature
+            (app_dir / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+            # Files that MUST be excluded
+            (app_dir / ".hidden").write_text("secret", encoding="utf-8")
+            (app_dir / "old.zip").write_bytes(b"PK")
+            cache = app_dir / "__pycache__"
+            cache.mkdir()
+            (cache / "main.cpython-312.pyc").write_bytes(b"\x00")
+
+            collected = [p.relative_to(app_dir).as_posix() for p in pkg_mod.collect_app_files(app_dir)]
+            self.assertEqual(collected, ["icon.png", "main.py", "module.toml"])
+
+            # Two consecutive builds yield identical SHA-256 (deterministic ZIP)
+            out1 = root / "out1.palta"
+            out2 = root / "out2.palta"
+            # package_app prints relative to REPO_ROOT, so test with temporary dir inside tmp by patching REPO_ROOT
+            orig_root = pkg_mod.REPO_ROOT
+            try:
+                pkg_mod.REPO_ROOT = root
+                pkg_mod.package_app(app_dir, out1)
+                pkg_mod.package_app(app_dir, out2)
+            finally:
+                pkg_mod.REPO_ROOT = orig_root
+
+            h1 = hashlib.sha256(out1.read_bytes()).hexdigest()
+            h2 = hashlib.sha256(out2.read_bytes()).hexdigest()
+            self.assertEqual(h1, h2)
+            with zipfile.ZipFile(out1) as zf:
+                self.assertEqual(zf.namelist(), ["icon.png", "main.py", "module.toml"])
+
+            # Invalid PNG signature rejected
+            (app_dir / "icon.png").write_bytes(b"<svg/>")
+            with self.assertRaises(SystemExit):
+                pkg_mod.package_app(app_dir, root / "bad.palta")
+
+            # Missing entry rejected
+            (app_dir / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (app_dir / "main.py").unlink()
+            with self.assertRaises(SystemExit):
+                pkg_mod.package_app(app_dir, root / "missing_entry.palta")
+
+            # --all + --out rejected
+            with self.assertRaises(SystemExit):
+                pkg_mod.main(["--all", "--out", str(root / "x.palta")])
+
+    def test_build_pages_directory_permissions_and_static_catalogs(self) -> None:
+        """Cobertura directa de scripts/build-pages-directory.py: resumen de permisos y catálogos estáticos."""
+        import hashlib
+        import importlib.util
+        import json
+
+        spec = importlib.util.spec_from_file_location(
+            "build_pages_mod", REPO_ROOT / "scripts" / "build-pages-directory.py"
+        )
+        assert spec and spec.loader
+        pages_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pages_mod)
+
+        # Privacy & permission summaries across all modes
+        lvl_empty, sum_empty = pages_mod.summarize_permissions({})
+        self.assertEqual(lvl_empty, "solo_local")
+        self.assertTrue(any("Sin permisos" in s for s in sum_empty))
+
+        lvl_lan, sum_lan = pages_mod.summarize_permissions(
+            {
+                "sqlite": {"principal": {"mode": "read_write", "max_size_mb": 20}},
+                "typst": {"enabled": True},
+                "files": {"read_extensions": [".csv"]},
+                "folders": {"read_only": False},
+                "sidecar": {"allowed_sidecars": ["ocr"]},
+                "net": {"allowed_local_hosts": ["192.168.1.10"]},
+            }
+        )
+        self.assertEqual(lvl_lan, "lan")
+        self.assertTrue(any("SQLite" in s for s in sum_lan))
+        self.assertTrue(any("Sidecar" in s for s in sum_lan))
+        self.assertTrue(any("Red LAN" in s for s in sum_lan))
+
+        lvl_https, sum_https = pages_mod.summarize_permissions(
+            {"net": {"allowed_hosts": ["api.ejemplo.org"]}}
+        )
+        self.assertEqual(lvl_https, "https")
+        self.assertTrue(any("Red HTTPS" in s for s in sum_https))
+
+        # Full directory build into isolated temporary folder
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            pages_mod.build_pages_directory("https://example.org/paltaforma", out_dir)
+
+            registry = json.loads((out_dir / "registry.json").read_text(encoding="utf-8"))
+            self.assertEqual(registry["schema_version"], 1)
+            self.assertGreaterEqual(len(registry["modules"]), 3)
+            for mod in registry["modules"]:
+                palta_file = out_dir / "packages" / f"{mod['module_id']}-{mod['version']}.palta"
+                self.assertTrue(palta_file.is_file(), f"Falta {palta_file}")
+                self.assertEqual(hashlib.sha256(palta_file.read_bytes()).hexdigest(), mod["sha256"])
+                self.assertEqual(palta_file.stat().st_size, mod["size_bytes"])
+
+            apps_cat = json.loads((out_dir / "apps-catalog.json").read_text(encoding="utf-8"))
+            self.assertEqual(apps_cat["kind"], "apps")
+            self.assertEqual(apps_cat["total"], len(registry["modules"]))
+            self.assertTrue((out_dir / "paltapps-metadata.json").is_file())
+            self.assertTrue((out_dir / "templates-catalog.json").is_file())
+
+    def test_cookbook_all_recipes_and_csv_variants(self) -> None:
+        """Cobertura completa de sdk/cookbook.py (FTS5, CSV cp1252/UTF-8 BOM, Typst SQLite y Sidecar)."""
+        sys.path.insert(0, str(REPO_ROOT / "sdk"))
+        import cookbook  # type: ignore[import-not-found]
+
+        summary = asyncio.run(cookbook.run_all_cookbook_recipes())
+        self.assertGreaterEqual(summary["fts5_count"], 1)
+        self.assertEqual(summary["csv_rows"][0]["importe"], 12345.67)
+        self.assertEqual(summary["typst_template"], "@platform/report:1.0")
+        self.assertTrue(summary["sidecar_ok"])
+
+        # UTF-8 BOM + comma delimiter variant
+        utf8_csv = "\ufeffConcepto,Importe\nServicio Técnico,500\n".encode("utf-8")
+        rows = cookbook.recipe_csv_windows1252(utf8_csv)
+        self.assertEqual(rows, [{"concepto": "Servicio Técnico", "importe": 500.0}])
+
+    def test_simulator_deep_edge_cases_files_folders_xlsx_write_handles_and_replay(self) -> None:
+        """Cobertura profunda de sdk/host_simulator.py: write handles, carpetas, XLSX, private storage, app/ui y replay."""
+        import io
+        import zipfile
+
+        from host_simulator import HostError
+
+        async def _run() -> None:
+            with install_simulator(profile_id="trabajo", profile_label="Estudio") as sim:
+                # App profile & settings
+                prof = await sim.app.profile_name()
+                self.assertEqual(prof["label"], "Estudio")
+                self.assertEqual(await sim.app.settings_get("tema", "claro"), "claro")
+                await sim.app.settings_set("tema", "oscuro")
+                self.assertEqual(await sim.app.settings_get("tema"), "oscuro")
+
+                # UI progress & notify
+                await sim.ui.progress(0.5, "Procesando")
+                await sim.ui.notify("success", "Listo")
+                self.assertEqual(len(sim.notifications), 1)
+                self.assertEqual(sim.progress_events[-1], (0.5, "Procesando"))
+
+                # Write handle lifecycle (pick_save -> write_text -> write_bytes offset -> commit_save)
+                saved = await sim.files.pick_save("salida.txt")
+                wh = saved["write_handle"]
+                await sim.files.write_text(wh, "hola ")
+                await sim.files.write_bytes(wh, b"mundo", offset=5)
+                commit = await sim.files.commit_save(wh)
+                self.assertTrue(commit["committed"])
+                self.assertEqual(commit["size_bytes"], 10)
+
+                # Private storage text roundtrip & delete
+                await sim.files.private_put("nota.txt", "contenido secreto")
+                got_txt = await sim.files.private_get("nota.txt", as_text=True)
+                self.assertEqual(got_txt, "contenido secreto")
+                await sim.files.private_delete("nota.txt")
+                with self.assertRaises(HostError):
+                    await sim.files.private_get("nota.txt")
+
+                # Copy to profile asset & handle release
+                fh = sim.register_fake_file("fh_logo", "logo.png", b"\x89PNG\r\n\x1a\n1234")
+                asset = await sim.files.copy_to_profile_asset(fh, "logo")
+                self.assertEqual(asset["slot"], "logo")
+                await sim.files.release(fh)
+                with self.assertRaises(HostError):
+                    await sim.files.stat(fh)
+
+                # Persistent folders (pick_folder, list, read, write, traversal rejection & revoke)
+                picked = await sim.files.pick_folder("Trabajo", read_only=False)
+                fid = picked["folder_id"]
+                granted = await sim.files.folder_list_granted()
+                self.assertEqual(len(granted["folders"]), 1)
+                with self.assertRaises(HostError):
+                    await sim.files.folder_write_text(fid, "../escape.txt", "nope")
+                await sim.files.folder_write_text(fid, "c.txt", "tres")
+                self.assertEqual((await sim.files.folder_read_text(fid, "c.txt"))["text"], "tres")
+                listing = await sim.files.folder_list(fid)
+                paths = [e["path"] for e in listing["entries"]]
+                self.assertIn("c.txt", paths)
+                await sim.files.folder_revoke(fid)
+                with self.assertRaises(HostError):
+                    await sim.files.folder_list(fid)
+
+                # Minimal valid XLSX preview
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as zf:
+                    zf.writestr(
+                        "xl/sharedStrings.xml",
+                        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Producto</t></si><si><t>Yerba</t></si></sst>',
+                    )
+                    zf.writestr(
+                        "xl/worksheets/sheet1.xml",
+                        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                        '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>100</v></c></row>'
+                        '<row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2"><v>250</v></c></row>'
+                        "</sheetData></worksheet>",
+                    )
+                fh_xlsx = sim.register_fake_file("fh_xlsx", "lista.xlsx", buf.getvalue())
+                prev = await sim.files.preview_xlsx(fh_xlsx)
+                self.assertEqual(prev["sheets"][0]["headers"][0], "Producto")
+                self.assertEqual(prev["sheets"][0]["rows"][0][0], "Yerba")
+
+                # IPC recording + replay + generated pytest/unittest code
+                sim.start_recording()
+                db = sim.sqlite("principal")
+                await db.execute("CREATE TABLE t (id INT, v TEXT)")
+                await db.execute("INSERT INTO t VALUES (?1, ?2)", [1, "ok"])
+                await db.query("SELECT v FROM t")
+                events = sim.stop_recording()
+                self.assertGreaterEqual(len(events), 3)
+                exported = sim.export_recording_test("test_demo_flow")
+                self.assertIn("def test_demo_flow", exported)
+                with install_simulator() as fresh_sim:
+                    replayed = await fresh_sim.replay_recording(events)
+                self.assertEqual(len(replayed), len(events))
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
