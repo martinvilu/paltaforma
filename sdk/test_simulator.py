@@ -1298,6 +1298,80 @@ class TestHostSimulatorAndCli(unittest.TestCase):
             self.assertEqual(apps_cat["total"], len(registry["modules"]))
             self.assertTrue((out_dir / "paltapps-metadata.json").is_file())
             self.assertTrue((out_dir / "templates-catalog.json").is_file())
+            releases_pending = json.loads((out_dir / "releases.json").read_text(encoding="utf-8"))
+            self.assertEqual(releases_pending["status"], "pending")
+            self.assertIn("windows", releases_pending["platforms"])
+            self.assertIn("macos", releases_pending["platforms"])
+            self.assertIn("linux", releases_pending["platforms"])
+
+    def test_release_workflow_and_releases_catalog_builder(self) -> None:
+        """Verifica .github/workflows/release.yml y la generación de releases.json con SHA256SUMS."""
+        import importlib.util
+        import json
+
+        wf_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+        self.assertTrue(wf_path.is_file(), "Falta .github/workflows/release.yml")
+        wf_text = wf_path.read_text(encoding="utf-8")
+        for needle in (
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "SHA256SUMS.txt",
+            "releases-manifest.json",
+            "gh release",
+        ):
+            self.assertIn(needle, wf_text)
+
+        spec = importlib.util.spec_from_file_location(
+            "build_pages_rel_mod", REPO_ROOT / "scripts" / "build-pages-directory.py"
+        )
+        assert spec and spec.loader
+        pages_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pages_mod)
+
+        h_win = "a" * 64
+        h_mac_arm = "b" * 64
+        h_mac_x64 = "c" * 64
+        h_lin_app = "d" * 64
+        h_lin_deb = "e" * 64
+        sums = (
+            f"{h_win}  paltaforma_0.3.0_x64_en-US.msi\n"
+            f"{h_mac_arm}  paltaforma_0.3.0_aarch64.dmg\n"
+            f"{h_mac_x64}  paltaforma_0.3.0_x64.dmg\n"
+            f"{h_lin_app}  paltaforma_0.3.0_amd64.AppImage\n"
+            f"{h_lin_deb}  paltaforma_0.3.0_amd64.deb\n"
+        )
+        parsed_sums = pages_mod.parse_sha256sums(sums)
+        self.assertEqual(parsed_sums["paltaforma_0.3.0_amd64.AppImage"], h_lin_app)
+
+        rel = pages_mod.build_releases_catalog(
+            repo_slug="martinvilu/paltaforma",
+            host_version="0.3.0",
+            release_payload={
+                "tag_name": "v0.3.0",
+                "name": "paltaforma v0.3.0",
+                "html_url": "https://github.com/martinvilu/paltaforma/releases/tag/v0.3.0",
+                "published_at": "2026-12-26T12:00:00Z",
+                "prerelease": False,
+                "assets": [
+                    {"name": "paltaforma_0.3.0_x64_en-US.msi", "size": 12_000_000, "browser_download_url": "https://dl/win.msi"},
+                    {"name": "paltaforma_0.3.0_aarch64.dmg", "size": 14_000_000, "browser_download_url": "https://dl/mac-arm.dmg"},
+                    {"name": "paltaforma_0.3.0_x64.dmg", "size": 14_500_000, "browser_download_url": "https://dl/mac-x64.dmg"},
+                    {"name": "paltaforma_0.3.0_amd64.AppImage", "size": 18_000_000, "browser_download_url": "https://dl/linux.AppImage"},
+                    {"name": "paltaforma_0.3.0_amd64.deb", "size": 11_000_000, "browser_download_url": "https://dl/linux.deb"},
+                    {"name": "SHA256SUMS.txt", "size": 512, "browser_download_url": "https://dl/SHA256SUMS.txt"},
+                ],
+            },
+            checksums_text=sums,
+        )
+        self.assertEqual(rel["status"], "published")
+        self.assertEqual(rel["checksums_url"], "https://dl/SHA256SUMS.txt")
+        self.assertEqual(len(rel["assets"]), 5)
+        self.assertEqual(rel["platforms"]["windows"]["installers"][0]["sha256"], h_win)
+        self.assertEqual(len(rel["platforms"]["macos"]["installers"]), 2)
+        self.assertEqual(rel["platforms"]["linux"]["installers"][0]["format"], "appimage")
+        self.assertTrue(json.dumps(rel))
 
     def test_cookbook_all_recipes_and_csv_variants(self) -> None:
         """Cobertura completa de sdk/cookbook.py (FTS5, CSV cp1252/UTF-8 BOM, Typst SQLite y Sidecar)."""
